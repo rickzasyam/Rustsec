@@ -196,6 +196,7 @@ async fn run_android_client_loop(
     );
 
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
+    let mut ack_ticks = 0u32;
     let mut last_sender_ts = 0u32;
     let mut frames_in_window = 0u32;
     let mut fps_window = Instant::now();
@@ -213,11 +214,13 @@ async fn run_android_client_loop(
                 }
             }
             _ = ack_interval.tick() => {
+                ack_ticks += 1;
+                let loss_pm = transport.estimated_loss_permille();
                 let ack = AckFeedback {
                     highest_seq: 0,
                     echoed_send_ts_us: last_sender_ts,
                     receiver_ts_us: now_us_u32(),
-                    loss_permille: transport.estimated_loss_permille(),
+                    loss_permille: loss_pm,
                     jitter_us: 0,
                     decode_us: 0,
                     recv_fps_x10: (current_fps * 10.0) as u16,
@@ -232,10 +235,14 @@ async fn run_android_client_loop(
                     &cb,
                     last_rtt_ms,
                     current_fps,
-                    transport.estimated_loss_permille() as f32 / 10.0,
+                    loss_pm as f32 / 10.0,
                     tel.fec_recoveries,
                     &path_str,
                 );
+                // Reset rolling loss window every ~2 seconds so HUD reflects live link quality
+                if ack_ticks % 16 == 0 {
+                    transport.reset_loss_window();
+                }
             }
             Ok(Some(ev)) = transport.recv_event() => {
                 match ev {
@@ -374,7 +381,7 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionD
         };
         let res = rt.block_on(async {
             let target: SocketAddr = addr_str.parse()?;
-            let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+            let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
             let cands = vec![EndpointCandidate {
                 kind: match target.ip() {
                     std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() => {
@@ -444,7 +451,7 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionW
             return;
         };
         let res = rt.block_on(async {
-            let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+            let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
             let local_port = sock.local_addr()?.port();
             let lan_ip = detect_local_lan_ipv4();
             let stun = probe_nat(&sock).await;

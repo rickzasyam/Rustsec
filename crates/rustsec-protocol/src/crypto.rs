@@ -22,11 +22,11 @@ pub enum PeerRole {
     Client,
 }
 
-/// 128-packet sliding anti-replay window that tolerates UDP reordering.
+/// 512-packet sliding anti-replay window that tolerates Wi-Fi UDP burst reordering.
 #[derive(Debug, Clone)]
 pub struct ReplayWindow {
     highest_seq: u64,
-    bitmap: u128,
+    bitmap: [u64; 8],
     initialized: bool,
 }
 
@@ -40,37 +40,55 @@ impl ReplayWindow {
     pub fn new() -> Self {
         Self {
             highest_seq: 0,
-            bitmap: 0,
+            bitmap: [0; 8],
             initialized: false,
         }
+    }
+
+    fn shift_left(&mut self, shift: u64) {
+        if shift >= 512 {
+            self.bitmap = [0; 8];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = (shift % 64) as u32;
+        let mut next = [0u64; 8];
+        for i in word_shift..8 {
+            let src = i - word_shift;
+            next[i] |= self.bitmap[src] << bit_shift;
+            if bit_shift > 0 && src > 0 {
+                next[i] |= self.bitmap[src - 1] >> (64 - bit_shift);
+            }
+        }
+        self.bitmap = next;
     }
 
     pub fn check_and_mark(&mut self, seq: u64) -> bool {
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = seq;
-            self.bitmap = 1;
+            self.bitmap = [0; 8];
+            self.bitmap[0] = 1;
             return true;
         }
         if seq > self.highest_seq {
             let shift = seq - self.highest_seq;
-            if shift >= 128 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
+            self.shift_left(shift);
+            self.bitmap[0] |= 1;
             self.highest_seq = seq;
             true
         } else {
             let diff = self.highest_seq - seq;
-            if diff >= 128 {
+            if diff >= 512 {
                 return false;
             }
-            let mask = 1u128 << diff;
-            if (self.bitmap & mask) != 0 {
+            let word = (diff / 64) as usize;
+            let bit = (diff % 64) as u32;
+            let mask = 1u64 << bit;
+            if (self.bitmap[word] & mask) != 0 {
                 return false;
             }
-            self.bitmap |= mask;
+            self.bitmap[word] |= mask;
             true
         }
     }

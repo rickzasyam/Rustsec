@@ -22,11 +22,11 @@ impl CongestionConfig {
                 max_fec_ratio: 0.20,
             },
             StreamMode::GameLan => Self {
-                min_bitrate_kbps: 15_000,
-                max_bitrate_kbps: 180_000,
-                initial_bitrate_kbps: 80_000,
+                min_bitrate_kbps: 6_000,
+                max_bitrate_kbps: 80_000,
+                initial_bitrate_kbps: 20_000,
                 target_fps: 120,
-                max_fec_ratio: 0.10,
+                max_fec_ratio: 0.25,
             },
             StreamMode::GameWan => Self {
                 min_bitrate_kbps: 3_000,
@@ -226,6 +226,6 @@ mod tests {
         let s = cc.on_feedback(10_800, &lan_ack); // 0.8 ms RTT
         assert!(s.is_lan_fastpath);
         assert_eq!(s.fec_ratio, 0.0);
-        assert!(s.target_bitrate_kbps > 80_000);
+        assert!(s.target_bitrate_kbps > 20_000);
     }
 }

@@ -171,7 +171,7 @@ pub async fn run_host_service(
     mut stop_rx: mpsc::Receiver<()>,
 ) -> Result<()> {
     let gpu = probe_gpu_and_nvenc()?;
-    let sock = Arc::new(UdpSocket::bind(format!("0.0.0.0:{port}")).await?);
+    let sock = Arc::new(rustsec_net::bind_streaming_udp(&format!("0.0.0.0:{port}"))?);
     let actual_port = sock.local_addr()?.port();
     let lan_ip = detect_local_lan_ipv4();
     let stun = probe_nat(&sock).await;
@@ -369,6 +369,7 @@ pub async fn run_host_service(
     }
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let force_keyframe_flag = Arc::new(AtomicBool::new(true));
     let target_bitrate_atomic = Arc::new(AtomicU32::new(transport.target_bitrate_kbps()));
     let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(3);
     let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(8);
@@ -376,6 +377,7 @@ pub async fn run_host_service(
     // 1. Dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
     {
         let stop_t = Arc::clone(&stop_flag);
+        let kf_t = Arc::clone(&force_keyframe_flag);
         let br_t = Arc::clone(&target_bitrate_atomic);
         let shared_t = Arc::clone(&shared);
         let target_fps = profile.target_fps.clamp(30, 120);
@@ -432,16 +434,19 @@ pub async fn run_host_service(
                         let tick_start = Instant::now();
                         enc.set_bitrate_kbps(br_t.load(Ordering::Relaxed));
 
+                        let need_kf = kf_t.swap(false, Ordering::Relaxed);
                         let tex_opt = match cap.capture_gpu_texture(8) {
                             Ok(Some((tex, _))) => Some(tex),
-                            Ok(None) if frame_id < 3 => cap.last_gpu_texture(),
+                            Ok(None) if need_kf || frame_id < 10 => cap
+                                .last_gpu_texture()
+                                .or_else(|| cap.create_test_bgra_texture().ok()),
                             _ => None,
                         };
 
                         if let Some(bgra_tex) = tex_opt {
                             if let Ok(nv12_tex) = conv.convert(&bgra_tex) {
                                 frame_id = frame_id.wrapping_add(1);
-                                if frame_id == 1 || frame_id % 180 == 0 {
+                                if need_kf || frame_id <= 2 || frame_id % 60 == 0 {
                                     enc.force_keyframe();
                                 }
                                 if let Ok(Some(bs)) =
@@ -453,7 +458,7 @@ pub async fn run_host_service(
                                             codec: bs.codec,
                                             width: enc.width as u16,
                                             height: enc.height as u16,
-                                            is_keyframe: bs.is_keyframe,
+                                            is_keyframe: bs.is_keyframe || need_kf || frame_id <= 2,
                                             encode_us: bs.encode_us,
                                             bitrate_kbps: enc.current_bitrate_kbps,
                                             data: bs.data,
@@ -558,8 +563,12 @@ pub async fn run_host_service(
                     ReceivedEvent::InputMouse(m) => injector.inject_mouse(&m),
                     ReceivedEvent::InputKey(k) => injector.inject_key(&k),
                     ReceivedEvent::InputGamepad(g) => injector.inject_gamepad(&g),
-                    ReceivedEvent::AckFeedback(_) => {
+                    ReceivedEvent::AckFeedback(ack) => {
                         target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
+                        // Instant keyframe recovery if client reports 0 fps or >3% packet loss!
+                        if ack.recv_fps_x10 == 0 || ack.loss_permille > 30 {
+                            force_keyframe_flag.store(true, Ordering::Relaxed);
+                        }
                     }
                     ReceivedEvent::KeepAlive => {}
                     _ => {}
@@ -590,7 +599,7 @@ pub async fn run_client_session_wan(
     shared: Arc<Mutex<SharedStreamState>>,
     input_rx: mpsc::Receiver<OutgoingInput>,
 ) -> Result<()> {
-    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
     let local_port = sock.local_addr()?.port();
     let lan_ip = detect_local_lan_ipv4();
     let stun = probe_nat(&sock).await;
@@ -657,7 +666,7 @@ pub async fn run_client_session(
     shared: Arc<Mutex<SharedStreamState>>,
     input_rx: mpsc::Receiver<OutgoingInput>,
 ) -> Result<()> {
-    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
     {
         let mut st = shared.lock().unwrap();
         st.client_running = true;

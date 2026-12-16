@@ -128,7 +128,7 @@ impl RustsecTransport {
     }
 
     /// Splits a compressed video frame into MTU-safe shards + adaptive FEC parity,
-    /// encrypts each shard, and paces transmission smoothly over WAN.
+    /// encrypts each shard, and paces micro-bursts smoothly so Wi-Fi/4G queues never overflow.
     pub async fn send_video_frame(
         &mut self,
         frame_id: u32,
@@ -138,9 +138,17 @@ impl RustsecTransport {
         is_keyframe: bool,
         frame_bytes: &[u8],
     ) -> Result<usize> {
-        let fec_ratio = self.congestion.snapshot().fec_ratio;
+        // Always guard Keyframes (VPS/SPS/PPS IDR) with >=15% RS-FEC even on Wi-Fi LAN so
+        // a single lost Wi-Fi packet never blanks the decoder!
+        let mut fec_ratio = self.congestion.snapshot().fec_ratio;
+        if is_keyframe {
+            fec_ratio = fec_ratio.max(0.18);
+        } else if frame_bytes.len() > 16_000 {
+            fec_ratio = fec_ratio.max(0.08);
+        }
+
         let shards = encode_frame_shards(frame_id, codec, width, height, frame_bytes, fec_ratio)?;
-        let pacing = self.congestion.pacing_interval(shards.len());
+        let count = shards.len();
 
         let mut base_flags = 0u16;
         if is_keyframe {
@@ -153,7 +161,8 @@ impl RustsecTransport {
             base_flags |= FLAG_HDR_10BIT;
         }
 
-        let count = shards.len();
+        // Micro-burst pacing: yield briefly every 6 shards (~7 KB) so neither Windows NIC
+        // nor home Wi-Fi AP / Android SO_RCVBUF drops large IDR keyframes!
         for (idx, shard) in shards.iter().enumerate() {
             let ptype = if shard.is_parity {
                 PacketType::VideoFec
@@ -161,8 +170,13 @@ impl RustsecTransport {
                 PacketType::VideoData
             };
             self.send_raw(ptype, base_flags, &shard.payload).await?;
-            if !pacing.is_zero() && idx + 1 < count {
-                tokio::time::sleep(pacing).await;
+            if count > 8 && (idx + 1) % 6 == 0 && idx + 1 < count {
+                // Fine-grained 120us spin-yield avoids Windows' 15ms sleep granularity while smoothing Wi-Fi bursts
+                let pace_until = std::time::Instant::now() + std::time::Duration::from_micros(120);
+                tokio::task::yield_now().await;
+                while std::time::Instant::now() < pace_until {
+                    std::hint::spin_loop();
+                }
             }
         }
         Ok(count)
@@ -210,6 +224,12 @@ impl RustsecTransport {
         }
         let lost = expected - self.rx_packets;
         ((lost * 1000) / expected).min(1000) as u16
+    }
+
+    /// Resets rolling loss counters periodically so HUD reflects current link health instead of stale startup spikes.
+    pub fn reset_loss_window(&mut self) {
+        self.rx_packets = 0;
+        self.rx_expected_base = None;
     }
 
     /// Receives and authenticates the next event from the peer.

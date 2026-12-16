@@ -20,6 +20,7 @@ class HardwareVideoDecoder(private val surface: Surface) {
     private var currentWidth: Int = 0
     private var currentHeight: Int = 0
     private var ptsCounter: Long = 0
+    private var receivedFirstKeyframe: Boolean = false
     private val running = AtomicBoolean(false)
     private var outputThread: Thread? = null
     private val lock = Any()
@@ -34,10 +35,21 @@ class HardwareVideoDecoder(private val surface: Surface) {
         if (data.isEmpty() || !surface.isValid) return
 
         synchronized(lock) {
+            val frameIsKey = isKeyframe || containsConfigOrIdrNal(codecId, data)
             if (codec == null || codecId != currentCodecId || width != currentWidth || height != currentHeight) {
+                if (!frameIsKey) {
+                    // Wait for the first complete IDR/VPS/SPS keyframe so MediaTek MediaCodec starts cleanly
+                    return
+                }
                 if (!configure(codecId, width, height)) {
                     return
                 }
+                receivedFirstKeyframe = false
+            }
+
+            if (!receivedFirstKeyframe) {
+                if (!frameIsKey) return
+                receivedFirstKeyframe = true
             }
 
             val mc = codec ?: return
@@ -50,7 +62,7 @@ class HardwareVideoDecoder(private val surface: Surface) {
                         inputBuf.put(data)
                         val ptsUs = ptsCounter * 8_333L // 120Hz timestamp pacing
                         ptsCounter++
-                        val flags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                        val flags = if (frameIsKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                         mc.queueInputBuffer(inputIndex, 0, data.size, ptsUs, flags)
                     }
                 }
@@ -59,6 +71,36 @@ class HardwareVideoDecoder(private val surface: Surface) {
                 releaseLocked()
             }
         }
+    }
+
+    /** Inspects Annex-B start codes (`00 00 01` or `00 00 00 01`) for HEVC VPS/SPS/IDR or H.264 SPS/IDR. */
+    private fun containsConfigOrIdrNal(codecId: Int, data: ByteArray): Boolean {
+        val limit = minOf(data.size - 4, 256)
+        var i = 0
+        while (i < limit) {
+            val is3 = data[i].toInt() == 0 && data[i + 1].toInt() == 0 && data[i + 2].toInt() == 1
+            val is4 = i + 4 < data.size && data[i].toInt() == 0 && data[i + 1].toInt() == 0 &&
+                data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1
+            if (is3 || is4) {
+                val nalIdx = if (is4) i + 4 else i + 3
+                if (nalIdx < data.size) {
+                    val b = data[nalIdx].toInt() and 0xFF
+                    if (codecId == 1 || codecId == 2) {
+                        val nalType = (b shr 1) and 0x3F
+                        // HEVC: 32=VPS, 33=SPS, 34=PPS, 19/20=IDR
+                        if (nalType == 32 || nalType == 33 || nalType == 19 || nalType == 20) return true
+                    } else if (codecId == 3) {
+                        val nalType = b and 0x1F
+                        // H.264: 7=SPS, 8=PPS, 5=IDR
+                        if (nalType == 7 || nalType == 5) return true
+                    }
+                }
+                i = nalIdx + 1
+            } else {
+                i++
+            }
+        }
+        return false
     }
 
     private fun configure(codecId: Int, width: Int, height: Int): Boolean {
