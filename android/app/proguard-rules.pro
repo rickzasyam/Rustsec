@@ -1,0 +1,2 @@
+-keep class com.rustsec.client.RustsecNative { *; }
+-keep interface com.rustsec.client.StreamCallback { *; }

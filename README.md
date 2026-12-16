@@ -34,6 +34,7 @@ Ultra-lightweight (**7.67 MB** unified native `rustsec.exe` — zero Electron!),
 | `rustsec-signaling` | Standalone 2.24 MB WebSocket Signaling + Emergency Zero-Knowledge UDP Relay Server |
 | `rustsec-capture` | Windows Media & Input Engine: Zero-Copy DXGI Capture, GPU BGRA↔NV12/RGBA VideoProcessors, Hardware NVENC MFT Encoder, D3D11 DXVA GPU Video Decoder, WASAPI Loopback/Playback Audio, `SendInput`, and active `vigem-rust` ViGEmBus Xbox 360 + rumble backend |
 | `rustsec-app` (`rustsec.exe`) | Unified Native GUI App (Host + Client + WAN Signaling Connect + Zoom/Pan + Full Input + Telemetry HUD) + CLI (`diag`, `bench`, `host`, `connect`) |
+| `rustsec-android-ffi` + `android/` | Native Android ARM64 Client (`rustsec-android.apk`) — 120Hz MediaTek/Android `KEY_LOW_LATENCY` MediaCodec, 48kHz AudioTrack, Chrome Remote Desktop Pinch-to-Zoom & Trackpad, Auto **EasySMX M15** Game Mode + Rumble |
 
 ---
 

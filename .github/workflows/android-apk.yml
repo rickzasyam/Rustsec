@@ -1,0 +1,79 @@
+name: Build Android APK (ARM64)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'crates/rustsec-protocol/**'
+      - 'crates/rustsec-net/**'
+      - 'crates/rustsec-android-ffi/**'
+      - 'android/**'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Build librustsec_android.so (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+        run: |
+          echo "Using NDK: $ANDROID_NDK_HOME"
+          mkdir -p android/app/src/main/jniLibs
+          cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p rustsec-android-ffi
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Assemble signed installable APK
+        working-directory: android
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk ../rustsec-android.apk
+          ls -lh ../rustsec-android.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustsec-android-arm64-apk
+          path: rustsec-android.apk
+
+      - name: Publish APK to GitHub Release (android-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view android-latest >/dev/null 2>&1; then
+            gh release upload android-latest rustsec-android.apk --clobber
+          else
+            gh release create android-latest rustsec-android.apk \
+              --title "Rustsec Android Client (ARM64 — Latest)" \
+              --notes "Native Android ARM64 APK (Xiaomi 11T 120Hz / MediaTek low-latency, EasySMX M15 XInput + Rumble, Chrome Remote Desktop pinch-to-zoom & trackpad, Zero-VPN LAN/WAN P2P)." \
+              --prerelease
+          fi

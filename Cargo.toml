@@ -6,6 +6,7 @@ members = [
     "crates/rustsec-signaling",
     "crates/rustsec-capture",
     "crates/rustsec-app",
+    "crates/rustsec-android-ffi",
 ]
 
 [workspace.package]
