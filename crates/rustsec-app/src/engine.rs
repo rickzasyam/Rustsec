@@ -286,298 +286,326 @@ pub async fn run_host_service(
         }));
     }
 
-    // Wait for EITHER direct LAN probe OR Signaling-coordinated WAN UDP hole-punch!
-    let mut probe_buf = [0u8; 2048];
-    let mut temp_cipher = rustsec_protocol::crypto::SessionCipher::from_shared_secret(
-        &shared_secret,
-        1,
-        PeerRole::Host,
-    );
+    // Persistent Host Accept Loop: seamlessly handles repeated connects, disconnects & reconnects!
+    'host_outer: loop {
+        let mut probe_buf = [0u8; 2048];
+        let mut active_client: Option<(SocketAddr, PathKind, u32)> = None;
 
-    let mut active_client: Option<(SocketAddr, PathKind, u32)> = None;
-    while active_client.is_none() {
-        tokio::select! {
-            _ = stop_rx.recv() => {
-                lan_task.abort();
-                if let Some(t) = sig_task { t.abort(); }
-                shared.lock().unwrap().host_running = false;
-                return Ok(());
-            }
-            Some((sid, remote_cands, relay)) = wan_punch_rx.recv() => {
-                if let Ok(outcome) = establish_p2p_path(
-                    &sock,
-                    sid,
-                    &shared_secret,
-                    PeerRole::Host,
-                    &remote_cands,
-                    relay,
-                    Duration::from_secs(6),
-                ).await {
-                    active_client = Some((outcome.remote_addr, outcome.path_kind, sid));
+        while active_client.is_none() {
+            tokio::select! {
+                _ = stop_rx.recv() => {
+                    break 'host_outer;
                 }
-            }
-            Ok((n, src)) = sock.recv_from(&mut probe_buf) => {
-                if let Ok((hdr, payload)) = temp_cipher.open_packet(&probe_buf[..n]) {
-                    if hdr.packet_type == rustsec_protocol::packet::PacketType::PunchProbe {
-                        let ack_hdr = rustsec_protocol::packet::PacketHeader::new(
-                            rustsec_protocol::packet::PacketType::PunchAck,
-                            0,
-                            hdr.session_id,
-                            hdr.seq + 1,
-                            now_us_u32(),
-                            0,
+                Some((sid, remote_cands, relay)) = wan_punch_rx.recv() => {
+                    if let Ok(outcome) = establish_p2p_path(
+                        &sock,
+                        sid,
+                        &shared_secret,
+                        PeerRole::Host,
+                        &remote_cands,
+                        relay,
+                        Duration::from_secs(6),
+                    ).await {
+                        active_client = Some((outcome.remote_addr, outcome.path_kind, sid));
+                    }
+                }
+                Ok((n, src)) = sock.recv_from(&mut probe_buf) => {
+                    // Use fresh cipher per handshake check so reconnecting clients with fresh seq=2 are always accepted!
+                    if let Ok(raw_hdr) = rustsec_protocol::packet::PacketHeader::decode(&probe_buf[..n]) {
+                        let mut temp_cipher = rustsec_protocol::crypto::SessionCipher::from_shared_secret(
+                            &shared_secret,
+                            raw_hdr.session_id,
+                            PeerRole::Host,
                         );
-                        if let Ok(wire) = temp_cipher.seal_packet(ack_hdr, &payload) {
-                            let _ = sock.send_to(&wire, src).await;
+                        if let Ok((hdr, payload)) = temp_cipher.open_packet(&probe_buf[..n]) {
+                            if hdr.packet_type == rustsec_protocol::packet::PacketType::PunchProbe {
+                                let ack_hdr = rustsec_protocol::packet::PacketHeader::new(
+                                    rustsec_protocol::packet::PacketType::PunchAck,
+                                    0,
+                                    hdr.session_id,
+                                    hdr.seq + 1,
+                                    now_us_u32(),
+                                    0,
+                                );
+                                if let Ok(wire) = temp_cipher.seal_packet(ack_hdr, &payload) {
+                                    let _ = sock.send_to(&wire, src).await;
+                                }
+                                let path = match src.ip() {
+                                    std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() => PathKind::DirectLan,
+                                    std::net::IpAddr::V6(_) => PathKind::DirectP2pV6,
+                                    _ => PathKind::DirectP2pV4,
+                                };
+                                active_client = Some((src, path, hdr.session_id));
+                            }
                         }
-                        let path = match src.ip() {
-                            std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() => PathKind::DirectLan,
-                            std::net::IpAddr::V6(_) => PathKind::DirectP2pV6,
-                            _ => PathKind::DirectP2pV4,
-                        };
-                        active_client = Some((src, path, hdr.session_id));
                     }
                 }
             }
         }
-    }
 
-    let (client_addr, path_kind, session_id) = active_client.unwrap();
-    let mut transport = RustsecTransport::new(
-        Arc::clone(&sock),
-        client_addr,
-        path_kind,
-        session_id,
-        &shared_secret,
-        PeerRole::Host,
-        mode,
-    );
+        let (client_addr, path_kind, session_id) = active_client.unwrap();
+        let mut transport = RustsecTransport::new(
+            Arc::clone(&sock),
+            client_addr,
+            path_kind,
+            session_id,
+            &shared_secret,
+            PeerRole::Host,
+            mode,
+        );
 
-    let profile = StreamProfile::for_mode(mode);
-    let mut injector = WindowsInputInjector::new();
-    let mut last_rumble = (0u8, 0u8);
+        let profile = StreamProfile::for_mode(mode);
+        let mut injector = WindowsInputInjector::new();
+        let mut last_rumble = (0u8, 0u8);
 
-    {
-        let mut st = shared.lock().unwrap();
-        st.log(format!(
-            "Client connected via {path_kind} ({client_addr}) | {}",
-            injector.virtual_gamepad.status_message
-        ));
-        st.hud.connected = true;
-        st.hud.path_label = path_kind.to_string();
-        st.hud.remote_addr = client_addr.to_string();
-    }
+        {
+            let mut st = shared.lock().unwrap();
+            st.log(format!(
+                "Client connected via {path_kind} ({client_addr}) | {}",
+                injector.virtual_gamepad.status_message
+            ));
+            st.hud.connected = true;
+            st.hud.path_label = path_kind.to_string();
+            st.hud.remote_addr = client_addr.to_string();
+        }
 
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let force_keyframe_flag = Arc::new(AtomicBool::new(true));
-    let target_bitrate_atomic = Arc::new(AtomicU32::new(transport.target_bitrate_kbps()));
-    let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(3);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(8);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let force_keyframe_flag = Arc::new(AtomicBool::new(true));
+        let target_bitrate_atomic = Arc::new(AtomicU32::new(transport.target_bitrate_kbps()));
+        let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(3);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(8);
 
-    // 1. Dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
-    {
-        let stop_t = Arc::clone(&stop_flag);
-        let kf_t = Arc::clone(&force_keyframe_flag);
-        let br_t = Arc::clone(&target_bitrate_atomic);
-        let shared_t = Arc::clone(&shared);
-        let target_fps = profile.target_fps.clamp(30, 120);
+        // 1. Dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
+        let vid_thread = {
+            let stop_t = Arc::clone(&stop_flag);
+            let kf_t = Arc::clone(&force_keyframe_flag);
+            let br_t = Arc::clone(&target_bitrate_atomic);
+            let shared_t = Arc::clone(&shared);
+            let target_fps = profile.target_fps.clamp(30, 120);
 
-        std::thread::Builder::new()
-            .name("rustsec-nvenc-host".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                {
-                    let Ok(mut cap) = rustsec_capture::dxgi::DxgiCapturer::new(0) else {
-                        shared_t.lock().unwrap().log("DXGI capture init failed.");
-                        return;
-                    };
-                    let Ok(conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
-                        cap.device(),
-                        cap.context(),
-                        cap.width,
-                        cap.height,
-                        cap.width,
-                        cap.height,
-                    ) else {
-                        shared_t.lock().unwrap().log("GPU BGRA->NV12 init failed.");
-                        return;
-                    };
-                    let init_kbps = br_t.load(Ordering::Relaxed);
-                    let Ok(mut enc) = rustsec_capture::hw_encoder::HwVideoEncoder::new(
-                        cap.device(),
-                        conv.out_width,
-                        conv.out_height,
-                        target_fps,
-                        init_kbps,
-                        true,
-                    ) else {
-                        shared_t
-                            .lock()
-                            .unwrap()
-                            .log("Hardware NVENC MFT init failed.");
-                        return;
-                    };
-                    enc.force_keyframe();
+            std::thread::Builder::new()
+                .name("rustsec-nvenc-host".into())
+                .spawn(move || {
+                    #[cfg(windows)]
                     {
-                        let mut st = shared_t.lock().unwrap();
-                        st.log(format!(
-                            "Zero-Copy GPU Pipeline ACTIVE: {} ({:?}, {}x{} @ {}fps)",
-                            enc.encoder_name, enc.codec, conv.out_width, conv.out_height, target_fps
-                        ));
-                        st.hud.codec_label = format!("{} ({:?})", enc.encoder_name, enc.codec);
-                    }
-
-                    let frame_period = Duration::from_micros(1_000_000 / target_fps as u64);
-                    let mut frame_id = 0u32;
-
-                    while !stop_t.load(Ordering::Relaxed) {
-                        let tick_start = Instant::now();
-                        enc.set_bitrate_kbps(br_t.load(Ordering::Relaxed));
-
-                        let need_kf = kf_t.swap(false, Ordering::Relaxed);
-                        let tex_opt = match cap.capture_gpu_texture(8) {
-                            Ok(Some((tex, _))) => Some(tex),
-                            Ok(None) if need_kf || frame_id < 10 => cap
-                                .last_gpu_texture()
-                                .or_else(|| cap.create_test_bgra_texture().ok()),
-                            _ => None,
+                        let Ok(mut cap) = rustsec_capture::dxgi::DxgiCapturer::new(0) else {
+                            shared_t.lock().unwrap().log("DXGI capture init failed.");
+                            return;
                         };
+                        let Ok(conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
+                            cap.device(),
+                            cap.context(),
+                            cap.width,
+                            cap.height,
+                            cap.width,
+                            cap.height,
+                        ) else {
+                            shared_t.lock().unwrap().log("GPU BGRA->NV12 init failed.");
+                            return;
+                        };
+                        let init_kbps = br_t.load(Ordering::Relaxed);
+                        let Ok(mut enc) = rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                            cap.device(),
+                            conv.out_width,
+                            conv.out_height,
+                            target_fps,
+                            init_kbps,
+                            true,
+                        ) else {
+                            shared_t
+                                .lock()
+                                .unwrap()
+                                .log("Hardware NVENC MFT init failed.");
+                            return;
+                        };
+                        enc.force_keyframe();
+                        {
+                            let mut st = shared_t.lock().unwrap();
+                            st.log(format!(
+                                "Zero-Copy GPU Pipeline ACTIVE: {} ({:?}, {}x{} @ {}fps)",
+                                enc.encoder_name, enc.codec, conv.out_width, conv.out_height, target_fps
+                            ));
+                            st.hud.codec_label = format!("{} ({:?})", enc.encoder_name, enc.codec);
+                        }
 
-                        if let Some(bgra_tex) = tex_opt {
-                            if let Ok(nv12_tex) = conv.convert(&bgra_tex) {
-                                frame_id = frame_id.wrapping_add(1);
-                                if need_kf || frame_id <= 2 || frame_id % 60 == 0 {
-                                    enc.force_keyframe();
-                                }
-                                if let Ok(Some(bs)) =
-                                    enc.encode_nv12_texture(&nv12_tex, frame_id as u64)
-                                {
-                                    if bs.data.len() < 4_000_000 {
-                                        let pkt = EncodedVideoPacket {
-                                            frame_id,
-                                            codec: bs.codec,
-                                            width: enc.width as u16,
-                                            height: enc.height as u16,
-                                            is_keyframe: bs.is_keyframe || need_kf || frame_id <= 2,
-                                            encode_us: bs.encode_us,
-                                            bitrate_kbps: enc.current_bitrate_kbps,
-                                            data: bs.data,
-                                        };
-                                        let _ = frame_tx.try_send(pkt);
+                        let frame_period = Duration::from_micros(1_000_000 / target_fps as u64);
+                        let mut frame_id = 0u32;
+
+                        while !stop_t.load(Ordering::Relaxed) {
+                            let tick_start = Instant::now();
+                            enc.set_bitrate_kbps(br_t.load(Ordering::Relaxed));
+
+                            let need_kf = kf_t.swap(false, Ordering::Relaxed);
+                            let tex_opt = match cap.capture_gpu_texture(8) {
+                                Ok(Some((tex, _))) => Some(tex),
+                                Ok(None) if need_kf || frame_id < 10 => cap
+                                    .last_gpu_texture()
+                                    .or_else(|| cap.create_test_bgra_texture().ok()),
+                                _ => None,
+                            };
+
+                            if let Some(bgra_tex) = tex_opt {
+                                if let Ok(nv12_tex) = conv.convert(&bgra_tex) {
+                                    frame_id = frame_id.wrapping_add(1);
+                                    if need_kf || frame_id <= 2 || frame_id % 60 == 0 {
+                                        enc.force_keyframe();
+                                    }
+                                    if let Ok(Some(bs)) =
+                                        enc.encode_nv12_texture(&nv12_tex, frame_id as u64)
+                                    {
+                                        if bs.data.len() < 4_000_000 {
+                                            let pkt = EncodedVideoPacket {
+                                                frame_id,
+                                                codec: bs.codec,
+                                                width: enc.width as u16,
+                                                height: enc.height as u16,
+                                                is_keyframe: bs.is_keyframe || need_kf || frame_id <= 2,
+                                                encode_us: bs.encode_us,
+                                                bitrate_kbps: enc.current_bitrate_kbps,
+                                                data: bs.data,
+                                            };
+                                            let _ = frame_tx.try_send(pkt);
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        let elapsed = tick_start.elapsed();
-                        if elapsed < frame_period {
-                            std::thread::sleep(frame_period - elapsed);
-                        }
-                    }
-                }
-            })?;
-    }
-
-    // 2. Dedicated OS thread for 10ms WASAPI Loopback Audio Capture (48 kHz Stereo IMA-ADPCM)
-    {
-        let stop_a = Arc::clone(&stop_flag);
-        let shared_a = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("rustsec-wasapi-cap".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                match rustsec_capture::audio_wasapi::WasapiLoopbackCapturer::new() {
-                    Ok(mut cap) => {
-                        {
-                            let mut st = shared_a.lock().unwrap();
-                            st.hud.audio_active = true;
-                            st.log("WASAPI 48kHz Stereo 10ms Loopback Audio ACTIVE.");
-                        }
-                        while !stop_a.load(Ordering::Relaxed) {
-                            for pcm in cap.poll_10ms_frames() {
-                                if !is_silent_pcm(&pcm) {
-                                    let enc = encode_stereo_adpcm(&pcm);
-                                    let _ = audio_tx.try_send(enc);
-                                }
+                            let elapsed = tick_start.elapsed();
+                            if elapsed < frame_period {
+                                std::thread::sleep(frame_period - elapsed);
                             }
-                            std::thread::sleep(Duration::from_millis(5));
                         }
                     }
-                    Err(e) => {
-                        shared_a
-                            .lock()
-                            .unwrap()
-                            .log(format!("WASAPI audio loopback unavailable: {e}"));
-                    }
-                }
-            })?;
-    }
+                })?
+        };
 
-    let mut rumble_ticker = tokio::time::interval(Duration::from_millis(25));
-    let mut fps_counter = 0u32;
-    let mut fps_window = Instant::now();
-
-    loop {
-        tokio::select! {
-            _ = stop_rx.recv() => {
-                break;
-            }
-            Some(audio_pkt) = audio_rx.recv() => {
-                let _ = transport.send_audio_packet(&audio_pkt).await;
-            }
-            Some(pkt) = frame_rx.recv() => {
-                let _ = transport.send_video_frame(
-                    pkt.frame_id,
-                    pkt.codec,
-                    pkt.width,
-                    pkt.height,
-                    pkt.is_keyframe,
-                    &pkt.data,
-                ).await;
-                fps_counter += 1;
-
-                if fps_window.elapsed() >= Duration::from_millis(500) {
-                    let fps = fps_counter as f32 / fps_window.elapsed().as_secs_f32();
-                    fps_counter = 0;
-                    fps_window = Instant::now();
-                    let tel = transport.telemetry();
-                    target_bitrate_atomic.store(tel.congestion.target_bitrate_kbps, Ordering::Relaxed);
-                    let mut st = shared.lock().unwrap();
-                    st.hud.fps = fps;
-                    st.hud.rtt_ms = tel.congestion.rtt_ms;
-                    st.hud.bitrate_kbps = pkt.bitrate_kbps;
-                    st.hud.loss_percent = tel.congestion.loss_percent;
-                    st.hud.fec_percent = tel.congestion.fec_ratio * 100.0;
-                    st.hud.capture_or_decode_ms = pkt.encode_us as f32 / 1000.0;
-                }
-            }
-            _ = rumble_ticker.tick() => {
-                let cur_rumble = injector.current_rumble();
-                if cur_rumble != last_rumble {
-                    last_rumble = cur_rumble;
-                    let _ = transport.send_gamepad_rumble(cur_rumble.0, cur_rumble.1).await;
-                }
-            }
-            Ok(Some(ev)) = transport.recv_event() => {
-                match ev {
-                    ReceivedEvent::InputMouse(m) => injector.inject_mouse(&m),
-                    ReceivedEvent::InputKey(k) => injector.inject_key(&k),
-                    ReceivedEvent::InputGamepad(g) => injector.inject_gamepad(&g),
-                    ReceivedEvent::AckFeedback(ack) => {
-                        target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
-                        // Instant keyframe recovery if client reports 0 fps or >3% packet loss!
-                        if ack.recv_fps_x10 == 0 || ack.loss_permille > 30 {
-                            force_keyframe_flag.store(true, Ordering::Relaxed);
+        // 2. Dedicated OS thread for 10ms WASAPI Loopback Audio Capture (48 kHz Stereo IMA-ADPCM)
+        let aud_thread = {
+            let stop_a = Arc::clone(&stop_flag);
+            let shared_a = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("rustsec-wasapi-cap".into())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    match rustsec_capture::audio_wasapi::WasapiLoopbackCapturer::new() {
+                        Ok(mut cap) => {
+                            {
+                                let mut st = shared_a.lock().unwrap();
+                                st.hud.audio_active = true;
+                                st.log("WASAPI 48kHz Stereo 10ms Loopback Audio ACTIVE.");
+                            }
+                            while !stop_a.load(Ordering::Relaxed) {
+                                for pcm in cap.poll_10ms_frames() {
+                                    if !is_silent_pcm(&pcm) {
+                                        let enc = encode_stereo_adpcm(&pcm);
+                                        let _ = audio_tx.try_send(enc);
+                                    }
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        Err(e) => {
+                            shared_a
+                                .lock()
+                                .unwrap()
+                                .log(format!("WASAPI audio loopback unavailable: {e}"));
                         }
                     }
-                    ReceivedEvent::KeepAlive => {}
-                    _ => {}
+                })?
+        };
+
+        let mut rumble_ticker = tokio::time::interval(Duration::from_millis(25));
+        let mut watchdog = tokio::time::interval(Duration::from_secs(1));
+        let mut last_client_seen = Instant::now();
+        let mut fps_counter = 0u32;
+        let mut fps_window = Instant::now();
+        let mut stop_host_requested = false;
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.recv() => {
+                    stop_host_requested = true;
+                    break;
+                }
+                _ = watchdog.tick() => {
+                    if last_client_seen.elapsed() > Duration::from_secs(5) {
+                        shared.lock().unwrap().log("Client timed out (5s idle) — ready for next connection.");
+                        break;
+                    }
+                }
+                Some(audio_pkt) = audio_rx.recv() => {
+                    let _ = transport.send_audio_packet(&audio_pkt).await;
+                }
+                Some(pkt) = frame_rx.recv() => {
+                    let _ = transport.send_video_frame(
+                        pkt.frame_id,
+                        pkt.codec,
+                        pkt.width,
+                        pkt.height,
+                        pkt.is_keyframe,
+                        &pkt.data,
+                    ).await;
+                    fps_counter += 1;
+
+                    if fps_window.elapsed() >= Duration::from_millis(500) {
+                        let fps = fps_counter as f32 / fps_window.elapsed().as_secs_f32();
+                        fps_counter = 0;
+                        fps_window = Instant::now();
+                        let tel = transport.telemetry();
+                        target_bitrate_atomic.store(tel.congestion.target_bitrate_kbps, Ordering::Relaxed);
+                        let mut st = shared.lock().unwrap();
+                        st.hud.fps = fps;
+                        st.hud.rtt_ms = tel.congestion.rtt_ms;
+                        st.hud.bitrate_kbps = pkt.bitrate_kbps;
+                        st.hud.loss_percent = tel.congestion.loss_percent;
+                        st.hud.fec_percent = tel.congestion.fec_ratio * 100.0;
+                        st.hud.capture_or_decode_ms = pkt.encode_us as f32 / 1000.0;
+                    }
+                }
+                _ = rumble_ticker.tick() => {
+                    let cur_rumble = injector.current_rumble();
+                    if cur_rumble != last_rumble {
+                        last_rumble = cur_rumble;
+                        let _ = transport.send_gamepad_rumble(cur_rumble.0, cur_rumble.1).await;
+                    }
+                }
+                Ok(Some(ev)) = transport.recv_event() => {
+                    last_client_seen = Instant::now();
+                    match ev {
+                        ReceivedEvent::InputMouse(m) => injector.inject_mouse(&m),
+                        ReceivedEvent::InputKey(k) => injector.inject_key(&k),
+                        ReceivedEvent::InputGamepad(g) => injector.inject_gamepad(&g),
+                        ReceivedEvent::AckFeedback(ack) => {
+                            target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
+                            if ack.recv_fps_x10 == 0 || ack.loss_permille > 30 {
+                                force_keyframe_flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        ReceivedEvent::Disconnect => {
+                            shared.lock().unwrap().log("Client disconnected cleanly — ready for next connection.");
+                            break;
+                        }
+                        ReceivedEvent::KeepAlive => {}
+                        _ => {}
+                    }
                 }
             }
         }
+
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = vid_thread.join();
+        let _ = aud_thread.join();
+        {
+            let mut st = shared.lock().unwrap();
+            st.hud.connected = false;
+            st.hud.audio_active = false;
+            st.hud.fps = 0.0;
+        }
+        if stop_host_requested {
+            break 'host_outer;
+        }
     }
 
-    stop_flag.store(true, Ordering::Relaxed);
     lan_task.abort();
     if let Some(t) = sig_task {
         t.abort();
@@ -858,7 +886,10 @@ async fn run_client_loop(
                     OutgoingInput::SetAudioEnabled(en) => {
                         audio_enabled.store(en, Ordering::Relaxed);
                     }
-                    OutgoingInput::Disconnect => break,
+                    OutgoingInput::Disconnect => {
+                        let _ = transport.send_disconnect().await;
+                        break;
+                    }
                 }
             }
             _ = ack_interval.tick() => {

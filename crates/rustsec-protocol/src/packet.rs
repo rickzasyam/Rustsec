@@ -41,6 +41,7 @@ pub enum PacketType {
     BitrateHint = 13,
     ModeSwitch = 14,
     BridgePayload = 15,
+    Disconnect = 16,
 }
 
 impl TryFrom<u8> for PacketType {
@@ -63,6 +64,7 @@ impl TryFrom<u8> for PacketType {
             13 => Ok(Self::BitrateHint),
             14 => Ok(Self::ModeSwitch),
             15 => Ok(Self::BridgePayload),
+            16 => Ok(Self::Disconnect),
             other => Err(PacketError::UnknownPacketType(other)),
         }
     }

@@ -27,6 +27,7 @@ pub enum ReceivedEvent {
     AckFeedback(AckFeedback),
     BridgePayload(Vec<u8>),
     KeepAlive,
+    Disconnect,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +215,10 @@ impl RustsecTransport {
         self.send_raw(PacketType::KeepAlive, 0, &[]).await
     }
 
+    pub async fn send_disconnect(&mut self) -> Result<()> {
+        self.send_raw(PacketType::Disconnect, 0, &[]).await
+    }
+
     pub fn estimated_loss_permille(&self) -> u16 {
         let Some(base) = self.rx_expected_base else {
             return 0;
@@ -296,6 +301,7 @@ impl RustsecTransport {
             }
             PacketType::BridgePayload => Ok(Some(ReceivedEvent::BridgePayload(payload))),
             PacketType::KeepAlive => Ok(Some(ReceivedEvent::KeepAlive)),
+            PacketType::Disconnect => Ok(Some(ReceivedEvent::Disconnect)),
             _ => Ok(None),
         }
     }

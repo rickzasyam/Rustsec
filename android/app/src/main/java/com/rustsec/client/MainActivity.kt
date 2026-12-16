@@ -1,13 +1,21 @@
 package com.rustsec.client
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -17,284 +25,622 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 
-class MainActivity : AppCompatActivity() {
+data class DiscoveredComputer(
+    val displayName: String,
+    val subtitle: String,
+    val isWan: Boolean,
+    val directAddr: String,
+    val peerId: String
+)
 
-    private lateinit var directAddrEdit: EditText
-    private lateinit var secretEdit: EditText
-    private lateinit var signalingEdit: EditText
-    private lateinit var statusText: TextView
-    private lateinit var hostListContainer: LinearLayout
-    private lateinit var modeGroup: RadioGroup
+/**
+ * Parsec-inspired minimalist Android UI:
+ * - Sign In once with Username + Password (automatically pairs with rustsec.exe using the same account!)
+ * - Clean "Computers" Home Screen with Search, Reload, VPN warning banner, and 1-tap Connect cards
+ * - Bottom navigation: Computers | Settings | Sign Out
+ */
+class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences("rustsec_prefs", MODE_PRIVATE) }
 
+    private lateinit var rootContainer: FrameLayout
+    private var allComputers: List<DiscoveredComputer> = emptyList()
+    private var searchFilter: String = ""
+    private var activeTab: Int = 0 // 0 = Computers, 1 = Settings
+
+    private var computerListView: LinearLayout? = null
+    private var statusHintView: TextView? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        val root = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B1120"))
+        rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#111318"))
         }
+        setContentView(rootContainer)
+        renderCurrentScreen()
+    }
 
-        val col = LinearLayout(this).apply {
+    override fun onResume() {
+        super.onResume()
+        if (isSignedIn() && activeTab == 0) {
+            refreshComputers()
+        }
+    }
+
+    private fun isSignedIn(): Boolean =
+        !prefs.getString("account_user", "").isNullOrBlank() &&
+            !prefs.getString("account_secret", "").isNullOrBlank()
+
+    private fun renderCurrentScreen() {
+        rootContainer.removeAllViews()
+        if (!isSignedIn()) {
+            rootContainer.addView(buildLoginView())
+        } else {
+            rootContainer.addView(buildMainShell())
+            if (activeTab == 0) {
+                refreshComputers()
+            }
+        }
+    }
+
+    // ==================== 1. PARSEC-STYLE SIGN IN SCREEN ====================
+
+    private fun buildLoginView(): View {
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0E1117"))
+            isFillViewport = true
+        }
+        val wrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(24), dp(20), dp(32))
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(48), dp(28), dp(48))
         }
-        root.addView(col)
+        scroll.addView(wrap)
 
-        // Header
-        col.addView(TextView(this).apply {
+        val logo = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
+                bottomMargin = dp(14)
+            }
+        }
+        wrap.addView(logo)
+
+        wrap.addView(TextView(this).apply {
             text = "RUSTSEC"
-            textSize = 28f
-            setTextColor(Color.parseColor("#60A5FA"))
+            textSize = 26f
+            setTextColor(Color.WHITE)
             paint.isFakeBoldText = true
+            gravity = Gravity.CENTER
         })
-        col.addView(TextView(this).apply {
-            text = "Zero-VPN Remote Gaming & Desktop · 120Hz · EasySMX M15 + Chrome-RD Zoom"
+        wrap.addView(TextView(this).apply {
+            text = "Sign in with the same account as your PC"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(2), 0, dp(16))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(28))
         })
 
-        // Profile selector
-        col.addView(sectionLabel("Streaming Profile"))
-        modeGroup = RadioGroup(this).apply {
-            orientation = RadioGroup.HORIZONTAL
-            setPadding(0, dp(4), 0, dp(12))
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            background = roundedBg("#161B26", "#263043", 14)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
-        val rbGameLan = radioChip("Game LAN 120Hz", 1, true)
-        val rbGameWan = radioChip("Game WAN 4G/5G", 2, false)
-        val rbWork = radioChip("Work 4:4:4", 0, false)
-        modeGroup.addView(rbGameLan)
-        modeGroup.addView(rbGameWan)
-        modeGroup.addView(rbWork)
-        col.addView(modeGroup)
 
-        // Direct LAN / IP Quick Connect Card
-        val quickCard = cardBox()
-        quickCard.addView(sectionLabel("Direct Connect (LAN / IP:Port)"))
-        directAddrEdit = styledInput(
-            hint = "192.168.2.200:47960",
-            initial = prefs.getString("direct_addr", "192.168.2.200:47960") ?: "192.168.2.200:47960"
+        val userEdit = cleanInput("Username (e.g. Rickzasyam)", prefs.getString("last_user", "Rickzasyam") ?: "Rickzasyam")
+        val passEdit = cleanInput("Password / Pair PIN", "", password = true)
+        val serverEdit = cleanInput(
+            "WAN Signaling Server (optional, e.g. ws://...)",
+            prefs.getString("signaling_url", "") ?: ""
         )
-        quickCard.addView(directAddrEdit)
 
-        secretEdit = styledInput(
-            hint = "Account / Pair Secret",
-            initial = prefs.getString("secret", "rustsec-dev-token") ?: "rustsec-dev-token",
-            password = true
-        )
-        quickCard.addView(secretEdit)
+        card.addView(fieldLabel("Username"))
+        card.addView(userEdit)
+        card.addView(fieldLabel("Password"))
+        card.addView(passEdit)
+        card.addView(fieldLabel("WAN Server (Optional — leave blank for LAN)"))
+        card.addView(serverEdit)
 
-        quickCard.addView(actionButton("Connect Direct", "#2563EB") {
-            val addr = directAddrEdit.text.toString().trim()
-            val sec = secretEdit.text.toString()
-            if (addr.isEmpty() || !addr.contains(":")) {
-                Toast.makeText(this, "Enter IP:Port (e.g. 192.168.2.200:47960)", Toast.LENGTH_SHORT).show()
-                return@actionButton
+        val signInBtn = Button(this).apply {
+            text = "Sign In"
+            isAllCaps = false
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            background = roundedBg("#2563EB", "#3B82F6", 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(48)
+            ).apply { topMargin = dp(10) }
+            setOnClickListener {
+                val u = userEdit.text.toString().trim()
+                val p = passEdit.text.toString()
+                if (u.isEmpty() || p.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Please enter Username & Password", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val derived = try {
+                    RustsecNative.nativeDeriveAccountSecret(u, p)
+                } catch (_: Throwable) {
+                    "$u:$p"
+                }
+                prefs.edit()
+                    .putString("account_user", u)
+                    .putString("last_user", u)
+                    .putString("account_secret", derived)
+                    .putString("signaling_url", serverEdit.text.toString().trim())
+                    .apply()
+                activeTab = 0
+                renderCurrentScreen()
             }
-            savePrefs()
-            launchDirectStream(addr, sec)
-        })
-        col.addView(quickCard)
-
-        // Optional WAN Signaling Card
-        val wanCard = cardBox()
-        wanCard.addView(sectionLabel("Zero-VPN WAN Signaling Server (Optional)"))
-        signalingEdit = styledInput(
-            hint = "ws://your-jakarta-vps:8443",
-            initial = prefs.getString("signaling_url", "") ?: ""
-        )
-        wanCard.addView(signalingEdit)
-
-        wanCard.addView(actionButton("Scan LAN & WAN Computers", "#0F766E") {
-            savePrefs()
-            scanHosts()
-        })
-        col.addView(wanCard)
-
-        // Status + Discovered Computers List
-        statusText = TextView(this).apply {
-            text = "Scanning home Wi-Fi for Rustsec Hosts..."
-            textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, dp(12), 0, dp(8))
         }
-        col.addView(statusText)
+        card.addView(signInBtn)
+        wrap.addView(card)
 
-        hostListContainer = LinearLayout(this).apply {
+        return scroll
+    }
+
+    // ==================== 2. MAIN PARSEC-STYLE SHELL ====================
+
+    private fun buildMainShell(): View {
+        val shell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#181A1F"))
+        }
+
+        // Top Account Header Bar (matches Parsec mobile top-right badge!)
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            setBackgroundColor(Color.parseColor("#121419"))
+            setPadding(dp(16), dp(12), dp(18), dp(12))
+        }
+        val miniLogo = ImageView(this).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
+                marginEnd = dp(8)
+            }
+        }
+        val userName = prefs.getString("account_user", "User") ?: "User"
+        val userLabel = TextView(this).apply {
+            text = userName
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            paint.isFakeBoldText = true
+        }
+        topBar.addView(miniLogo)
+        topBar.addView(userLabel)
+        shell.addView(topBar)
+
+        // Content area (Computers or Settings)
+        val contentScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            isFillViewport = true
+        }
+        contentScroll.addView(if (activeTab == 0) buildComputersTab() else buildSettingsTab())
+        shell.addView(contentScroll)
+
+        // Bottom Navigation Bar (Computers | Settings | Sign Out)
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#121419"))
+            setPadding(dp(12), dp(10), dp(12), dp(14))
+        }
+        bottomBar.addView(navButton("Computers", activeTab == 0, "#38BDF8") {
+            activeTab = 0
+            renderCurrentScreen()
+        })
+        bottomBar.addView(navButton("Settings", activeTab == 1, "#38BDF8") {
+            activeTab = 1
+            renderCurrentScreen()
+        })
+        bottomBar.addView(navButton("Sign Out", false, "#F87171") {
+            prefs.edit().remove("account_user").remove("account_secret").apply()
+            renderCurrentScreen()
+        })
+        shell.addView(bottomBar)
+
+        return shell
+    }
+
+    // ==================== 3. COMPUTERS TAB (PARSEC STYLE) ====================
+
+    private fun buildComputersTab(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(22), dp(20), dp(24))
+        }
+
+        col.addView(TextView(this).apply {
+            text = "Computers"
+            textSize = 34f
+            setTextColor(Color.WHITE)
+        })
+        col.addView(TextView(this).apply {
+            text = "Connect to your computer in low-latency gaming & desktop mode."
+            textSize = 14f
+            setTextColor(Color.parseColor("#9CA3AF"))
+            setPadding(0, dp(6), 0, dp(16))
+        })
+
+        // Divider
+        col.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#2A2E37"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                bottomMargin = dp(16)
+            }
+        })
+
+        // Search + Reload row (just like Parsec!)
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(16) }
+        }
+        val searchEdit = EditText(this).apply {
+            hint = "Search Computers"
+            setText(searchFilter)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#6B7280"))
+            textSize = 14f
+            setSingleLine(true)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = roundedBg("#121419", "#374151", 6)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(14)
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    searchFilter = s?.toString()?.trim()?.lowercase() ?: ""
+                    renderComputerCards()
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        val reloadBtn = TextView(this).apply {
+            text = "Reload"
+            textSize = 15f
+            setTextColor(Color.parseColor("#38BDF8"))
+            paint.isFakeBoldText = true
+            setPadding(dp(8), dp(8), dp(4), dp(8))
+            setOnClickListener { refreshComputers() }
+        }
+        searchRow.addView(searchEdit)
+        searchRow.addView(reloadBtn)
+        col.addView(searchRow)
+
+        // Proactive Android VPN warning banner (saves hours of debugging LAN timeouts!)
+        if (isAndroidVpnActive()) {
+            col.addView(TextView(this).apply {
+                text = "⚠ VPN aktif di HP kamu — sebagian VPN memblokir koneksi LAN lokal. Jika gagal konek, matikan VPN sementara atau aktifkan LAN bypass."
+                textSize = 12f
+                setTextColor(Color.parseColor("#FDE68A"))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = roundedBg("#2B2311", "#854D0E", 8)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(14) }
+            })
+        }
+
+        // Computer Cards Container
+        val listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        col.addView(hostListContainer)
+        computerListView = listBox
+        col.addView(listBox)
 
-        setContentView(root)
-        scanHosts()
-    }
-
-    private fun selectedModeInt(): Int {
-        return when (modeGroup.checkedRadioButtonId) {
-            0 -> 0
-            2 -> 2
-            else -> 1
+        // Subtle footer hint (EasySMX status + manual IP info)
+        val hint = TextView(this).apply {
+            text = "Searching your network..."
+            textSize = 12f
+            setTextColor(Color.parseColor("#6B7280"))
+            setPadding(0, dp(10), 0, 0)
         }
+        statusHintView = hint
+        col.addView(hint)
+
+        return col
     }
 
-    private fun savePrefs() {
-        prefs.edit()
-            .putString("direct_addr", directAddrEdit.text.toString().trim())
-            .putString("secret", secretEdit.text.toString())
-            .putString("signaling_url", signalingEdit.text.toString().trim())
-            .apply()
-    }
-
-    private fun scanHosts() {
-        statusText.text = "Scanning LAN (<1ms) & WAN..."
-        hostListContainer.removeAllViews()
-        val sigUrl = signalingEdit.text.toString().trim()
-        val token = secretEdit.text.toString()
+    private fun refreshComputers() {
+        statusHintView?.text = "Scanning LAN (<1ms) & WAN..."
+        val sigUrl = prefs.getString("signaling_url", "")?.trim() ?: ""
+        val secret = prefs.getString("account_secret", "") ?: ""
 
         Thread {
-            val lanJson = try {
-                RustsecNative.nativeDiscoverLanHosts(1600)
-            } catch (_: Throwable) {
-                "[]"
-            }
-            val wanJson = if (sigUrl.isNotEmpty()) {
-                try {
-                    RustsecNative.nativeFetchWanHosts(sigUrl, token)
-                } catch (_: Throwable) {
-                    "[]"
+            val discovered = mutableListOf<DiscoveredComputer>()
+
+            // 1. Auto-discover LAN PCs (<1ms)
+            try {
+                val lanArr = JSONArray(RustsecNative.nativeDiscoverLanHosts(1500))
+                for (i in 0 until lanArr.length()) {
+                    val o = lanArr.getJSONObject(i)
+                    val name = o.optString("display_name", "PC Rumah")
+                    val addr = o.optString("addr", "")
+                    val gpu = o.optString("gpu_name", "RTX GPU")
+                    if (addr.isNotEmpty()) {
+                        discovered.add(
+                            DiscoveredComputer(
+                                displayName = name,
+                                subtitle = "Your Computer · Direct LAN ($gpu)",
+                                isWan = false,
+                                directAddr = addr,
+                                peerId = o.optString("peer_id", "")
+                            )
+                        )
+                    }
                 }
-            } else {
-                "[]"
+            } catch (_: Throwable) {
+            }
+
+            // 2. Auto-fetch Online WAN PCs if Signaling URL configured
+            if (sigUrl.isNotEmpty()) {
+                try {
+                    val wanArr = JSONArray(RustsecNative.nativeFetchWanHosts(sigUrl, secret))
+                    for (i in 0 until wanArr.length()) {
+                        val o = wanArr.getJSONObject(i)
+                        val pid = o.optString("peer_id", "")
+                        if (discovered.none { it.peerId == pid }) {
+                            val name = o.optString("display_name", "Remote PC")
+                            val nat = o.optString("nat_type", "P2P")
+                            discovered.add(
+                                DiscoveredComputer(
+                                    displayName = name,
+                                    subtitle = "Your Computer · WAN Zero-VPN ($nat)",
+                                    isWan = true,
+                                    directAddr = "",
+                                    peerId = pid
+                                )
+                            )
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            // 3. Fallback card for saved Manual PC IP (if router isolates UDP broadcast)
+            val savedIp = prefs.getString("manual_ip", "192.168.2.200:47960")?.trim() ?: ""
+            if (discovered.isEmpty() && savedIp.contains(":")) {
+                discovered.add(
+                    DiscoveredComputer(
+                        displayName = prefs.getString("manual_name", "PC-RUMAH-RTX3070") ?: "PC-RUMAH-RTX3070",
+                        subtitle = "Your Computer · Direct ($savedIp)",
+                        isWan = false,
+                        directAddr = savedIp,
+                        peerId = "saved-manual"
+                    )
+                )
             }
 
             runOnUiThread {
-                hostListContainer.removeAllViews()
-                var total = 0
-
-                val lanArr = JSONArray(lanJson)
-                for (i in 0 until lanArr.length()) {
-                    val obj = lanArr.getJSONObject(i)
-                    val name = obj.optString("display_name", "Rustsec PC")
-                    val addr = obj.optString("addr", "")
-                    val gpu = obj.optString("gpu_name", "GPU")
-                    total++
-                    addHostCard(
-                        title = "$name  [LAN <1ms]",
-                        subtitle = "$addr · $gpu · HEVC 10-bit",
-                        buttonLabel = "Connect LAN",
-                        accentHex = "#16A34A"
-                    ) {
-                        savePrefs()
-                        directAddrEdit.setText(addr)
-                        launchDirectStream(addr, secretEdit.text.toString())
-                    }
-                }
-
-                val wanArr = JSONArray(wanJson)
-                for (i in 0 until wanArr.length()) {
-                    val obj = wanArr.getJSONObject(i)
-                    val name = obj.optString("display_name", "Remote PC")
-                    val peerId = obj.optString("peer_id", "")
-                    val nat = obj.optString("nat_type", "Unknown")
-                    val caps = obj.optJSONObject("capabilities")
-                    val gpu = caps?.optString("gpu_name", "GPU") ?: "GPU"
-                    total++
-                    addHostCard(
-                        title = "$name  [WAN Zero-VPN P2P]",
-                        subtitle = "$gpu · NAT: $nat",
-                        buttonLabel = "Connect WAN",
-                        accentHex = "#2563EB"
-                    ) {
-                        savePrefs()
-                        launchWanStream(sigUrl, peerId, secretEdit.text.toString())
-                    }
-                }
-
-                val padStatus = if (GamepadHandler.hasConnectedGamepad()) {
-                    " · EasySMX/Gamepad READY!"
-                } else {
-                    ""
-                }
-                statusText.text = if (total == 0) {
-                    "No auto-discovered hosts yet$padStatus. Start Host in rustsec.exe on your PC or use Direct Connect above."
-                } else {
-                    "Found $total host(s)$padStatus"
-                }
+                allComputers = discovered
+                renderComputerCards()
+                val pad = if (GamepadHandler.hasConnectedGamepad()) " · EasySMX M15 Ready" else ""
+                val modeName = modeLabel(prefs.getInt("stream_mode", 1))
+                statusHintView?.text = "Profile: $modeName$pad · Tap Settings to change IP or Profile"
             }
         }.start()
     }
 
-    private fun addHostCard(
-        title: String,
-        subtitle: String,
-        buttonLabel: String,
-        accentHex: String,
-        onClick: () -> Unit
-    ) {
-        val card = cardBox()
-        card.addView(TextView(this).apply {
-            text = title
-            textSize = 16f
+    private fun renderComputerCards() {
+        val box = computerListView ?: return
+        box.removeAllViews()
+
+        val filtered = allComputers.filter {
+            searchFilter.isEmpty() || it.displayName.lowercase().contains(searchFilter)
+        }
+
+        for (pc in filtered) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), dp(18), dp(16), dp(18))
+                background = roundedBg("#1F232B", "#323846", 8)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(12) }
+            }
+
+            val icon = ImageView(this).apply {
+                setImageResource(R.mipmap.ic_launcher)
+                layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
+                    marginEnd = dp(14)
+                }
+            }
+            card.addView(icon)
+
+            val infoCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(10)
+                }
+            }
+            infoCol.addView(TextView(this).apply {
+                text = pc.displayName
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                paint.isFakeBoldText = true
+            })
+            infoCol.addView(TextView(this).apply {
+                text = pc.subtitle
+                textSize = 12f
+                setTextColor(Color.parseColor("#9CA3AF"))
+                setPadding(0, dp(2), 0, 0)
+            })
+            card.addView(infoCol)
+
+            // Crisp outlined Parsec-style Connect button!
+            val connectBtn = Button(this).apply {
+                text = "Connect"
+                isAllCaps = false
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                paint.isFakeBoldText = true
+                setPadding(dp(18), dp(6), dp(18), dp(6))
+                minHeight = dp(40)
+                minimumHeight = dp(40)
+                background = roundedBg("#232833", "#D1D5DB", 6)
+                setOnClickListener { connectToComputer(pc) }
+            }
+            card.addView(connectBtn)
+
+            box.addView(card)
+        }
+    }
+
+    private fun connectToComputer(pc: DiscoveredComputer) {
+        val secret = prefs.getString("account_secret", "") ?: ""
+        val mode = prefs.getInt("stream_mode", 1)
+        val intent = Intent(this, StreamActivity::class.java).apply {
+            if (pc.isWan) {
+                putExtra("connect_type", "wan")
+                putExtra("signaling_url", prefs.getString("signaling_url", "") ?: "")
+                putExtra("host_id", pc.peerId)
+            } else {
+                putExtra("connect_type", "direct")
+                putExtra("host_addr", pc.directAddr)
+            }
+            putExtra("secret", secret)
+            putExtra("mode", mode)
+        }
+        startActivity(intent)
+    }
+
+    // ==================== 4. CLEAN SETTINGS TAB ====================
+
+    private fun buildSettingsTab(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(22), dp(20), dp(28))
+        }
+
+        col.addView(TextView(this).apply {
+            text = "Settings"
+            textSize = 30f
             setTextColor(Color.WHITE)
-            paint.isFakeBoldText = true
+            setPadding(0, 0, 0, dp(16))
         })
-        card.addView(TextView(this).apply {
-            text = subtitle
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(2), 0, dp(8))
-        })
-        card.addView(actionButton(buttonLabel, accentHex, onClick))
-        hostListContainer.addView(card)
-    }
 
-    private fun launchDirectStream(addr: String, secret: String) {
-        val intent = Intent(this, StreamActivity::class.java).apply {
-            putExtra("connect_type", "direct")
-            putExtra("host_addr", addr)
-            putExtra("secret", secret)
-            putExtra("mode", selectedModeInt())
+        // Profile Card (vertical RadioButtons -> zero ugly text wrapping!)
+        val profileCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = roundedBg("#1F232B", "#323846", 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
         }
-        startActivity(intent)
-    }
-
-    private fun launchWanStream(sigUrl: String, hostId: String, secret: String) {
-        val intent = Intent(this, StreamActivity::class.java).apply {
-            putExtra("connect_type", "wan")
-            putExtra("signaling_url", sigUrl)
-            putExtra("host_id", hostId)
-            putExtra("secret", secret)
-            putExtra("mode", selectedModeInt())
+        profileCard.addView(fieldLabel("Streaming Profile"))
+        val savedMode = prefs.getInt("stream_mode", 1)
+        val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        group.addView(settingRadio("Game LAN 120Hz (Ultra-Low Latency Wi-Fi)", 1, savedMode == 1))
+        group.addView(settingRadio("Game WAN 4G/5G (Adaptive Bitrate + FEC)", 2, savedMode == 2))
+        group.addView(settingRadio("Work 4:4:4 (Sharp Text & Desktop Zoom)", 0, savedMode == 0))
+        group.setOnCheckedChangeListener { _, checkedId ->
+            prefs.edit().putInt("stream_mode", checkedId).apply()
         }
-        startActivity(intent)
+        profileCard.addView(group)
+        col.addView(profileCard)
+
+        // Network & Fallback Card
+        val netCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = roundedBg("#1F232B", "#323846", 10)
+        }
+        netCard.addView(fieldLabel("Fallback Direct PC Address (LAN IP:Port)"))
+        val ipEdit = cleanInput("192.168.2.200:47960", prefs.getString("manual_ip", "192.168.2.200:47960") ?: "192.168.2.200:47960")
+        netCard.addView(ipEdit)
+
+        netCard.addView(fieldLabel("WAN Signaling Server URL (Optional)"))
+        val sigEdit = cleanInput("ws://your-jakarta-vps:8443", prefs.getString("signaling_url", "") ?: "")
+        netCard.addView(sigEdit)
+
+        val saveBtn = Button(this).apply {
+            text = "Save Settings"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBg("#2563EB", "#3B82F6", 8)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(44)
+            ).apply { topMargin = dp(8) }
+            setOnClickListener {
+                prefs.edit()
+                    .putString("manual_ip", ipEdit.text.toString().trim())
+                    .putString("signaling_url", sigEdit.text.toString().trim())
+                    .apply()
+                Toast.makeText(this@MainActivity, "Settings saved!", Toast.LENGTH_SHORT).show()
+                activeTab = 0
+                renderCurrentScreen()
+            }
+        }
+        netCard.addView(saveBtn)
+        col.addView(netCard)
+
+        return col
     }
 
-    private fun sectionLabel(label: String): TextView = TextView(this).apply {
-        text = label
-        textSize = 14f
-        setTextColor(Color.parseColor("#E2E8F0"))
-        paint.isFakeBoldText = true
+    // ==================== HELPERS ====================
+
+    private fun isAndroidVpnActive(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun modeLabel(mode: Int): String = when (mode) {
+        0 -> "Work 4:4:4"
+        2 -> "Game WAN 4G/5G"
+        else -> "Game LAN 120Hz"
+    }
+
+    private fun navButton(label: String, active: Boolean, colorHex: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            textSize = 13f
+            gravity = Gravity.CENTER
+            paint.isFakeBoldText = active
+            setTextColor(if (active) Color.parseColor(colorHex) else Color.parseColor("#9CA3AF"))
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            if (active) {
+                background = roundedBg("#1E293B", "#38BDF8", 20)
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(4)
+                marginEnd = dp(4)
+            }
+            setOnClickListener { onClick() }
+        }
+
+    private fun fieldLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 12f
+        setTextColor(Color.parseColor("#94A3B8"))
         setPadding(0, dp(4), 0, dp(6))
     }
 
-    private fun cardBox(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(14), dp(14), dp(14), dp(14))
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor("#111C33"))
-            cornerRadius = dp(12).toFloat()
-            setStroke(dp(1), Color.parseColor("#1E293B"))
-        }
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
-            bottomMargin = dp(12)
-        }
-    }
-
-    private fun styledInput(hint: String, initial: String, password: Boolean = false): EditText =
+    private fun cleanInput(hint: String, initial: String, password: Boolean = false): EditText =
         EditText(this).apply {
             this.hint = hint
             setText(initial)
@@ -306,45 +652,28 @@ class MainActivity : AppCompatActivity() {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             }
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0B1120"))
-                cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), Color.parseColor("#334155"))
-            }
+            background = roundedBg("#0E1117", "#334155", 8)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(8)
-            }
+            ).apply { bottomMargin = dp(10) }
         }
 
-    private fun actionButton(label: String, colorHex: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            textSize = 14f
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(colorHex))
-                cornerRadius = dp(8).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            setOnClickListener { onClick() }
-        }
-
-    private fun radioChip(label: String, modeId: Int, checked: Boolean): RadioButton =
+    private fun settingRadio(label: String, idVal: Int, checked: Boolean): RadioButton =
         RadioButton(this).apply {
-            id = modeId
+            id = idVal
             text = label
             isChecked = checked
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 12f
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), 0, dp(10), 0)
+            setTextColor(Color.parseColor("#E5E7EB"))
+            textSize = 13f
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+        }
+
+    private fun roundedBg(fillHex: String, strokeHex: String, radiusDp: Int): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            cornerRadius = dp(radiusDp).toFloat()
+            setStroke(dp(1), Color.parseColor(strokeHex))
         }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

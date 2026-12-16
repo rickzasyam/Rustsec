@@ -5,9 +5,12 @@ use crate::engine::{
 use anyhow::Result;
 use eframe::egui;
 use rustsec_net::lan::{discover_lan_hosts, DiscoveredLanHost};
+use rustsec_protocol::crypto::derive_account_secret;
 use rustsec_protocol::packet::{InputKeyEvent, InputMouseEvent, StreamMode};
 use rustsec_protocol::signaling::HostRecord;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -19,14 +22,59 @@ enum ActiveTab {
     StreamView,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedAccount {
+    username: String,
+    derived_secret: String,
+    host_name: String,
+    host_port: u16,
+    signaling_url: String,
+}
+
+fn config_file_path() -> Option<PathBuf> {
+    let base = std::env::var("APPDATA")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()?;
+    Some(PathBuf::from(base).join("Rustsec").join("account.json"))
+}
+
+fn load_saved_account() -> Option<SavedAccount> {
+    let path = config_file_path()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_account(acc: &SavedAccount) {
+    if let Some(path) = config_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(acc) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+fn clear_saved_account() {
+    if let Some(path) = config_file_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub struct RustsecGuiApp {
     rt: tokio::runtime::Runtime,
     shared: Arc<Mutex<SharedStreamState>>,
     tab: ActiveTab,
-    // Config fields
+    // Account login state (Parsec-style: sign in once with same Username + Password on PC & Phone!)
+    signed_in: bool,
+    login_username: String,
+    login_password: String,
+    login_error: String,
+    account_username: String,
+    shared_secret: String,
+    // Host & Connect fields
     host_name: String,
     host_port: u16,
-    shared_secret: String,
     signaling_url: String,
     connect_addr: String,
     mode: StreamMode,
@@ -53,14 +101,42 @@ impl RustsecGuiApp {
         let lan_hosts = Arc::new(Mutex::new(Vec::new()));
         let wan_hosts = Arc::new(Mutex::new(Vec::new()));
 
+        let saved = load_saved_account();
+        let signed_in = saved.is_some();
+        let (acc_user, secret, host_name, host_port, sig_url) = match saved {
+            Some(s) => (
+                s.username,
+                s.derived_secret,
+                s.host_name,
+                s.host_port,
+                s.signaling_url,
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                "PC-RUMAH-RTX3070".into(),
+                47960,
+                String::new(),
+            ),
+        };
+
         let app = Self {
             rt,
             shared,
-            tab: ActiveTab::Computers,
-            host_name: "PC-Rumah-RTX3070".into(),
-            host_port: 47960,
-            shared_secret: "rustsec-dev-token".into(),
-            signaling_url: "".into(),
+            tab: ActiveTab::HostPc,
+            signed_in,
+            login_username: if acc_user.is_empty() {
+                "Rickzasyam".into()
+            } else {
+                acc_user.clone()
+            },
+            login_password: String::new(),
+            login_error: String::new(),
+            account_username: acc_user,
+            shared_secret: secret,
+            host_name,
+            host_port,
+            signaling_url: sig_url,
             connect_addr: "127.0.0.1:47960".into(),
             mode: StreamMode::GameLan,
             lan_hosts,
@@ -75,8 +151,50 @@ impl RustsecGuiApp {
             input_forwarding_enabled: false,
             audio_enabled: true,
         };
-        app.scan_computers();
+        if app.signed_in {
+            app.scan_computers();
+        }
         app
+    }
+
+    fn persist_account(&self) {
+        if self.signed_in {
+            save_account(&SavedAccount {
+                username: self.account_username.clone(),
+                derived_secret: self.shared_secret.clone(),
+                host_name: self.host_name.clone(),
+                host_port: self.host_port,
+                signaling_url: self.signaling_url.clone(),
+            });
+        }
+    }
+
+    fn perform_sign_in(&mut self) {
+        let user = self.login_username.trim();
+        if user.is_empty() || self.login_password.is_empty() {
+            self.login_error = "Please enter both Username and Password.".into();
+            return;
+        }
+        self.account_username = user.to_string();
+        self.shared_secret = derive_account_secret(user, &self.login_password);
+        self.login_password.clear();
+        self.login_error.clear();
+        self.signed_in = true;
+        self.persist_account();
+        self.shared
+            .lock()
+            .unwrap()
+            .log(format!("Signed in as '{}' — ready to Host or Connect!", self.account_username));
+        self.scan_computers();
+    }
+
+    fn perform_sign_out(&mut self) {
+        self.stop_host();
+        self.disconnect_client();
+        self.signed_in = false;
+        self.account_username.clear();
+        self.shared_secret.clear();
+        clear_saved_account();
     }
 
     fn scan_computers(&self) {
@@ -132,6 +250,7 @@ impl RustsecGuiApp {
         if self.host_stop_tx.is_some() {
             return;
         }
+        self.persist_account();
         let (tx, rx) = mpsc::channel(1);
         self.host_stop_tx = Some(tx);
 
@@ -213,6 +332,76 @@ impl RustsecGuiApp {
 
 impl eframe::App for RustsecGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Parsec-style Sign-In Screen (shown once until logged in!)
+        if !self.signed_in {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(70.0);
+                    ui.heading(
+                        egui::RichText::new("RUSTSEC")
+                            .size(34.0)
+                            .strong()
+                            .color(egui::Color32::from_rgb(0x60, 0xA5, 0xFA)),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Sign in with the same Username & Password on your PC and Xiaomi 11T to pair automatically.",
+                        )
+                        .color(egui::Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                    );
+                    ui.add_space(24.0);
+
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_width(380.0);
+                        ui.add_space(8.0);
+                        ui.label("Username:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.login_username)
+                                .desired_width(360.0)
+                                .hint_text("Rickzasyam"),
+                        );
+                        ui.add_space(8.0);
+                        ui.label("Password / Pair PIN:");
+                        let pass_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.login_password)
+                                .password(true)
+                                .desired_width(360.0)
+                                .hint_text("Enter your account password"),
+                        );
+                        ui.add_space(8.0);
+                        ui.label("WAN Signaling Server (Optional — leave blank for LAN):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.signaling_url)
+                                .desired_width(360.0)
+                                .hint_text("ws://your-jakarta-vps:8443"),
+                        );
+                        ui.add_space(12.0);
+                        if !self.login_error.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&self.login_error)
+                                    .color(egui::Color32::from_rgb(0xF8, 0x71, 0x71)),
+                            );
+                            ui.add_space(6.0);
+                        }
+                        let enter_pressed = pass_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ui
+                            .add_sized(
+                                [360.0, 38.0],
+                                egui::Button::new(egui::RichText::new("Sign In").strong().size(15.0)),
+                            )
+                            .clicked()
+                            || enter_pressed
+                        {
+                            self.perform_sign_in();
+                        }
+                        ui.add_space(8.0);
+                    });
+                });
+            });
+            return;
+        }
+
         let (host_running, client_running, gpu_summary, hud, logs, lan_ip, nat_type, public_addr) = {
             let st = self.shared.lock().unwrap();
             let gpu_str = st
@@ -256,6 +445,15 @@ impl eframe::App for RustsecGuiApp {
                 ui.selectable_value(&mut self.tab, ActiveTab::StreamView, "Live Stream");
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Sign Out").clicked() {
+                        self.perform_sign_out();
+                    }
+                    ui.label(
+                        egui::RichText::new(&self.account_username)
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    );
+                    ui.separator();
                     ui.label(
                         egui::RichText::new(&gpu_summary)
                             .small()
@@ -308,21 +506,7 @@ impl eframe::App for RustsecGuiApp {
                             self.connect_to_direct(addr);
                         }
                     }
-                });
-
-                ui.horizontal(|ui| {
-                    ui.label("WAN Signaling:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.signaling_url)
-                            .hint_text("ws://your-vps:8443"),
-                    );
-                    ui.label("Token:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.shared_secret)
-                            .password(true)
-                            .desired_width(130.0),
-                    );
-                    if ui.button("Refresh LAN & WAN").clicked() {
+                    if ui.button("Reload Computers").clicked() {
                         self.scan_computers();
                     }
                 });
@@ -336,7 +520,7 @@ impl eframe::App for RustsecGuiApp {
                 if hosts.is_empty() {
                     ui.label(
                         egui::RichText::new(
-                            "No LAN hosts found yet. Enable 'Host This PC' on your home PC or click 'Refresh LAN & WAN'.",
+                            "No LAN hosts found yet. Enable 'Host This PC' on your home PC or click 'Reload Computers'.",
                         )
                         .color(egui::Color32::GRAY),
                     );
@@ -423,8 +607,11 @@ impl eframe::App for RustsecGuiApp {
                         ui.add(egui::DragValue::new(&mut self.host_port).range(1024..=65535));
                         ui.end_row();
 
-                        ui.label("Account / Pair Secret:");
-                        ui.add(egui::TextEdit::singleline(&mut self.shared_secret).password(true));
+                        ui.label("Account Paired:");
+                        ui.label(
+                            egui::RichText::new(format!("{} (auto-encrypted)", self.account_username))
+                                .color(egui::Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                        );
                         ui.end_row();
 
                         ui.label("WAN Signaling URL (optional):");
@@ -451,7 +638,7 @@ impl eframe::App for RustsecGuiApp {
 
                 ui.add_space(12.0);
                 ui.separator();
-                ui.label(format!("Local LAN IP     : {lan_ip}"));
+                ui.label(format!("Local LAN IP     : {lan_ip}:{}", self.host_port));
                 ui.label(format!(
                     "STUN Public Addr : {}",
                     public_addr
@@ -567,7 +754,6 @@ impl eframe::App for RustsecGuiApp {
                         .sense(egui::Sense::click_and_drag()),
                     );
 
-                    // Forward Mouse + Wheel + Full Keyboard when input forwarding is enabled
                     if self.input_forwarding_enabled {
                         if let Some(tx) = self.client_input_tx.as_ref() {
                             if let Some(pos) = response.hover_pos() {
@@ -576,7 +762,7 @@ impl eframe::App for RustsecGuiApp {
                                     * 65535.0) as i32;
                                 let ny = (((pos.y - rect.top()) / rect.height()).clamp(0.0, 1.0)
                                     * 65535.0) as i32;
-                                let (mut buttons, scroll_y) = ui.input(|i| {
+                                let (buttons, scroll_y) = ui.input(|i| {
                                     let mut b = 0u8;
                                     if i.pointer.primary_down() {
                                         b |= 0x01;
@@ -594,7 +780,6 @@ impl eframe::App for RustsecGuiApp {
                                 } else {
                                     0
                                 };
-                                let _ = &mut buttons;
                                 let _ = tx.try_send(OutgoingInput::Mouse(InputMouseEvent {
                                     absolute: true,
                                     x: nx,
@@ -604,7 +789,6 @@ impl eframe::App for RustsecGuiApp {
                                 }));
                             }
 
-                            // Forward keyboard press/release events cleanly to Windows Host
                             let key_events: Vec<InputKeyEvent> = ui.input(|i| {
                                 i.events
                                     .iter()
@@ -639,7 +823,6 @@ impl eframe::App for RustsecGuiApp {
     }
 }
 
-/// Maps `egui::Key` to Windows Virtual-Key code `(vk, is_extended)` for remote desktop & gaming.
 fn egui_key_to_vk(key: egui::Key) -> Option<(u16, bool)> {
     use egui::Key;
     Some(match key {

@@ -27,6 +27,7 @@ object RustsecNative {
         System.loadLibrary("rustsec_android")
     }
 
+    external fun nativeDeriveAccountSecret(username: String, password: String): String
     external fun nativeDiscoverLanHosts(timeoutMs: Int): String
     external fun nativeFetchWanHosts(signalingUrl: String, token: String): String
 

@@ -94,6 +94,17 @@ impl ReplayWindow {
     }
 }
 
+/// Derives a deterministic account pairing secret from `(username, password)` using BLAKE3
+/// so signing into the same account on PC, laptop, and Android automatically pairs devices!
+pub fn derive_account_secret(username: &str, password: &str) -> String {
+    let normalized = format!(
+        "rustsec-account-v1:{}:{}",
+        username.trim().to_lowercase(),
+        password
+    );
+    blake3::hash(normalized.as_bytes()).to_hex().to_string()
+}
+
 /// Zero-VPN End-to-End ChaCha20-Poly1305 session cipher.
 /// Directional keys prevent reflection attacks while running at line rate on x86_64 and ARM64 Android.
 pub struct SessionCipher {

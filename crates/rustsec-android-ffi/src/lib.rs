@@ -210,7 +210,10 @@ async fn run_android_client_loop(
                     AndroidOutgoing::Mouse(m) => { let _ = transport.send_input_mouse(&m).await; }
                     AndroidOutgoing::Key(k) => { let _ = transport.send_input_key(&k).await; }
                     AndroidOutgoing::Gamepad(g) => { let _ = transport.send_input_gamepad(&g).await; }
-                    AndroidOutgoing::Stop => break,
+                    AndroidOutgoing::Stop => {
+                        let _ = transport.send_disconnect().await;
+                        break;
+                    }
                 }
             }
             _ = ack_interval.tick() => {
@@ -281,6 +284,21 @@ async fn run_android_client_loop(
 
     emit_disconnected(&vm, &cb, "Session closed");
     Ok(())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeDeriveAccountSecret(
+    mut env: JNIEnv,
+    _class: JClass,
+    username: JString,
+    password: JString,
+) -> jstring {
+    let user = jstring_to_rust(&mut env, username);
+    let pass = jstring_to_rust(&mut env, password);
+    let secret = rustsec_protocol::crypto::derive_account_secret(&user, &pass);
+    env.new_string(secret)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
