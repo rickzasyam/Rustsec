@@ -22,3 +22,6 @@ clap.workspace = true
 eframe.workspace = true
 egui.workspace = true
 rand.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

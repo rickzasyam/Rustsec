@@ -1,6 +1,12 @@
+<p align="center">
+  <img src="assets/rustsec-logo.png" width="128" alt="Rustsec Logo" />
+</p>
+
 # Rustsec
 
 Ultra-lightweight (**7.67 MB** unified native `rustsec.exe` — zero Electron!), **Zero-VPN**, low-latency remote gaming & desktop streaming engine built in Rust.
+
+📱 **Android APK (ARM64 — Xiaomi 11T 120Hz / EasySMX M15 / Chrome-RD Pinch-to-Zoom):** [Download latest `rustsec-android.apk`](https://github.com/rickzasyam/Rustsec/releases/tag/android-latest)
 
 - **Host:** Windows PC — **Zero-Copy D3D11 DXGI Desktop Duplication (`0.48 ms`)** → **GPU BGRA→NV12 (`0.07 ms`)** → **Hardware NVENC HEVC / H.264 MFT** with live mid-stream dynamic bitrate adaptation + **10ms 48 kHz Stereo WASAPI Loopback Audio** (zero-lookahead IMA-ADPCM ~392 kbps) + **Active ViGEmBus Xbox 360 Controller & Rumble Feedback** (for EasySMX M15 / Android controllers)
 - **Desktop Client:** 1 unified native app (**Host + Client in ONE `rustsec.exe`!**) with **D3D11 DXVA GPU Hardware Decoding (`HEVCVideoExtension` / `MSH264DecoderMFT`)**, **Chrome Remote Desktop-style Zoom/Pan**, full Keyboard + Mouse + Wheel input forwarding, WASAPI audio playback, and real-time Latency HUD

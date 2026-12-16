@@ -721,10 +721,16 @@ fn egui_key_to_vk(key: egui::Key) -> Option<(u16, bool)> {
 }
 
 pub fn launch_gui() -> Result<()> {
+    let icon = egui::IconData {
+        rgba: include_bytes!("../assets/icon_64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([860.0, 540.0]),
+            .with_min_inner_size([860.0, 540.0])
+            .with_icon(icon),
         ..Default::default()
     };
 
