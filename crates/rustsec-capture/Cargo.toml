@@ -1,0 +1,17 @@
+[package]
+name = "rustsec-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustsec-protocol = { path = "../rustsec-protocol" }
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+lz4_flex.workspace = true
+libloading.workspace = true
+blake3.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

@@ -1,0 +1,147 @@
+use rustsec_protocol::packet::{InputGamepadEvent, InputKeyEvent, InputMouseEvent};
+
+/// Tracks previous button state so SendInput only emits exact edge transitions (down/up).
+#[derive(Default)]
+pub struct WindowsInputInjector {
+    prev_mouse_buttons: u8,
+    pub last_gamepad: InputGamepadEvent,
+    pub vigem_available: bool,
+}
+
+impl WindowsInputInjector {
+    pub fn new() -> Self {
+        let vigem_available = check_vigem_installed();
+        Self {
+            prev_mouse_buttons: 0,
+            last_gamepad: InputGamepadEvent::default(),
+            vigem_available,
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn inject_mouse(&mut self, ev: &InputMouseEvent) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+            MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        };
+
+        let mut flags = MOUSEEVENTF_MOVE;
+        if ev.absolute {
+            flags |= MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        }
+
+        let diff = self.prev_mouse_buttons ^ ev.buttons;
+        if (diff & 0x01) != 0 {
+            flags |= if (ev.buttons & 0x01) != 0 {
+                MOUSEEVENTF_LEFTDOWN
+            } else {
+                MOUSEEVENTF_LEFTUP
+            };
+        }
+        if (diff & 0x02) != 0 {
+            flags |= if (ev.buttons & 0x02) != 0 {
+                MOUSEEVENTF_RIGHTDOWN
+            } else {
+                MOUSEEVENTF_RIGHTUP
+            };
+        }
+        if (diff & 0x04) != 0 {
+            flags |= if (ev.buttons & 0x04) != 0 {
+                MOUSEEVENTF_MIDDLEDOWN
+            } else {
+                MOUSEEVENTF_MIDDLEUP
+            };
+        }
+
+        let mut mouse_data = 0u32;
+        if ev.wheel_delta != 0 {
+            flags |= MOUSEEVENTF_WHEEL;
+            mouse_data = (ev.wheel_delta as i32) as u32;
+        }
+
+        self.prev_mouse_buttons = ev.buttons;
+
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: ev.x,
+                    dy: ev.y,
+                    mouseData: mouse_data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        unsafe {
+            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn inject_mouse(&mut self, _ev: &InputMouseEvent) {}
+
+    #[cfg(windows)]
+    pub fn inject_key(&mut self, ev: &InputKeyEvent) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
+        };
+
+        let mut flags = windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0);
+        if ev.scan_code != 0 {
+            flags |= KEYEVENTF_SCANCODE;
+        }
+        if !ev.pressed {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        if ev.extended {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: if ev.scan_code != 0 {
+                        VIRTUAL_KEY(0)
+                    } else {
+                        VIRTUAL_KEY(ev.vk_code)
+                    },
+                    wScan: ev.scan_code,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+
+        unsafe {
+            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn inject_key(&mut self, _ev: &InputKeyEvent) {}
+
+    /// Updates virtual controller state (ready for EasySMX M15 -> ViGEmBus X360 driver).
+    pub fn inject_gamepad(&mut self, ev: &InputGamepadEvent) {
+        self.last_gamepad = *ev;
+    }
+}
+
+#[cfg(windows)]
+pub fn check_vigem_installed() -> bool {
+    // Check if ViGEmClient.dll or ViGEmBus service driver is installed
+    std::path::Path::new(r"C:\Windows\System32\drivers\ViGEmBus.sys").exists()
+        || unsafe { libloading::Library::new("ViGEmClient.dll").is_ok() }
+}
+
+#[cfg(not(windows))]
+pub fn check_vigem_installed() -> bool {
+    false
+}
