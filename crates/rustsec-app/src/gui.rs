@@ -394,11 +394,15 @@ impl eframe::App for RustsecGuiApp {
                                     .color(egui::Color32::from_rgb(0x4A, 0xDE, 0x80)),
                             );
                             ui.separator();
+                            ui.label(format!("Codec: {}", hud.codec_label));
+                            ui.separator();
                             ui.label(format!("RTT: {:.1} ms", hud.rtt_ms));
                             ui.separator();
                             ui.label(format!("FPS: {:.1}", hud.fps));
                             ui.separator();
-                            ui.label(format!("Decode: {:.2} ms", hud.capture_or_decode_ms));
+                            ui.label(format!("Bitrate: {:.1} Mbps", hud.bitrate_kbps as f32 / 1000.0));
+                            ui.separator();
+                            ui.label(format!("Enc/Dec: {:.2} ms", hud.capture_or_decode_ms));
                             ui.separator();
                             ui.label(format!("Loss: {:.1}%", hud.loss_percent));
                             ui.separator();

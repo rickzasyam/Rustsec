@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use rustsec_capture::codec::{decode_rgba_lz4, encode_rgba_lz4, frame_fingerprint};
+use rustsec_capture::codec::decode_rgba_lz4;
 use rustsec_capture::input::WindowsInputInjector;
 use rustsec_capture::nvenc::{probe_gpu_and_nvenc, GpuHardwareReport};
 use rustsec_capture::profile::StreamProfile;
@@ -17,6 +17,7 @@ use rustsec_protocol::signaling::{
     CandidateKind, ClientToSignal, EndpointCandidate, HostRecord, NatType, SignalToClient,
 };
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
@@ -35,6 +36,7 @@ pub struct DecodedRemoteFrame {
 pub struct LiveHudStats {
     pub connected: bool,
     pub path_label: String,
+    pub codec_label: String,
     pub remote_addr: String,
     pub rtt_ms: f32,
     pub capture_or_decode_ms: f32,
@@ -50,6 +52,7 @@ impl Default for LiveHudStats {
         Self {
             connected: false,
             path_label: "Disconnected".into(),
+            codec_label: "-".into(),
             remote_addr: "-".into(),
             rtt_ms: 0.0,
             capture_or_decode_ms: 0.0,
@@ -79,7 +82,9 @@ impl Default for SharedStreamState {
         Self {
             latest_frame: None,
             hud: LiveHudStats::default(),
-            status_log: vec!["Rustsec engine initialized.".into()],
+            status_log: vec![
+                "Rustsec Phase 2B engine initialized (Zero-Copy NVENC + ViGEmBus).".into(),
+            ],
             host_running: false,
             client_running: false,
             nat_type: NatType::Unknown,
@@ -108,7 +113,29 @@ pub enum OutgoingInput {
     Disconnect,
 }
 
+struct EncodedVideoPacket {
+    frame_id: u32,
+    codec: VideoCodec,
+    width: u16,
+    height: u16,
+    is_keyframe: bool,
+    encode_us: u32,
+    bitrate_kbps: u32,
+    data: Vec<u8>,
+}
+
+struct IncomingEncodedFrame {
+    frame_id: u32,
+    codec: VideoCodec,
+    width: u16,
+    height: u16,
+    data: Vec<u8>,
+}
+
 /// Runs a Host session bound to `port`, advertising on LAN (<1ms) and optionally registering on Signaling Server.
+/// Phase 2B Architecture:
+/// - Dedicated high-priority OS thread owns D3D11 DXGI + GPU BGRA->NV12 + Hardware NVENC MFT (zero-copy VRAM!)
+/// - Async Tokio loop handles UDP encryption/FEC/pacing, WAN live bitrate feedback, SendInput & ViGEmBus!
 pub async fn run_host_service(
     display_name: String,
     port: u16,
@@ -138,7 +165,6 @@ pub async fn run_host_service(
         ));
     }
 
-    // 1. Spawn LAN Advertiser (<1ms discovery on home Wi-Fi for Xiaomi 11T & Laptop)
     let beacon = LanBeacon::new(
         peer_id.clone(),
         display_name.clone(),
@@ -151,7 +177,6 @@ pub async fn run_host_service(
         let _ = run_lan_advertiser(beacon).await;
     });
 
-    // 2. Optional Signaling Server Registration for Zero-VPN WAN access
     let mut sig_task = None;
     if let Some(url) = signaling_url.filter(|u| !u.trim().is_empty()) {
         let shared_sig = Arc::clone(&shared);
@@ -222,10 +247,13 @@ pub async fn run_host_service(
         }));
     }
 
-    // 3. Wait for direct LAN or P2P handshake packet on our UDP socket
+    // Wait for encrypted P2P handshake probe from client
     let mut probe_buf = [0u8; 2048];
-    let mut temp_cipher =
-        rustsec_protocol::crypto::SessionCipher::from_shared_secret(&shared_secret, 1, PeerRole::Host);
+    let mut temp_cipher = rustsec_protocol::crypto::SessionCipher::from_shared_secret(
+        &shared_secret,
+        1,
+        PeerRole::Host,
+    );
 
     let mut active_client: Option<(SocketAddr, PathKind)> = None;
     while active_client.is_none() {
@@ -263,14 +291,6 @@ pub async fn run_host_service(
     }
 
     let (client_addr, path_kind) = active_client.unwrap();
-    {
-        let mut st = shared.lock().unwrap();
-        st.log(format!("Client connected via {path_kind} ({client_addr})! Starting live DXGI stream..."));
-        st.hud.connected = true;
-        st.hud.path_label = path_kind.to_string();
-        st.hud.remote_addr = client_addr.to_string();
-    }
-
     let mut transport = RustsecTransport::new(
         Arc::clone(&sock),
         client_addr,
@@ -283,14 +303,122 @@ pub async fn run_host_service(
 
     let profile = StreamProfile::for_mode(mode);
     let mut injector = WindowsInputInjector::new();
+    let mut last_rumble = (0u8, 0u8);
 
-    #[cfg(windows)]
-    let mut capturer = rustsec_capture::dxgi::DxgiCapturer::new(0).ok();
+    {
+        let mut st = shared.lock().unwrap();
+        st.log(format!(
+            "Client connected via {path_kind} ({client_addr}) | {}",
+            injector.virtual_gamepad.status_message
+        ));
+        st.hud.connected = true;
+        st.hud.path_label = path_kind.to_string();
+        st.hud.remote_addr = client_addr.to_string();
+    }
 
-    let mut frame_id = 0u32;
-    let mut last_hash = [0u8; 32];
-    let frame_period = Duration::from_millis((1000 / profile.target_fps.min(60)).max(16) as u64);
-    let mut ticker = tokio::time::interval(frame_period);
+    // Spawn dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
+    // Running capture/encode on its own OS thread eliminates COM thread migration AND overlaps encode with UDP I/O!
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let target_bitrate_atomic = Arc::new(AtomicU32::new(transport.target_bitrate_kbps()));
+    let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(3);
+
+    {
+        let stop_t = Arc::clone(&stop_flag);
+        let br_t = Arc::clone(&target_bitrate_atomic);
+        let shared_t = Arc::clone(&shared);
+        let target_fps = profile.target_fps.clamp(30, 120);
+
+        std::thread::Builder::new()
+            .name("rustsec-nvenc-host".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                {
+                    let Ok(mut cap) = rustsec_capture::dxgi::DxgiCapturer::new(0) else {
+                        shared_t.lock().unwrap().log("DXGI capture init failed.");
+                        return;
+                    };
+                    let Ok(conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
+                        cap.device(),
+                        cap.context(),
+                        cap.width,
+                        cap.height,
+                        cap.width,
+                        cap.height,
+                    ) else {
+                        shared_t.lock().unwrap().log("GPU BGRA->NV12 init failed.");
+                        return;
+                    };
+                    let init_kbps = br_t.load(Ordering::Relaxed);
+                    let Ok(mut enc) = rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                        cap.device(),
+                        conv.out_width,
+                        conv.out_height,
+                        target_fps,
+                        init_kbps,
+                        true,
+                    ) else {
+                        shared_t.lock().unwrap().log("Hardware NVENC MFT init failed.");
+                        return;
+                    };
+                    enc.force_keyframe();
+                    {
+                        let mut st = shared_t.lock().unwrap();
+                        st.log(format!(
+                            "Zero-Copy GPU Pipeline ACTIVE: {} ({:?}, {}x{} @ {}fps)",
+                            enc.encoder_name, enc.codec, conv.out_width, conv.out_height, target_fps
+                        ));
+                        st.hud.codec_label = format!("{} ({:?})", enc.encoder_name, enc.codec);
+                    }
+
+                    let frame_period = Duration::from_micros(1_000_000 / target_fps as u64);
+                    let mut frame_id = 0u32;
+
+                    while !stop_t.load(Ordering::Relaxed) {
+                        let tick_start = Instant::now();
+                        enc.set_bitrate_kbps(br_t.load(Ordering::Relaxed));
+
+                        let tex_opt = match cap.capture_gpu_texture(8) {
+                            Ok(Some((tex, _))) => Some(tex),
+                            Ok(None) if frame_id < 3 => cap.last_gpu_texture(),
+                            _ => None,
+                        };
+
+                        if let Some(bgra_tex) = tex_opt {
+                            if let Ok(nv12_tex) = conv.convert(&bgra_tex) {
+                                frame_id = frame_id.wrapping_add(1);
+                                if frame_id == 1 || frame_id % 180 == 0 {
+                                    enc.force_keyframe();
+                                }
+                                if let Ok(Some(bs)) =
+                                    enc.encode_nv12_texture(&nv12_tex, frame_id as u64)
+                                {
+                                    if bs.data.len() < 4_000_000 {
+                                        let pkt = EncodedVideoPacket {
+                                            frame_id,
+                                            codec: bs.codec,
+                                            width: enc.width as u16,
+                                            height: enc.height as u16,
+                                            is_keyframe: bs.is_keyframe,
+                                            encode_us: bs.encode_us,
+                                            bitrate_kbps: enc.current_bitrate_kbps,
+                                            data: bs.data,
+                                        };
+                                        let _ = frame_tx.try_send(pkt);
+                                    }
+                                }
+                            }
+                        }
+
+                        let elapsed = tick_start.elapsed();
+                        if elapsed < frame_period {
+                            std::thread::sleep(frame_period - elapsed);
+                        }
+                    }
+                }
+            })?;
+    }
+
+    let mut rumble_ticker = tokio::time::interval(Duration::from_millis(25));
     let mut fps_counter = 0u32;
     let mut fps_window = Instant::now();
 
@@ -299,47 +427,37 @@ pub async fn run_host_service(
             _ = stop_rx.recv() => {
                 break;
             }
-            _ = ticker.tick() => {
-                #[cfg(windows)]
-                if let Some(cap) = capturer.as_mut() {
-                    let downscale = profile.preview_downscale.max(3);
-                    if let Ok(Some(frame)) = cap.capture_rgba(8, downscale) {
-                        let fp = frame_fingerprint(&frame.rgba);
-                        // In Work444 mode skip static frames to save WAN bandwidth!
-                        if mode == StreamMode::Work444 && fp == last_hash && frame_id > 0 {
-                            continue;
-                        }
-                        last_hash = fp;
+            Some(pkt) = frame_rx.recv() => {
+                let _ = transport.send_video_frame(
+                    pkt.frame_id,
+                    pkt.codec,
+                    pkt.width,
+                    pkt.height,
+                    pkt.is_keyframe,
+                    &pkt.data,
+                ).await;
+                fps_counter += 1;
 
-                        let compressed = encode_rgba_lz4(&frame.rgba);
-                        // Keep within single FEC block budget (~200 KB)
-                        if compressed.len() < 195_000 {
-                            frame_id = frame_id.wrapping_add(1);
-                            let _ = transport.send_video_frame(
-                                frame_id,
-                                VideoCodec::RawBgraScaledLz4,
-                                frame.width as u16,
-                                frame.height as u16,
-                                true,
-                                &compressed,
-                            ).await;
-                            fps_counter += 1;
-
-                            if fps_window.elapsed() >= Duration::from_millis(500) {
-                                let fps = fps_counter as f32 / fps_window.elapsed().as_secs_f32();
-                                fps_counter = 0;
-                                fps_window = Instant::now();
-                                let tel = transport.telemetry();
-                                let mut st = shared.lock().unwrap();
-                                st.hud.fps = fps;
-                                st.hud.rtt_ms = tel.congestion.rtt_ms;
-                                st.hud.bitrate_kbps = tel.congestion.target_bitrate_kbps;
-                                st.hud.loss_percent = tel.congestion.loss_percent;
-                                st.hud.fec_percent = tel.congestion.fec_ratio * 100.0;
-                                st.hud.capture_or_decode_ms = frame.capture_us as f32 / 1000.0;
-                            }
-                        }
-                    }
+                if fps_window.elapsed() >= Duration::from_millis(500) {
+                    let fps = fps_counter as f32 / fps_window.elapsed().as_secs_f32();
+                    fps_counter = 0;
+                    fps_window = Instant::now();
+                    let tel = transport.telemetry();
+                    target_bitrate_atomic.store(tel.congestion.target_bitrate_kbps, Ordering::Relaxed);
+                    let mut st = shared.lock().unwrap();
+                    st.hud.fps = fps;
+                    st.hud.rtt_ms = tel.congestion.rtt_ms;
+                    st.hud.bitrate_kbps = pkt.bitrate_kbps;
+                    st.hud.loss_percent = tel.congestion.loss_percent;
+                    st.hud.fec_percent = tel.congestion.fec_ratio * 100.0;
+                    st.hud.capture_or_decode_ms = pkt.encode_us as f32 / 1000.0;
+                }
+            }
+            _ = rumble_ticker.tick() => {
+                let cur_rumble = injector.current_rumble();
+                if cur_rumble != last_rumble {
+                    last_rumble = cur_rumble;
+                    let _ = transport.send_gamepad_rumble(cur_rumble.0, cur_rumble.1).await;
                 }
             }
             Ok(Some(ev)) = transport.recv_event() => {
@@ -347,13 +465,17 @@ pub async fn run_host_service(
                     ReceivedEvent::InputMouse(m) => injector.inject_mouse(&m),
                     ReceivedEvent::InputKey(k) => injector.inject_key(&k),
                     ReceivedEvent::InputGamepad(g) => injector.inject_gamepad(&g),
-                    ReceivedEvent::AckFeedback(_) | ReceivedEvent::KeepAlive => {}
+                    ReceivedEvent::AckFeedback(_) => {
+                        target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
+                    }
+                    ReceivedEvent::KeepAlive => {}
                     _ => {}
                 }
             }
         }
     }
 
+    stop_flag.store(true, Ordering::Relaxed);
     lan_task.abort();
     if let Some(t) = sig_task {
         t.abort();
@@ -366,6 +488,7 @@ pub async fn run_host_service(
 }
 
 /// Connects Client directly to a Host address (LAN or WAN P2P candidate) with zero VPN.
+/// Dedicated OS decode thread decodes Hardware H.264 / HEVC bitstreams AND fallback 4:4:4 LZ4 frames!
 pub async fn run_client_session(
     target_addr: SocketAddr,
     shared_secret: String,
@@ -423,12 +546,102 @@ pub async fn run_client_session(
         mode,
     );
 
+    // Dedicated OS decode thread (bounded channel of 2 prevents decode backlog latency!)
+    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<IncomingEncodedFrame>(2);
+    let last_decode_us = Arc::new(AtomicU32::new(0));
+    let current_fps_x10 = Arc::new(AtomicU32::new(0));
+
+    {
+        let shared_dec = Arc::clone(&shared);
+        let dec_us_atomic = Arc::clone(&last_decode_us);
+        let fps_atomic = Arc::clone(&current_fps_x10);
+
+        std::thread::Builder::new()
+            .name("rustsec-hw-decoder".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                let mut hw_decoder: Option<rustsec_capture::hw_decoder::HwVideoDecoder> = None;
+                let mut frames_in_window = 0u32;
+                let mut fps_window = Instant::now();
+
+                while let Ok(frame) = dec_rx.recv() {
+                    let decoded_rgba: Option<(usize, usize, Vec<u8>, u32)> = match frame.codec {
+                        VideoCodec::RawBgraScaledLz4 | VideoCodec::LosslessTileLz4 => {
+                            let t0 = Instant::now();
+                            decode_rgba_lz4(&frame.data).ok().map(|rgba| {
+                                (
+                                    frame.width as usize,
+                                    frame.height as usize,
+                                    rgba,
+                                    t0.elapsed().as_micros() as u32,
+                                )
+                            })
+                        }
+                        VideoCodec::H264 | VideoCodec::Hevc10Bit | VideoCodec::Hevc444 => {
+                            #[cfg(windows)]
+                            {
+                                let need_init = match &hw_decoder {
+                                    Some(d) => d.codec != frame.codec,
+                                    None => true,
+                                };
+                                if need_init {
+                                    match rustsec_capture::hw_decoder::HwVideoDecoder::new(
+                                        frame.codec,
+                                        frame.width as u32,
+                                        frame.height as u32,
+                                    ) {
+                                        Ok(dec) => {
+                                            shared_dec.lock().unwrap().hud.codec_label =
+                                                format!("HW Decode {:?}", frame.codec);
+                                            hw_decoder = Some(dec);
+                                        }
+                                        Err(e) => {
+                                            shared_dec
+                                                .lock()
+                                                .unwrap()
+                                                .log(format!("HW Decoder init error: {e}"));
+                                        }
+                                    }
+                                }
+                                if let Some(dec) = hw_decoder.as_mut() {
+                                    dec.decode_frame(&frame.data).ok().flatten().map(|df| {
+                                        (df.width as usize, df.height as usize, df.rgba, df.decode_us)
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            None
+                        }
+                    };
+
+                    if let Some((w, h, rgba, dec_us)) = decoded_rgba {
+                        dec_us_atomic.store(dec_us, Ordering::Relaxed);
+                        frames_in_window += 1;
+                        let mut fps_val = fps_atomic.load(Ordering::Relaxed) as f32 / 10.0;
+                        if fps_window.elapsed() >= Duration::from_millis(500) {
+                            fps_val = frames_in_window as f32 / fps_window.elapsed().as_secs_f32();
+                            fps_atomic.store((fps_val * 10.0) as u32, Ordering::Relaxed);
+                            frames_in_window = 0;
+                            fps_window = Instant::now();
+                        }
+                        let mut st = shared_dec.lock().unwrap();
+                        st.latest_frame = Some(DecodedRemoteFrame {
+                            width: w,
+                            height: h,
+                            rgba,
+                            frame_id: frame.frame_id,
+                        });
+                        st.hud.fps = fps_val;
+                        st.hud.capture_or_decode_ms = dec_us as f32 / 1000.0;
+                    }
+                }
+            })?;
+    }
+
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
     let mut last_sender_ts = 0u32;
-    let mut last_decode_us = 0u32;
-    let mut frames_in_window = 0u32;
-    let mut fps_window = Instant::now();
-    let mut current_fps = 0.0f32;
 
     loop {
         tokio::select! {
@@ -446,41 +659,31 @@ pub async fn run_client_session(
                     receiver_ts_us: now_us_u32(),
                     loss_permille: transport.estimated_loss_permille(),
                     jitter_us: 0,
-                    decode_us: last_decode_us,
-                    recv_fps_x10: (current_fps * 10.0) as u16,
+                    decode_us: last_decode_us.load(Ordering::Relaxed),
+                    recv_fps_x10: current_fps_x10.load(Ordering::Relaxed) as u16,
                 };
                 let _ = transport.send_ack_feedback(&ack).await;
+                let tel = transport.telemetry();
+                let mut st = shared.lock().unwrap();
+                st.hud.loss_percent = transport.estimated_loss_permille() as f32 / 10.0;
+                st.hud.fec_recoveries = tel.fec_recoveries;
             }
             Ok(Some(ev)) = transport.recv_event() => {
                 if let ReceivedEvent::VideoFrame { frame, sender_ts_us, .. } = ev {
                     last_sender_ts = sender_ts_us;
-                    let dec_start = Instant::now();
-                    if let Ok(rgba) = decode_rgba_lz4(&frame.data) {
-                        last_decode_us = dec_start.elapsed().as_micros() as u32;
-                        frames_in_window += 1;
-                        if fps_window.elapsed() >= Duration::from_millis(500) {
-                            current_fps = frames_in_window as f32 / fps_window.elapsed().as_secs_f32();
-                            frames_in_window = 0;
-                            fps_window = Instant::now();
-                        }
-                        let tel = transport.telemetry();
-                        let mut st = shared.lock().unwrap();
-                        st.latest_frame = Some(DecodedRemoteFrame {
-                            width: frame.width as usize,
-                            height: frame.height as usize,
-                            rgba,
-                            frame_id: frame.frame_id,
-                        });
-                        st.hud.fps = current_fps;
-                        st.hud.capture_or_decode_ms = last_decode_us as f32 / 1000.0;
-                        st.hud.loss_percent = transport.estimated_loss_permille() as f32 / 10.0;
-                        st.hud.fec_recoveries = tel.fec_recoveries;
-                    }
+                    let _ = dec_tx.try_send(IncomingEncodedFrame {
+                        frame_id: frame.frame_id,
+                        codec: frame.codec,
+                        width: frame.width,
+                        height: frame.height,
+                        data: frame.data,
+                    });
                 }
             }
         }
     }
 
+    drop(dec_tx);
     let mut st = shared.lock().unwrap();
     st.client_running = false;
     st.hud.connected = false;

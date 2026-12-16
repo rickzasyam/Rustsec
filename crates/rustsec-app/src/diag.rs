@@ -1,6 +1,7 @@
 use anyhow::Result;
-use rustsec_capture::input::check_vigem_installed;
+use rustsec_capture::hw_encoder::enumerate_video_encoders;
 use rustsec_capture::nvenc::probe_gpu_and_nvenc;
+use rustsec_capture::vigem::ActiveVirtualGamepad;
 use rustsec_net::lan::detect_local_lan_ipv4;
 use rustsec_net::stun::probe_nat;
 use rustsec_protocol::signaling::NatType;
@@ -8,7 +9,7 @@ use tokio::net::UdpSocket;
 
 pub async fn run_diagnostics() -> Result<()> {
     println!("============================================================");
-    println!("  RUSTSEC — HARDWARE & ZERO-VPN NAT DIAGNOSTICS");
+    println!("  RUSTSEC PHASE 2B — HARDWARE, NVENC, VIGEM & NAT DIAG");
     println!("============================================================");
 
     // 1. GPU & Direct NVENC DLL Probe
@@ -31,46 +32,87 @@ pub async fn run_diagnostics() -> Result<()> {
     println!("  Live Bitrate Reconf: {}", yes_no(gpu.supports_dynamic_bitrate));
     println!("  Recommended Codec  : {}", gpu.recommended_codec);
 
-    // 2. DXGI Desktop Duplication Probe
-    println!("\n[2] WINDOWS DXGI DESKTOP DUPLICATION");
+    // 2. Discovered Windows Media Foundation Hardware Encoders
+    println!("\n[2] WINDOWS MEDIA FOUNDATION VIDEO ENCODERS");
+    let mfts = enumerate_video_encoders();
+    if mfts.is_empty() {
+        println!("  None found.");
+    } else {
+        for m in &mfts {
+            println!(
+                "  - [{}] {} ({})",
+                if m.is_hardware { "HARDWARE GPU" } else { "SOFTWARE" },
+                m.name,
+                m.codec_label
+            );
+        }
+    }
+
+    // 3. Zero-Copy DXGI Capture + GPU BGRA->NV12 + Hardware NVENC MFT Test
+    println!("\n[3] ZERO-COPY D3D11 CAPTURE & HARDWARE NVENC PIPELINE");
     #[cfg(windows)]
     {
         match rustsec_capture::dxgi::DxgiCapturer::new(0) {
             Ok(mut cap) => {
                 println!("  Primary Monitor    : {}x{}", cap.width, cap.height);
-                match cap.capture_rgba(250, 2) {
-                    Ok(Some(frame)) => {
+                match rustsec_capture::gpu_convert::GpuBgraToNv12::new(
+                    cap.device(),
+                    cap.context(),
+                    cap.width,
+                    cap.height,
+                    cap.width,
+                    cap.height,
+                ) {
+                    Ok(conv) => {
                         println!(
-                            "  Live Capture Test  : OK ({}x{} scaled in {:.2} ms)",
-                            frame.width,
-                            frame.height,
-                            frame.capture_us as f32 / 1000.0
+                            "  GPU BGRA->NV12     : READY ({}x{} VRAM VideoProcessorBlt)",
+                            conv.out_width, conv.out_height
+                        );
+                        match rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                            cap.device(),
+                            conv.out_width,
+                            conv.out_height,
+                            60,
+                            20_000,
+                            true,
+                        ) {
+                            Ok(enc) => {
+                                println!(
+                                    "  Active HW Encoder  : {} ({:?}, hw={})",
+                                    enc.encoder_name, enc.codec, enc.is_hardware
+                                );
+                            }
+                            Err(e) => println!("  Active HW Encoder  : FAILED ({e})"),
+                        }
+                    }
+                    Err(e) => println!("  GPU BGRA->NV12     : FAILED ({e})"),
+                }
+                match cap.capture_gpu_texture(200) {
+                    Ok(Some((_tex, us))) => {
+                        println!(
+                            "  Zero-Copy VRAM Cap : OK ({:.2} ms GPU->GPU)",
+                            us as f32 / 1000.0
                         );
                     }
                     Ok(None) => {
-                        println!("  Live Capture Test  : OK (screen static during 250ms window — 0 wasted bandwidth!)");
+                        println!("  Zero-Copy VRAM Cap : OK (screen static during 200ms window)");
                     }
-                    Err(e) => println!("  Live Capture Test  : WARN ({e})"),
+                    Err(e) => println!("  Zero-Copy VRAM Cap : WARN ({e})"),
                 }
             }
             Err(e) => println!("  DXGI Capture Init  : FAILED ({e})"),
         }
     }
 
-    // 3. Gamepad Driver (EasySMX M15 -> ViGEmBus)
-    println!("\n[3] INPUT & GAMEPAD (EasySMX M15 Ready)");
+    // 4. Live ViGEmBus Virtual Xbox 360 Controller Test (EasySMX M15 Ready!)
+    println!("\n[4] INPUT & ACTIVE VIGEMBUS GAMEPAD (EasySMX M15)");
     println!("  Windows SendInput  : READY (raw FPS mouse + absolute touch/zoom + scancode keys)");
-    println!(
-        "  ViGEmBus Driver    : {}",
-        if check_vigem_installed() {
-            "INSTALLED (virtual Xbox 360 / DualSense ready!)"
-        } else {
-            "NOT INSTALLED (install ViGEmBus when ready for EasySMX M15 Android gaming)"
-        }
-    );
+    let pad = ActiveVirtualGamepad::connect_or_fallback();
+    println!("  ViGEmBus Live Test : {}", pad.status_message);
+    drop(pad); // cleanly unplug test virtual pad immediately
 
-    // 4. Zero-VPN LAN + STUN NAT Classification
-    println!("\n[4] ZERO-VPN NETWORK & STUN NAT PROBE");
+    // 5. Zero-VPN LAN + STUN NAT Classification
+    println!("\n[5] ZERO-VPN NETWORK & STUN NAT PROBE");
     let lan_ip = detect_local_lan_ipv4();
     println!(
         "  Local LAN IPv4     : {}",
@@ -99,10 +141,10 @@ pub async fn run_diagnostics() -> Result<()> {
             println!("  WAN P2P Verdict    : EXCELLENT! Direct UDP Hole Punching (Zero-VPN) can pierce this NAT directly!");
         }
         NatType::HardSymmetric => {
-            println!("  WAN P2P Verdict    : SYMMETRIC NAT (CGNAT/Strict Router). Direct P2P works against Cone peers via port prediction; Jakarta Relay fallback recommended for Hard-to-Hard.");
+            println!("  WAN P2P Verdict    : SYMMETRIC NAT (CGNAT/Strict Router). Port prediction + Jakarta Relay fallback recommended.");
         }
         NatType::Unknown => {
-            println!("  WAN P2P Verdict    : Could not reach public STUN servers (check internet/firewall). LAN <1ms works normally.");
+            println!("  WAN P2P Verdict    : Could not reach public STUN servers. LAN <1ms works normally.");
         }
     }
     println!("============================================================\n");

@@ -183,16 +183,19 @@ impl PacketHeader {
 }
 
 /// 20-byte header prefixed to every video data/FEC shard payload.
+/// Supports Multi-Block Striped FEC (up to 255 blocks × 48 shards ≈ 14.4 MB per frame!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoShardHeader {
     pub frame_id: u32,
-    pub shard_index: u16,
-    pub data_shards: u16,
-    pub parity_shards: u16,
+    pub block_index: u8,
+    pub total_blocks: u8,
+    pub shard_index: u8,
+    pub data_shards: u8,
+    pub parity_shards: u8,
     pub codec: VideoCodec,
-    pub reserved: u8,
     pub width: u16,
     pub height: u16,
+    pub block_orig_bytes: u16,
     pub orig_frame_bytes: u32,
 }
 
@@ -200,13 +203,15 @@ impl VideoShardHeader {
     pub fn encode(&self) -> [u8; VIDEO_SHARD_HEADER_SIZE] {
         let mut buf = [0u8; VIDEO_SHARD_HEADER_SIZE];
         buf[0..4].copy_from_slice(&self.frame_id.to_be_bytes());
-        buf[4..6].copy_from_slice(&self.shard_index.to_be_bytes());
-        buf[6..8].copy_from_slice(&self.data_shards.to_be_bytes());
-        buf[8..10].copy_from_slice(&self.parity_shards.to_be_bytes());
-        buf[10] = self.codec as u8;
-        buf[11] = self.reserved;
-        buf[12..14].copy_from_slice(&self.width.to_be_bytes());
-        buf[14..16].copy_from_slice(&self.height.to_be_bytes());
+        buf[4] = self.block_index;
+        buf[5] = self.total_blocks;
+        buf[6] = self.shard_index;
+        buf[7] = self.data_shards;
+        buf[8] = self.parity_shards;
+        buf[9] = self.codec as u8;
+        buf[10..12].copy_from_slice(&self.width.to_be_bytes());
+        buf[12..14].copy_from_slice(&self.height.to_be_bytes());
+        buf[14..16].copy_from_slice(&self.block_orig_bytes.to_be_bytes());
         buf[16..20].copy_from_slice(&self.orig_frame_bytes.to_be_bytes());
         buf
     }
@@ -220,13 +225,15 @@ impl VideoShardHeader {
         }
         Ok(Self {
             frame_id: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            shard_index: u16::from_be_bytes([bytes[4], bytes[5]]),
-            data_shards: u16::from_be_bytes([bytes[6], bytes[7]]),
-            parity_shards: u16::from_be_bytes([bytes[8], bytes[9]]),
-            codec: VideoCodec::try_from(bytes[10])?,
-            reserved: bytes[11],
-            width: u16::from_be_bytes([bytes[12], bytes[13]]),
-            height: u16::from_be_bytes([bytes[14], bytes[15]]),
+            block_index: bytes[4],
+            total_blocks: bytes[5],
+            shard_index: bytes[6],
+            data_shards: bytes[7],
+            parity_shards: bytes[8],
+            codec: VideoCodec::try_from(bytes[9])?,
+            width: u16::from_be_bytes([bytes[10], bytes[11]]),
+            height: u16::from_be_bytes([bytes[12], bytes[13]]),
+            block_orig_bytes: u16::from_be_bytes([bytes[14], bytes[15]]),
             orig_frame_bytes: u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
         })
     }

@@ -22,6 +22,7 @@ pub enum ReceivedEvent {
     InputMouse(InputMouseEvent),
     InputKey(InputKeyEvent),
     InputGamepad(InputGamepadEvent),
+    GamepadRumble { large_motor: u8, small_motor: u8 },
     AckFeedback(AckFeedback),
     BridgePayload(Vec<u8>),
     KeepAlive,
@@ -178,6 +179,10 @@ impl RustsecTransport {
         self.send_raw(PacketType::InputGamepad, 0, &ev.encode()).await
     }
 
+    pub async fn send_gamepad_rumble(&mut self, large_motor: u8, small_motor: u8) -> Result<()> {
+        self.send_raw(PacketType::GamepadRumble, 0, &[large_motor, small_motor]).await
+    }
+
     pub async fn send_ack_feedback(&mut self, ack: &AckFeedback) -> Result<()> {
         self.send_raw(PacketType::AckFeedback, 0, &ack.encode()).await
     }
@@ -252,6 +257,12 @@ impl RustsecTransport {
             PacketType::InputGamepad => Ok(Some(ReceivedEvent::InputGamepad(
                 InputGamepadEvent::decode(&payload)?,
             ))),
+            PacketType::GamepadRumble if payload.len() >= 2 => Ok(Some(
+                ReceivedEvent::GamepadRumble {
+                    large_motor: payload[0],
+                    small_motor: payload[1],
+                },
+            )),
             PacketType::AckFeedback => {
                 let ack = AckFeedback::decode(&payload)?;
                 self.congestion.on_feedback(now_us_u32(), &ack);

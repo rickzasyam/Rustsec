@@ -1,20 +1,30 @@
+use crate::vigem::ActiveVirtualGamepad;
 use rustsec_protocol::packet::{InputGamepadEvent, InputKeyEvent, InputMouseEvent};
 
-/// Tracks previous button state so SendInput only emits exact edge transitions (down/up).
-#[derive(Default)]
+/// Tracks previous button state so SendInput only emits exact edge transitions (down/up),
+/// and drives a live Virtual Xbox 360 controller via ViGEmBus when available.
 pub struct WindowsInputInjector {
     prev_mouse_buttons: u8,
     pub last_gamepad: InputGamepadEvent,
     pub vigem_available: bool,
+    pub virtual_gamepad: ActiveVirtualGamepad,
+}
+
+impl Default for WindowsInputInjector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WindowsInputInjector {
     pub fn new() -> Self {
-        let vigem_available = check_vigem_installed();
+        let virtual_gamepad = ActiveVirtualGamepad::connect_or_fallback();
+        let vigem_available = virtual_gamepad.active || check_vigem_installed();
         Self {
             prev_mouse_buttons: 0,
             last_gamepad: InputGamepadEvent::default(),
             vigem_available,
+            virtual_gamepad,
         }
     }
 
@@ -128,9 +138,14 @@ impl WindowsInputInjector {
     #[cfg(not(windows))]
     pub fn inject_key(&mut self, _ev: &InputKeyEvent) {}
 
-    /// Updates virtual controller state (ready for EasySMX M15 -> ViGEmBus X360 driver).
+    /// Updates virtual controller state (drives live ViGEmBus Xbox 360 controller for EasySMX M15!).
     pub fn inject_gamepad(&mut self, ev: &InputGamepadEvent) {
         self.last_gamepad = *ev;
+        self.virtual_gamepad.update(ev);
+    }
+
+    pub fn current_rumble(&self) -> (u8, u8) {
+        self.virtual_gamepad.current_rumble()
     }
 }
 
