@@ -9,7 +9,7 @@ use tokio::net::UdpSocket;
 
 pub async fn run_diagnostics() -> Result<()> {
     println!("============================================================");
-    println!("  RUSTSEC PHASE 2B — HARDWARE, NVENC, VIGEM & NAT DIAG");
+    println!("  RUSTSEC — HARDWARE, NVENC, AUDIO, VIGEM & NAT DIAG");
     println!("============================================================");
 
     // 1. GPU & Direct NVENC DLL Probe
@@ -104,12 +104,19 @@ pub async fn run_diagnostics() -> Result<()> {
         }
     }
 
-    // 4. Live ViGEmBus Virtual Xbox 360 Controller Test (EasySMX M15 Ready!)
-    println!("\n[4] INPUT & ACTIVE VIGEMBUS GAMEPAD (EasySMX M15)");
-    println!("  Windows SendInput  : READY (raw FPS mouse + absolute touch/zoom + scancode keys)");
+    // 4. Live ViGEmBus Virtual Xbox 360 Controller & WASAPI 10ms Audio Test
+    println!("\n[4] INPUT, GAMEPAD (EasySMX M15) & WASAPI 10ms AUDIO");
+    println!("  Windows SendInput  : READY (raw FPS mouse + absolute touch/zoom + full keyboard)");
     let pad = ActiveVirtualGamepad::connect_or_fallback();
     println!("  ViGEmBus Live Test : {}", pad.status_message);
     drop(pad); // cleanly unplug test virtual pad immediately
+    #[cfg(windows)]
+    {
+        match rustsec_capture::audio_wasapi::WasapiLoopbackCapturer::new() {
+            Ok(_cap) => println!("  WASAPI Loopback    : READY (48 kHz Stereo 10ms IMA-ADPCM ~392 kbps)"),
+            Err(e) => println!("  WASAPI Loopback    : UNAVAILABLE ({e})"),
+        }
+    }
 
     // 5. Zero-VPN LAN + STUN NAT Classification
     println!("\n[5] ZERO-VPN NETWORK & STUN NAT PROBE");

@@ -19,6 +19,7 @@ pub enum ReceivedEvent {
         sender_ts_us: u32,
         is_keyframe: bool,
     },
+    AudioData(Vec<u8>),
     InputMouse(InputMouseEvent),
     InputKey(InputKeyEvent),
     InputGamepad(InputGamepadEvent),
@@ -171,6 +172,10 @@ impl RustsecTransport {
         self.send_raw(PacketType::InputMouse, 0, &ev.encode()).await
     }
 
+    pub async fn send_audio_packet(&mut self, encoded_audio: &[u8]) -> Result<()> {
+        self.send_raw(PacketType::AudioData, 0, encoded_audio).await
+    }
+
     pub async fn send_input_key(&mut self, ev: &InputKeyEvent) -> Result<()> {
         self.send_raw(PacketType::InputKey, 0, &ev.encode()).await
     }
@@ -248,6 +253,7 @@ impl RustsecTransport {
                 }
                 Ok(None)
             }
+            PacketType::AudioData => Ok(Some(ReceivedEvent::AudioData(payload))),
             PacketType::InputMouse => Ok(Some(ReceivedEvent::InputMouse(
                 InputMouseEvent::decode(&payload)?,
             ))),

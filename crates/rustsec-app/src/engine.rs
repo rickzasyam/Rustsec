@@ -9,6 +9,7 @@ use rustsec_net::punch::{establish_p2p_path, PathKind};
 use rustsec_net::signaling_client::SignalingClient;
 use rustsec_net::stun::{build_candidates, probe_nat};
 use rustsec_net::transport::{ReceivedEvent, RustsecTransport};
+use rustsec_protocol::audio::{decode_stereo_adpcm, encode_stereo_adpcm, is_silent_pcm};
 use rustsec_protocol::crypto::PeerRole;
 use rustsec_protocol::packet::{
     AckFeedback, InputKeyEvent, InputMouseEvent, StreamMode, VideoCodec,
@@ -37,6 +38,7 @@ pub struct LiveHudStats {
     pub connected: bool,
     pub path_label: String,
     pub codec_label: String,
+    pub audio_active: bool,
     pub remote_addr: String,
     pub rtt_ms: f32,
     pub capture_or_decode_ms: f32,
@@ -53,6 +55,7 @@ impl Default for LiveHudStats {
             connected: false,
             path_label: "Disconnected".into(),
             codec_label: "-".into(),
+            audio_active: false,
             remote_addr: "-".into(),
             rtt_ms: 0.0,
             capture_or_decode_ms: 0.0,
@@ -83,7 +86,8 @@ impl Default for SharedStreamState {
             latest_frame: None,
             hud: LiveHudStats::default(),
             status_log: vec![
-                "Rustsec Phase 2B engine initialized (Zero-Copy NVENC + ViGEmBus).".into(),
+                "Rustsec ready (Zero-Copy NVENC + DXVA GPU Decode + WASAPI 10ms Audio + ViGEmBus)."
+                    .into(),
             ],
             host_running: false,
             client_running: false,
@@ -108,8 +112,8 @@ impl SharedStreamState {
 #[derive(Debug, Clone)]
 pub enum OutgoingInput {
     Mouse(InputMouseEvent),
-    #[allow(dead_code)]
     Key(InputKeyEvent),
+    SetAudioEnabled(bool),
     Disconnect,
 }
 
@@ -132,10 +136,31 @@ struct IncomingEncodedFrame {
     data: Vec<u8>,
 }
 
+/// Queries the Signaling Server for online remote WAN PCs registered under `account_token`.
+pub async fn fetch_wan_hosts(signaling_url: &str, account_token: &str) -> Result<Vec<HostRecord>> {
+    let mut client = SignalingClient::connect(signaling_url).await?;
+    let peer_id = format!("browser-{}", rand::random::<u32>());
+    client
+        .send(&ClientToSignal::Authenticate {
+            account_token: account_token.to_string(),
+            peer_id,
+            display_name: "Rustsec-Client".into(),
+            is_host: false,
+        })
+        .await?;
+    let _ = client.recv().await?;
+    client.send(&ClientToSignal::ListHosts).await?;
+    match client.recv().await? {
+        SignalToClient::HostList { hosts } => Ok(hosts),
+        SignalToClient::Error { message } => Err(anyhow!("signaling error: {message}")),
+        other => Err(anyhow!("unexpected signaling reply: {other:?}")),
+    }
+}
+
 /// Runs a Host session bound to `port`, advertising on LAN (<1ms) and optionally registering on Signaling Server.
-/// Phase 2B Architecture:
-/// - Dedicated high-priority OS thread owns D3D11 DXGI + GPU BGRA->NV12 + Hardware NVENC MFT (zero-copy VRAM!)
-/// - Async Tokio loop handles UDP encryption/FEC/pacing, WAN live bitrate feedback, SendInput & ViGEmBus!
+/// Spawns dedicated OS threads for:
+/// 1) Zero-Copy D3D11 DXGI + GPU BGRA->NV12 + Hardware NVENC MFT
+/// 2) 10ms WASAPI Loopback System Audio + Stereo 48kHz IMA-ADPCM
 pub async fn run_host_service(
     display_name: String,
     port: u16,
@@ -177,6 +202,10 @@ pub async fn run_host_service(
         let _ = run_lan_advertiser(beacon).await;
     });
 
+    // Incoming WAN signaling trigger channel -> initiates concurrent UDP hole-punching back to remote client!
+    let (wan_punch_tx, mut wan_punch_rx) =
+        mpsc::channel::<(u32, Vec<EndpointCandidate>, Option<SocketAddr>)>(4);
+
     let mut sig_task = None;
     if let Some(url) = signaling_url.filter(|u| !u.trim().is_empty()) {
         let shared_sig = Arc::clone(&shared);
@@ -197,6 +226,13 @@ pub async fn run_host_service(
                             is_host: true,
                         })
                         .await;
+                    let mut relay_addr = None;
+                    if let Ok(SignalToClient::Authenticated {
+                        relay_addr: r, ..
+                    }) = client.recv().await
+                    {
+                        relay_addr = r;
+                    }
                     let _ = client
                         .send(&ClientToSignal::PublishHost {
                             record: HostRecord {
@@ -220,11 +256,12 @@ pub async fn run_host_service(
                             session_id,
                             client_peer_id,
                             client_name,
+                            client_candidates,
                             ..
                         } = msg
                         {
                             shared_sig.lock().unwrap().log(format!(
-                                "Incoming WAN session #{session_id} from '{client_name}' ({client_peer_id})"
+                                "Incoming WAN session #{session_id} from '{client_name}' ({client_peer_id}) — starting UDP hole-punch..."
                             ));
                             let _ = client
                                 .send(&ClientToSignal::AcceptSession {
@@ -234,6 +271,8 @@ pub async fn run_host_service(
                                     host_candidates: cands.clone(),
                                 })
                                 .await;
+                            let _ = wan_punch_tx
+                                .try_send((session_id, client_candidates, relay_addr));
                         }
                     }
                 }
@@ -247,7 +286,7 @@ pub async fn run_host_service(
         }));
     }
 
-    // Wait for encrypted P2P handshake probe from client
+    // Wait for EITHER direct LAN probe OR Signaling-coordinated WAN UDP hole-punch!
     let mut probe_buf = [0u8; 2048];
     let mut temp_cipher = rustsec_protocol::crypto::SessionCipher::from_shared_secret(
         &shared_secret,
@@ -255,7 +294,7 @@ pub async fn run_host_service(
         PeerRole::Host,
     );
 
-    let mut active_client: Option<(SocketAddr, PathKind)> = None;
+    let mut active_client: Option<(SocketAddr, PathKind, u32)> = None;
     while active_client.is_none() {
         tokio::select! {
             _ = stop_rx.recv() => {
@@ -263,6 +302,19 @@ pub async fn run_host_service(
                 if let Some(t) = sig_task { t.abort(); }
                 shared.lock().unwrap().host_running = false;
                 return Ok(());
+            }
+            Some((sid, remote_cands, relay)) = wan_punch_rx.recv() => {
+                if let Ok(outcome) = establish_p2p_path(
+                    &sock,
+                    sid,
+                    &shared_secret,
+                    PeerRole::Host,
+                    &remote_cands,
+                    relay,
+                    Duration::from_secs(6),
+                ).await {
+                    active_client = Some((outcome.remote_addr, outcome.path_kind, sid));
+                }
             }
             Ok((n, src)) = sock.recv_from(&mut probe_buf) => {
                 if let Ok((hdr, payload)) = temp_cipher.open_packet(&probe_buf[..n]) {
@@ -283,19 +335,19 @@ pub async fn run_host_service(
                             std::net::IpAddr::V6(_) => PathKind::DirectP2pV6,
                             _ => PathKind::DirectP2pV4,
                         };
-                        active_client = Some((src, path));
+                        active_client = Some((src, path, hdr.session_id));
                     }
                 }
             }
         }
     }
 
-    let (client_addr, path_kind) = active_client.unwrap();
+    let (client_addr, path_kind, session_id) = active_client.unwrap();
     let mut transport = RustsecTransport::new(
         Arc::clone(&sock),
         client_addr,
         path_kind,
-        1,
+        session_id,
         &shared_secret,
         PeerRole::Host,
         mode,
@@ -316,12 +368,12 @@ pub async fn run_host_service(
         st.hud.remote_addr = client_addr.to_string();
     }
 
-    // Spawn dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
-    // Running capture/encode on its own OS thread eliminates COM thread migration AND overlaps encode with UDP I/O!
     let stop_flag = Arc::new(AtomicBool::new(false));
     let target_bitrate_atomic = Arc::new(AtomicU32::new(transport.target_bitrate_kbps()));
     let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(3);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(8);
 
+    // 1. Dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
     {
         let stop_t = Arc::clone(&stop_flag);
         let br_t = Arc::clone(&target_bitrate_atomic);
@@ -357,7 +409,10 @@ pub async fn run_host_service(
                         init_kbps,
                         true,
                     ) else {
-                        shared_t.lock().unwrap().log("Hardware NVENC MFT init failed.");
+                        shared_t
+                            .lock()
+                            .unwrap()
+                            .log("Hardware NVENC MFT init failed.");
                         return;
                     };
                     enc.force_keyframe();
@@ -418,6 +473,41 @@ pub async fn run_host_service(
             })?;
     }
 
+    // 2. Dedicated OS thread for 10ms WASAPI Loopback Audio Capture (48 kHz Stereo IMA-ADPCM)
+    {
+        let stop_a = Arc::clone(&stop_flag);
+        let shared_a = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("rustsec-wasapi-cap".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                match rustsec_capture::audio_wasapi::WasapiLoopbackCapturer::new() {
+                    Ok(mut cap) => {
+                        {
+                            let mut st = shared_a.lock().unwrap();
+                            st.hud.audio_active = true;
+                            st.log("WASAPI 48kHz Stereo 10ms Loopback Audio ACTIVE.");
+                        }
+                        while !stop_a.load(Ordering::Relaxed) {
+                            for pcm in cap.poll_10ms_frames() {
+                                if !is_silent_pcm(&pcm) {
+                                    let enc = encode_stereo_adpcm(&pcm);
+                                    let _ = audio_tx.try_send(enc);
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    Err(e) => {
+                        shared_a
+                            .lock()
+                            .unwrap()
+                            .log(format!("WASAPI audio loopback unavailable: {e}"));
+                    }
+                }
+            })?;
+    }
+
     let mut rumble_ticker = tokio::time::interval(Duration::from_millis(25));
     let mut fps_counter = 0u32;
     let mut fps_window = Instant::now();
@@ -426,6 +516,9 @@ pub async fn run_host_service(
         tokio::select! {
             _ = stop_rx.recv() => {
                 break;
+            }
+            Some(audio_pkt) = audio_rx.recv() => {
+                let _ = transport.send_audio_packet(&audio_pkt).await;
             }
             Some(pkt) = frame_rx.recv() => {
                 let _ = transport.send_video_frame(
@@ -483,18 +576,86 @@ pub async fn run_host_service(
     let mut st = shared.lock().unwrap();
     st.host_running = false;
     st.hud.connected = false;
+    st.hud.audio_active = false;
     st.log("Host stopped.");
     Ok(())
 }
 
-/// Connects Client directly to a Host address (LAN or WAN P2P candidate) with zero VPN.
-/// Dedicated OS decode thread decodes Hardware H.264 / HEVC bitstreams AND fallback 4:4:4 LZ4 frames!
+/// Connects Client via Signaling Server (Zero-VPN WAN P2P Hole Punching + Auto-LAN + Relay Fallback).
+pub async fn run_client_session_wan(
+    signaling_url: String,
+    target_host_id: String,
+    shared_secret: String,
+    mode: StreamMode,
+    shared: Arc<Mutex<SharedStreamState>>,
+    input_rx: mpsc::Receiver<OutgoingInput>,
+) -> Result<()> {
+    let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let local_port = sock.local_addr()?.port();
+    let lan_ip = detect_local_lan_ipv4();
+    let stun = probe_nat(&sock).await;
+    let my_cands = build_candidates(lan_ip, local_port, &stun);
+
+    {
+        let mut st = shared.lock().unwrap();
+        st.client_running = true;
+        st.nat_type = stun.nat_type;
+        st.public_addr = stun.primary_public;
+        st.log(format!(
+            "Negotiating Zero-VPN P2P session with '{target_host_id}' via {signaling_url}..."
+        ));
+    }
+
+    let mut sig = SignalingClient::connect(&signaling_url).await?;
+    let my_id = format!("client-{}", rand::random::<u32>());
+    sig.send(&ClientToSignal::Authenticate {
+        account_token: shared_secret.clone(),
+        peer_id: my_id,
+        display_name: "Rustsec-Desktop".into(),
+        is_host: false,
+    })
+    .await?;
+    let _ = sig.recv().await?;
+
+    sig.send(&ClientToSignal::RequestSession {
+        target_host_id: target_host_id.clone(),
+        client_nat: stun.nat_type,
+        client_candidates: my_cands,
+    })
+    .await?;
+
+    let (session_id, host_candidates, relay_addr) = match sig.recv().await? {
+        SignalToClient::SessionReady {
+            session_id,
+            host_candidates,
+            relay_addr,
+            ..
+        } => (session_id, host_candidates, relay_addr),
+        SignalToClient::Error { message } => return Err(anyhow!("signaling error: {message}")),
+        other => return Err(anyhow!("unexpected signaling message: {other:?}")),
+    };
+
+    let outcome = establish_p2p_path(
+        &sock,
+        session_id,
+        &shared_secret,
+        PeerRole::Client,
+        &host_candidates,
+        relay_addr,
+        Duration::from_secs(7),
+    )
+    .await?;
+
+    run_client_loop(sock, outcome, session_id, shared_secret, mode, shared, input_rx).await
+}
+
+/// Connects Client directly to a Host address (LAN or direct IP:Port) with zero VPN.
 pub async fn run_client_session(
     target_addr: SocketAddr,
     shared_secret: String,
     mode: StreamMode,
     shared: Arc<Mutex<SharedStreamState>>,
-    mut input_rx: mpsc::Receiver<OutgoingInput>,
+    input_rx: mpsc::Receiver<OutgoingInput>,
 ) -> Result<()> {
     let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
     {
@@ -524,6 +685,18 @@ pub async fn run_client_session(
     )
     .await?;
 
+    run_client_loop(sock, outcome, 1, shared_secret, mode, shared, input_rx).await
+}
+
+async fn run_client_loop(
+    sock: Arc<UdpSocket>,
+    outcome: rustsec_net::punch::PunchOutcome,
+    session_id: u32,
+    shared_secret: String,
+    mode: StreamMode,
+    shared: Arc<Mutex<SharedStreamState>>,
+    mut input_rx: mpsc::Receiver<OutgoingInput>,
+) -> Result<()> {
     {
         let mut st = shared.lock().unwrap();
         st.hud.connected = true;
@@ -540,24 +713,26 @@ pub async fn run_client_session(
         sock,
         outcome.remote_addr,
         outcome.path_kind,
-        1,
+        session_id,
         &shared_secret,
         PeerRole::Client,
         mode,
     );
 
-    // Dedicated OS decode thread (bounded channel of 2 prevents decode backlog latency!)
     let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<IncomingEncodedFrame>(2);
+    let (aud_tx, aud_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(12);
+    let audio_enabled = Arc::new(AtomicBool::new(true));
     let last_decode_us = Arc::new(AtomicU32::new(0));
     let current_fps_x10 = Arc::new(AtomicU32::new(0));
 
+    // 1. Dedicated OS Video Decode Thread (D3D11 DXVA GPU Decode + GPU NV12->RGBA)
     {
         let shared_dec = Arc::clone(&shared);
         let dec_us_atomic = Arc::clone(&last_decode_us);
         let fps_atomic = Arc::clone(&current_fps_x10);
 
         std::thread::Builder::new()
-            .name("rustsec-hw-decoder".into())
+            .name("rustsec-dxva-decoder".into())
             .spawn(move || {
                 #[cfg(windows)]
                 let mut hw_decoder: Option<rustsec_capture::hw_decoder::HwVideoDecoder> = None;
@@ -591,8 +766,9 @@ pub async fn run_client_session(
                                         frame.height as u32,
                                     ) {
                                         Ok(dec) => {
+                                            let tag = if dec.is_dxva_gpu { "DXVA GPU" } else { "CPU" };
                                             shared_dec.lock().unwrap().hud.codec_label =
-                                                format!("HW Decode {:?}", frame.codec);
+                                                format!("{} ({tag})", dec.decoder_name);
                                             hw_decoder = Some(dec);
                                         }
                                         Err(e) => {
@@ -640,6 +816,27 @@ pub async fn run_client_session(
             })?;
     }
 
+    // 2. Dedicated OS WASAPI Audio Playback Thread (10ms 48kHz Stereo IMA-ADPCM)
+    {
+        let shared_aud = Arc::clone(&shared);
+        let aud_enabled = Arc::clone(&audio_enabled);
+        std::thread::Builder::new()
+            .name("rustsec-wasapi-play".into())
+            .spawn(move || {
+                #[cfg(windows)]
+                if let Ok(player) = rustsec_capture::audio_wasapi::WasapiAudioPlayer::new() {
+                    shared_aud.lock().unwrap().hud.audio_active = true;
+                    while let Ok(pkt) = aud_rx.recv() {
+                        if aud_enabled.load(Ordering::Relaxed) {
+                            if let Some(pcm) = decode_stereo_adpcm(&pkt) {
+                                player.push_pcm16(&pcm);
+                            }
+                        }
+                    }
+                }
+            })?;
+    }
+
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
     let mut last_sender_ts = 0u32;
 
@@ -649,6 +846,9 @@ pub async fn run_client_session(
                 match inp {
                     OutgoingInput::Mouse(m) => { let _ = transport.send_input_mouse(&m).await; }
                     OutgoingInput::Key(k) => { let _ = transport.send_input_key(&k).await; }
+                    OutgoingInput::SetAudioEnabled(en) => {
+                        audio_enabled.store(en, Ordering::Relaxed);
+                    }
                     OutgoingInput::Disconnect => break,
                 }
             }
@@ -669,24 +869,32 @@ pub async fn run_client_session(
                 st.hud.fec_recoveries = tel.fec_recoveries;
             }
             Ok(Some(ev)) = transport.recv_event() => {
-                if let ReceivedEvent::VideoFrame { frame, sender_ts_us, .. } = ev {
-                    last_sender_ts = sender_ts_us;
-                    let _ = dec_tx.try_send(IncomingEncodedFrame {
-                        frame_id: frame.frame_id,
-                        codec: frame.codec,
-                        width: frame.width,
-                        height: frame.height,
-                        data: frame.data,
-                    });
+                match ev {
+                    ReceivedEvent::VideoFrame { frame, sender_ts_us, .. } => {
+                        last_sender_ts = sender_ts_us;
+                        let _ = dec_tx.try_send(IncomingEncodedFrame {
+                            frame_id: frame.frame_id,
+                            codec: frame.codec,
+                            width: frame.width,
+                            height: frame.height,
+                            data: frame.data,
+                        });
+                    }
+                    ReceivedEvent::AudioData(audio_pkt) => {
+                        let _ = aud_tx.try_send(audio_pkt);
+                    }
+                    _ => {}
                 }
             }
         }
     }
 
     drop(dec_tx);
+    drop(aud_tx);
     let mut st = shared.lock().unwrap();
     st.client_running = false;
     st.hud.connected = false;
+    st.hud.audio_active = false;
     st.log("Disconnected from host.");
     Ok(())
 }

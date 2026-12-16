@@ -13,7 +13,7 @@ use tokio::net::UdpSocket;
 pub async fn run_pipeline_benchmark(frames: u32, sim_loss_percent: f32) -> Result<()> {
     println!("============================================================");
     println!(
-        "  RUSTSEC PHASE 2B HARDWARE NVENC BENCHMARK ({frames} frames, sim WAN loss = {sim_loss_percent:.1}%)"
+        "  RUSTSEC HARDWARE NVENC + DXVA BENCHMARK ({frames} frames, sim WAN loss = {sim_loss_percent:.1}%)"
     );
     println!("============================================================");
 
@@ -75,7 +75,10 @@ pub async fn run_pipeline_benchmark(frames: u32, sim_loss_percent: f32) -> Resul
             "  Active Hardware Encoder -> {} ({:?}, hw={})",
             hw_enc.encoder_name, hw_enc.codec, hw_enc.is_hardware
         );
-        println!("  Active Video Decoder    -> {}", hw_dec.decoder_name);
+        println!(
+            "  Active Video Decoder    -> {} (DXVA GPU={})",
+            hw_dec.decoder_name, hw_dec.is_dxva_gpu
+        );
 
         let tx_sock = UdpSocket::bind("127.0.0.1:0").await?;
         let rx_sock = UdpSocket::bind("127.0.0.1:0").await?;
@@ -209,7 +212,7 @@ pub async fn run_pipeline_benchmark(frames: u32, sim_loss_percent: f32) -> Resul
         let avg_kb = (total_bitstream_bytes as f64 / n_enc) / 1024.0;
         let est_total = avg_conv + avg_enc + avg_net + avg_dec;
 
-        println!("\n  [PHASE 2B FULL-RES {width}x{height} RESULTS]");
+        println!("\n  [FULL-RES {width}x{height} END-TO-END RESULTS]");
         println!("  Frames Encoded / Decoded: {} / {} (FEC recovered: {})", encoded_count, decoded_count, recovered_count);
         println!("  Avg GPU BGRA->NV12 Time : {:.2} ms (Zero-Copy VRAM)", avg_conv);
         println!("  Avg Hardware NVENC Time : {:.2} ms", avg_enc);

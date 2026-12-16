@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "rustsec"
+path = "src/main.rs"
+
 [dependencies]
 rustsec-protocol = { path = "../rustsec-protocol" }
 rustsec-net = { path = "../rustsec-net" }

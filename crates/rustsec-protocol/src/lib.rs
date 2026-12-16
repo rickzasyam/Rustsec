@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod congestion;
 pub mod crypto;
 pub mod fec;

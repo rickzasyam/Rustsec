@@ -23,18 +23,18 @@
 - `rustsec-net`: LAN broadcast discovery, RFC 5389 STUN + Cone/Symmetric NAT detector, concurrent UDP Hole Puncher, UDP Relay Envelope, and optional Apollo/Sunshine Zero-VPN UDP Bridge.
 - `rustsec-signaling`: Standalone WebSocket Signaling + zero-knowledge UDP Relay Server.
 
-### Phase 2 (Implemented ✅) — Unified Windows App + Zero-Copy NVENC + ViGEmBus
-- **Done (Phase 2A & 2B):**
-  1. Single 7.5 MB native `eframe/egui` app (Host + Client + Zoom/Pan + Telemetry HUD + `diag`/`bench` CLI).
-  2. **Zero-Copy D3D11 DXGI Desktop Duplication** → **GPU BGRA→NV12 (`0.05 ms` VRAM `VideoProcessorBlt`)** → **Hardware NVENC HEVC/H.264 MFT (`3.52 ms` @ 1080p)** on dedicated OS thread!
+### Phase 2 (Implemented ✅ — Complete Desktop Engine: `rustsec.exe`)
+- **Done (Phase 2A, 2B & 2C):**
+  1. Single **7.67 MB** native `rustsec.exe` (Host + Client + LAN & WAN Signaling Connect + Zoom/Pan + Full Keyboard/Mouse/Wheel + Telemetry HUD + `diag`/`bench` CLI).
+  2. **Zero-Copy D3D11 DXGI Desktop Duplication (`0.48 ms`)** → **GPU BGRA→NV12 (`0.07 ms`)** → **Hardware NVENC HEVC/H.264 MFT (`3.5–4.8 ms`)** on dedicated OS thread!
   3. **Live Mid-Stream Dynamic Bitrate Reconfigure** wired directly from WAN `CongestionController` → `HwVideoEncoder::set_bitrate_kbps()`.
-  4. **Multi-Block Striped Adaptive Reed-Solomon FEC** supporting up to ~14 MB IDR keyframes (`0.35 ms` AEAD+FEC+UDP in release).
-  5. **Low-Latency Media Foundation Video Decoder** on dedicated OS thread + fast unrolled BT.709 NV12→RGBA converter.
-  6. **Active `vigem-rust` ViGEmBus Xbox 360 Virtual Controller + Game Rumble Forwarding** (`PacketType::GamepadRumble`) ready for EasySMX M15!
-- **Next Optional Tuning (Phase 2C):**
-  1. Attach `IMFDXGIDeviceManager` + direct D3D11 swapchain render on `HwVideoDecoder` to shave client decode from ~11 ms down to ~2–3 ms (GPU NVDEC zero-copy).
-  2. Direct **Virtual Display Driver (VDD)** automation so PC monitor can stay off while dynamically matching client resolution (2400×1080@120Hz for Xiaomi 11T, 16:10 for office laptop).
-  3. Native audio streaming (WASAPI Loopback → Opus low-latency 10ms frames).
+  4. **Multi-Block Striped Adaptive Reed-Solomon FEC** supporting up to ~14 MB IDR keyframes (`0.35–0.65 ms` AEAD+FEC+UDP in release).
+  5. **D3D11 DXVA GPU Hardware Video Decoder** (`IMFDXGIDeviceManager` + `IMFDXGIBuffer` + `GpuNv12ToRgba` — `6.62 ms`, `59/60` frames, `12.16 ms` total local pipeline!).
+  6. **10 ms Zero-Lookahead System Audio Streaming** (Windows WASAPI Loopback Capture → 48 kHz Stereo IMA-ADPCM ~392 kbps → WASAPI Low-Latency Playback with 35 ms anti-drift cap).
+  7. **Active `vigem-rust` ViGEmBus Xbox 360 Virtual Controller + Game Rumble Forwarding** (`PacketType::GamepadRumble`) ready for EasySMX M15!
+- **Next Optional Desktop Enhancement:**
+  1. Direct **Virtual Display Driver (VDD)** automation so PC monitor can stay off while dynamically matching client resolution (2400×1080@120Hz for Xiaomi 11T, 16:10 for office laptop).
+  2. Direct DXGI Flip-Discard swapchain zero-readback presentation on Windows client (eliminating the final staging copy to bring total local latency under ~6 ms).
 
 ### Phase 3 — Native Android Client (Xiaomi 11T + EasySMX M15)
 - Compile `rustsec-protocol` + `rustsec-net` as `librustsec_android.so` via `cargo-ndk` (`aarch64-linux-android`).

@@ -178,6 +178,230 @@ impl GpuBgraToNv12 {
     }
 }
 
+/// Hardware GPU NV12 -> RGBA8 converter using D3D11 Video Processor (`VideoProcessorBlt`).
+/// Used on the Client side when D3D11 DXVA GPU hardware decoding (`IMFDXGIBuffer`) is active,
+/// avoiding CPU YUV->RGB conversion and handling NVDEC Texture2DArray subresource slices cleanly!
+#[cfg(windows)]
+pub struct GpuNv12ToRgba {
+    context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    video_device: windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice,
+    video_context: windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
+    enumerator: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorEnumerator,
+    processor: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
+    rgba_gpu_tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    rgba_staging: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    output_view: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg(windows)]
+impl GpuNv12ToRgba {
+    pub fn new(
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        context: &windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, ID3D11VideoContext, ID3D11VideoDevice, D3D11_BIND_RENDER_TARGET,
+            D3D11_CPU_ACCESS_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+            D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11_TEX2D_VPOV,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
+        };
+
+        let w = (width & !1).max(2);
+        let h = (height & !1).max(2);
+
+        let video_device: ID3D11VideoDevice = device.cast()?;
+        let video_context: ID3D11VideoContext = context.cast()?;
+
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 120,
+                Denominator: 1,
+            },
+            InputWidth: w,
+            InputHeight: h,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 120,
+                Denominator: 1,
+            },
+            OutputWidth: w,
+            OutputHeight: h,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+
+        unsafe {
+            let enumerator = video_device.CreateVideoProcessorEnumerator(&content_desc)?;
+            let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
+
+            let gpu_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut rgba_gpu_tex = None;
+            device.CreateTexture2D(&gpu_desc, None, Some(&mut rgba_gpu_tex))?;
+            let rgba_gpu_tex =
+                rgba_gpu_tex.ok_or_else(|| anyhow!("failed to create RGBA GPU texture"))?;
+
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut rgba_staging = None;
+            device.CreateTexture2D(&staging_desc, None, Some(&mut rgba_staging))?;
+            let rgba_staging =
+                rgba_staging.ok_or_else(|| anyhow!("failed to create RGBA staging texture"))?;
+
+            let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                },
+            };
+            let gpu_res: ID3D11Resource = rgba_gpu_tex.cast()?;
+            let mut output_view = None;
+            video_device.CreateVideoProcessorOutputView(
+                &gpu_res,
+                &enumerator,
+                &out_view_desc,
+                Some(&mut output_view),
+            )?;
+            let output_view =
+                output_view.ok_or_else(|| anyhow!("CreateVideoProcessorOutputView null"))?;
+
+            Ok(Self {
+                context: context.clone(),
+                video_device,
+                video_context,
+                enumerator,
+                processor,
+                rgba_gpu_tex,
+                rgba_staging,
+                output_view,
+                width: w,
+                height: h,
+            })
+        }
+    }
+
+    pub fn convert_to_rgba(
+        &self,
+        nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        array_slice: u32,
+    ) -> Result<Vec<u8>> {
+        use windows::core::Interface;
+        use windows::Win32::Foundation::TRUE;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Resource, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV,
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+            D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VPIV_DIMENSION_TEXTURE2D,
+        };
+
+        unsafe {
+            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: array_slice,
+                    },
+                },
+            };
+            let src_res: ID3D11Resource = nv12_tex.cast()?;
+            let mut input_view = None;
+            self.video_device.CreateVideoProcessorInputView(
+                &src_res,
+                &self.enumerator,
+                &in_view_desc,
+                Some(&mut input_view),
+            )?;
+            let input_view =
+                input_view.ok_or_else(|| anyhow!("CreateVideoProcessorInputView null"))?;
+
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: TRUE,
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(input_view)),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            }];
+
+            let blt_res = self
+                .video_context
+                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams);
+
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
+            blt_res?;
+
+            self.context
+                .CopyResource(&self.rgba_staging, &self.rgba_gpu_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(&self.rgba_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+
+            let w = self.width as usize;
+            let h = self.height as usize;
+            let row_bytes = w * 4;
+            let pitch = mapped.RowPitch as usize;
+            let mut rgba = vec![0u8; row_bytes * h];
+            let src_base = mapped.pData as *const u8;
+
+            if pitch == row_bytes {
+                std::ptr::copy_nonoverlapping(src_base, rgba.as_mut_ptr(), row_bytes * h);
+            } else {
+                for y in 0..h {
+                    std::ptr::copy_nonoverlapping(
+                        src_base.add(y * pitch),
+                        rgba.as_mut_ptr().add(y * row_bytes),
+                        row_bytes,
+                    );
+                }
+            }
+
+            self.context.Unmap(&self.rgba_staging, 0);
+            Ok(rgba)
+        }
+    }
+}
+
 /// Fast BT.709 NV12 -> RGBA8 converter for client frame display (2x2 block unrolled, zero per-pixel bounds checks).
 /// Converts a full 1920x1080 NV12 frame in ~1-2 ms in `--release` builds.
 pub fn nv12_to_rgba(nv12: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {

@@ -1,5 +1,5 @@
 #[cfg(windows)]
-use crate::gpu_convert::nv12_to_rgba;
+use crate::gpu_convert::{nv12_to_rgba, GpuNv12ToRgba};
 #[cfg(windows)]
 use crate::hw_encoder::ensure_mf_started;
 #[cfg(windows)]
@@ -23,12 +23,19 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
-/// Low-Latency Windows Media Foundation H.264 / HEVC Video Decoder.
-/// Runs with `CODECAPI_AVLowLatencyMode = TRUE` (0 reorder latency) on any Windows GPU/laptop.
+/// Low-Latency Windows Media Foundation H.264 / HEVC Video Decoder with D3D11 DXVA GPU Acceleration!
+/// - Attaches `IMFDXGIDeviceManager` so decoding runs on RTX 3070 NVDEC / Intel QSV / AMD VCN hardware.
+/// - Converts GPU-decoded NV12 surfaces directly on GPU (`GpuNv12ToRgba`), with seamless CPU fallback.
+/// - Enables `CODECAPI_AVLowLatencyMode = TRUE` for minimal frame reordering delay.
 #[cfg(windows)]
 pub struct HwVideoDecoder {
     mft: windows::Win32::Media::MediaFoundation::IMFTransform,
+    d3d_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    d3d_context: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext>,
+    _dxgi_manager: Option<windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
+    gpu_nv12_conv: Option<GpuNv12ToRgba>,
     pub decoder_name: String,
+    pub is_dxva_gpu: bool,
     pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
@@ -42,13 +49,21 @@ pub struct HwVideoDecoder {
 impl HwVideoDecoder {
     pub fn new(codec: VideoCodec, width: u32, height: u32) -> Result<Self> {
         use windows::core::{Interface, VARIANT};
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            D3D11_SDK_VERSION,
+        };
         use windows::Win32::Media::MediaFoundation::{
-            ICodecAPI, IMFActivate, IMFTransform, MFCreateMediaType, MFMediaType_Video, MFTEnumEx,
-            MFVideoFormat_H264, MFVideoFormat_HEVC,
+            ICodecAPI, IMFActivate, IMFTransform, MFCreateDXGIDeviceManager, MFCreateMediaType,
+            MFMediaType_Video, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
             CODECAPI_AVLowLatencyMode, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
             MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-            MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+            MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
             MFT_REGISTER_TYPE_INFO, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
         };
         use windows::Win32::System::Com::CoTaskMemFree;
@@ -58,7 +73,40 @@ impl HwVideoDecoder {
         let in_subtype = match codec {
             VideoCodec::Hevc10Bit | VideoCodec::Hevc444 => MFVideoFormat_HEVC,
             VideoCodec::H264 => MFVideoFormat_H264,
-            other => return Err(anyhow!("unsupported bitstream codec for MFT decoder: {other:?}")),
+            other => {
+                return Err(anyhow!(
+                    "unsupported bitstream codec for MFT decoder: {other:?}"
+                ))
+            }
+        };
+
+        // Create dedicated client D3D11 video device for DXVA hardware decoding (NVDEC / QSV / VCN)
+        let (d3d_device, d3d_context) = unsafe {
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            let mut dev: Option<ID3D11Device> = None;
+            let mut ctx: Option<ID3D11DeviceContext> = None;
+            if D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .is_ok()
+            {
+                if let Some(d) = &dev {
+                    if let Ok(mt) = d.cast::<ID3D11Multithread>() {
+                        let _ = mt.SetMultithreadProtected(true);
+                    }
+                }
+                (dev, ctx)
+            } else {
+                (None, None)
+            }
         };
 
         let in_info = MFT_REGISTER_TYPE_INFO {
@@ -106,6 +154,31 @@ impl HwVideoDecoder {
                 (|| -> Result<Self> {
                     let mft: IMFTransform = act.ActivateObject()?;
 
+                    // Attach D3D11 DXVA device manager for hardware GPU decoding (NVDEC/QSV/VCN)!
+                    let mut dxgi_mgr = None;
+                    let mut is_dxva_gpu = false;
+                    if let Some(dev) = &d3d_device {
+                        let mut reset_token = 0u32;
+                        let mut mgr = None;
+                        if MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr).is_ok() {
+                            if let Some(mgr) = mgr {
+                                if mgr.ResetDevice(dev, reset_token).is_ok() {
+                                    let mgr_unk: windows::core::IUnknown = mgr.cast()?;
+                                    if mft
+                                        .ProcessMessage(
+                                            MFT_MESSAGE_SET_D3D_MANAGER,
+                                            mgr_unk.as_raw() as usize,
+                                        )
+                                        .is_ok()
+                                    {
+                                        is_dxva_gpu = true;
+                                        dxgi_mgr = Some(mgr);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     // Enable zero-reorder low-latency decoding!
                     if let Ok(api) = mft.cast::<ICodecAPI>() {
                         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
@@ -121,17 +194,29 @@ impl HwVideoDecoder {
                     let (w, h, stride) = Self::select_nv12_output_type(&mft, width, height)?;
 
                     let out_info = mft.GetOutputStreamInfo(0)?;
-                    let provides_samples =
-                        (out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+                    let provides_samples = is_dxva_gpu
+                        || (out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
                     let output_buf_size =
                         out_info.cbSize.max(((stride * (h as usize) * 3) / 2) as u32);
 
                     mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
                     mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
+                    let gpu_nv12_conv = match (&d3d_device, &d3d_context) {
+                        (Some(dev), Some(ctx)) if is_dxva_gpu => {
+                            GpuNv12ToRgba::new(dev, ctx, w, h).ok()
+                        }
+                        _ => None,
+                    };
+
                     Ok(Self {
                         mft,
+                        d3d_device: d3d_device.clone(),
+                        d3d_context: d3d_context.clone(),
+                        _dxgi_manager: dxgi_mgr,
+                        gpu_nv12_conv,
                         decoder_name: dec_name.clone(),
+                        is_dxva_gpu,
                         codec,
                         width: w,
                         height: h,
@@ -186,8 +271,10 @@ impl HwVideoDecoder {
 
     /// Feeds one Annex-B H.264/HEVC access unit and returns the decoded RGBA8 frame immediately.
     pub fn decode_frame(&mut self, annex_b_bytes: &[u8]) -> Result<Option<DecodedVideoFrame>> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
         use windows::Win32::Media::MediaFoundation::{
-            MFCreateMemoryBuffer, MFCreateSample, MFT_OUTPUT_DATA_BUFFER,
+            IMFDXGIBuffer, MFCreateMemoryBuffer, MFCreateSample, MFT_OUTPUT_DATA_BUFFER,
             MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_TRANSFORM_NEED_MORE_INPUT,
             MF_E_TRANSFORM_STREAM_CHANGE,
         };
@@ -234,6 +321,32 @@ impl HwVideoDecoder {
                 match res {
                     Ok(()) => {
                         if let Some(out_sample) = sample_opt {
+                            // Fast GPU DXVA path: check if decoder output is an IMFDXGIBuffer in GPU VRAM!
+                            if let Ok(first_buf) = out_sample.GetBufferByIndex(0) {
+                                if let Ok(dxgi_buf) = first_buf.cast::<IMFDXGIBuffer>() {
+                                    let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+                                    if dxgi_buf
+                                        .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
+                                        .is_ok()
+                                        && !raw_tex.is_null()
+                                    {
+                                        let tex = ID3D11Texture2D::from_raw(raw_tex);
+                                        let slice = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+                                        if let Some(conv) = &self.gpu_nv12_conv {
+                                            if let Ok(rgba) = conv.convert_to_rgba(&tex, slice) {
+                                                return Ok(Some(DecodedVideoFrame {
+                                                    width: self.width,
+                                                    height: self.height,
+                                                    rgba,
+                                                    decode_us: start.elapsed().as_micros() as u32,
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Fallback CPU contiguous buffer path
                             let contig = out_sample.ConvertToContiguousBuffer()?;
                             let mut data_ptr = std::ptr::null_mut();
                             let mut cur_len = 0u32;
@@ -267,12 +380,17 @@ impl HwVideoDecoder {
                         self.height = h;
                         self.stride = stride;
                         let out_info = self.mft.GetOutputStreamInfo(0)?;
-                        self.provides_samples = (out_info.dwFlags
-                            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32))
-                            != 0;
+                        self.provides_samples = self.is_dxva_gpu
+                            || (out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32))
+                                != 0;
                         self.output_buf_size = out_info
                             .cbSize
                             .max(((stride * (h as usize) * 3) / 2) as u32);
+                        if self.is_dxva_gpu {
+                            if let (Some(dev), Some(ctx)) = (&self.d3d_device, &self.d3d_context) {
+                                self.gpu_nv12_conv = GpuNv12ToRgba::new(dev, ctx, w, h).ok();
+                            }
+                        }
                         continue;
                     }
                     Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
