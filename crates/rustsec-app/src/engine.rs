@@ -1004,10 +1004,6 @@ pub async fn run_host_service(
                 .spawn(move || {
                     #[cfg(windows)]
                     {
-                        let Ok(mut cap) = rustsec_capture::dxgi::DxgiCapturer::new(0) else {
-                            shared_t.lock().unwrap().log("DXGI capture init failed.");
-                            return;
-                        };
                         let calc_out_size =
                             |w: u32, h: u32, scale_dims: (u32, u32), max_h: u32| -> (u32, u32) {
                                 if scale_dims.0 >= 320 && scale_dims.1 >= 240 {
@@ -1019,209 +1015,219 @@ pub async fn run_host_service(
                                     (w, h)
                                 }
                             };
+
+                        let acquire_dxgi = |mon_idx: u32| -> Option<rustsec_capture::dxgi::DxgiCapturer> {
+                            for attempt in 0..10 {
+                                if let Ok(c) = rustsec_capture::dxgi::DxgiCapturer::new(mon_idx)
+                                    .or_else(|_| rustsec_capture::dxgi::DxgiCapturer::new(0))
+                                {
+                                    return Some(c);
+                                }
+                                if attempt < 9 {
+                                    std::thread::sleep(Duration::from_millis(80));
+                                }
+                            }
+                            None
+                        };
+
                         let mut active_scale_dims: (u32, u32) = (0, 0);
                         let mut active_max_h = req_max_h_t.load(Ordering::Relaxed);
-                        let (out_w, out_h) =
-                            calc_out_size(cap.width, cap.height, active_scale_dims, active_max_h);
-                        let Ok(mut conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
-                            cap.device(),
-                            cap.context(),
-                            cap.width,
-                            cap.height,
-                            out_w,
-                            out_h,
-                        ) else {
-                            shared_t.lock().unwrap().log("GPU BGRA->NV12 init failed.");
-                            return;
-                        };
-                        let init_kbps = br_t.load(Ordering::Relaxed);
-                        let Ok(mut enc) = rustsec_capture::hw_encoder::HwVideoEncoder::new(
-                            cap.device(),
-                            conv.out_width,
-                            conv.out_height,
-                            target_fps,
-                            init_kbps,
-                            true,
-                        ) else {
-                            shared_t
-                                .lock()
-                                .unwrap()
-                                .log("Hardware NVENC MFT init failed.");
-                            return;
-                        };
-                        enc.force_keyframe();
-                        {
-                            let mut st = shared_t.lock().unwrap();
-                            st.log(format!(
-                                "Zero-Copy GPU Pipeline ACTIVE: {} ({:?}, {}x{} @ {}fps)",
-                                enc.encoder_name, enc.codec, conv.out_width, conv.out_height, target_fps
-                            ));
-                            st.hud.codec_label = format!("{} ({:?})", enc.encoder_name, enc.codec);
-                        }
-
-                        let mut frame_id = 0u32;
-                        // Tail-frame flusher: after any real pixel change (e.g. clicking Minimize),
-                        // emit 5 tiny repeat frames (~80ms) to flush NVENC MFT + MediaTek MediaCodec's
-                        // internal 1-2 frame pipeline immediately so clicks NEVER stall for seconds!
-                        let mut flush_tail_frames = 3u8;
-
                         let mut active_prefer_hevc = true;
                         let mut monitor_idx = 0u32;
 
+                        let mut cap_opt = acquire_dxgi(monitor_idx);
+                        if cap_opt.is_none() {
+                            shared_t.lock().unwrap().log("DXGI capture init failed.");
+                            return;
+                        }
+                        let (mut conv_opt, mut enc_opt) = {
+                            let cap = cap_opt.as_ref().unwrap();
+                            let (out_w, out_h) = calc_out_size(
+                                cap.width,
+                                cap.height,
+                                active_scale_dims,
+                                active_max_h,
+                            );
+                            let conv = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
+                                cap.device(),
+                                cap.context(),
+                                cap.width,
+                                cap.height,
+                                out_w,
+                                out_h,
+                            )
+                            .ok();
+                            let enc = conv.as_ref().and_then(|c| {
+                                rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                                    cap.device(),
+                                    c.out_width,
+                                    c.out_height,
+                                    target_fps,
+                                    br_t.load(Ordering::Relaxed),
+                                    active_prefer_hevc,
+                                )
+                                .ok()
+                            });
+                            (conv, enc)
+                        };
+                        if let Some(enc) = enc_opt.as_ref() {
+                            enc.force_keyframe();
+                            let mut st = shared_t.lock().unwrap();
+                            st.log(format!(
+                                "Zero-Copy GPU Pipeline ACTIVE: {} ({:?}, {}x{} @ {}fps)",
+                                enc.encoder_name, enc.codec, enc.width, enc.height, target_fps
+                            ));
+                            st.hud.codec_label = format!("{} ({:?})", enc.encoder_name, enc.codec);
+                        } else {
+                            shared_t.lock().unwrap().log("Hardware NVENC MFT init failed.");
+                            return;
+                        }
+
+                        let mut frame_id = 0u32;
+                        let mut flush_tail_frames = 4u8;
+
                         while !stop_t.load(Ordering::Relaxed) {
-                            // Parsec Ctrl+Shift+D: live cycle through connected Host monitors!
+                            let mut need_full_dxgi_reinit = false;
+                            let mut need_encoder_reinit = false;
+
+                            // 1) Parsec Ctrl+Shift+D: live cycle through connected Host monitors!
                             if switch_mon_t.swap(false, Ordering::Relaxed) {
-                                let next_idx = monitor_idx + 1;
-                                let picked = rustsec_capture::dxgi::DxgiCapturer::new(next_idx)
-                                    .map(|c| (next_idx, c))
-                                    .or_else(|_| {
-                                        rustsec_capture::dxgi::DxgiCapturer::new(0).map(|c| (0, c))
-                                    });
-                                if let Ok((new_idx, new_cap)) = picked {
-                                    monitor_idx = new_idx;
-                                    cap = new_cap;
-                                    let (nw, nh) = calc_out_size(
-                                        cap.width,
-                                        cap.height,
-                                        active_scale_dims,
-                                        active_max_h,
-                                    );
-                                    if let Ok(new_conv) =
-                                        rustsec_capture::gpu_convert::GpuBgraToNv12::new(
-                                            cap.device(),
-                                            cap.context(),
-                                            cap.width,
-                                            cap.height,
-                                            nw,
-                                            nh,
-                                        )
-                                    {
-                                        conv = new_conv;
-                                        if let Ok(new_enc) =
-                                            rustsec_capture::hw_encoder::HwVideoEncoder::new(
-                                                cap.device(),
-                                                conv.out_width,
-                                                conv.out_height,
-                                                target_fps,
-                                                br_t.load(Ordering::Relaxed),
-                                                active_prefer_hevc,
-                                            )
-                                        {
-                                            enc = new_enc;
-                                            enc.force_keyframe();
-                                            flush_tail_frames = 4;
-                                            shared_t.lock().unwrap().log(format!(
-                                                "Switched capture display to Monitor #{} ({}x{})",
-                                                monitor_idx + 1,
-                                                cap.width,
-                                                cap.height
-                                            ));
-                                        }
-                                    }
-                                }
+                                monitor_idx = monitor_idx.wrapping_add(1);
+                                need_full_dxgi_reinit = true;
                             }
 
-                            // Parsec-style Native Host Display Resolution Switch (ChangeDisplaySettingsExW)
-                            // Switches Windows monitor 1:1 to Client's resolution (zero downscale blur!) & restores on disconnect!
-                            let mut force_recreate_pipeline = false;
+                            // 2) Parsec-style Native Host Display Resolution Switch (ChangeDisplaySettingsExW)
+                            // CRITICAL: Drop old DXGI/NVENC objects FIRST before changing display mode,
+                            // otherwise DuplicateOutput fails with E_ACCESSDENIED while old duplication is alive!
                             let res_req = req_res_t.swap(u32::MAX, Ordering::Relaxed);
                             if res_req != u32::MAX {
                                 let rw = (res_req >> 16) & 0xFFFF;
                                 let rh = res_req & 0xFFFF;
+                                // Drop active DXGI duplication cleanly BEFORE Win32 mode switch!
+                                enc_opt = None;
+                                conv_opt = None;
+                                cap_opt = None;
                                 let (mode_changed, matched_native) =
                                     display_mgr_t.lock().unwrap().apply_resolution(rw, rh);
                                 if mode_changed {
-                                    // Let Windows DWM settle mode switch before re-acquiring DXGI Desktop Duplication
-                                    std::thread::sleep(Duration::from_millis(160));
-                                    if let Ok(new_cap) =
-                                        rustsec_capture::dxgi::DxgiCapturer::new(monitor_idx)
-                                            .or_else(|_| rustsec_capture::dxgi::DxgiCapturer::new(0))
-                                    {
-                                        cap = new_cap;
-                                    }
+                                    // Let Windows DWM complete display mode transition cleanly
+                                    std::thread::sleep(Duration::from_millis(220));
                                 }
                                 if matched_native {
                                     active_scale_dims = (0, 0);
                                     active_max_h = 0;
-                                    shared_t.lock().unwrap().log(format!(
-                                        "Host display switched natively to {}x{} (1:1 pixel-perfect!)",
-                                        cap.width, cap.height
-                                    ));
+                                    let msg = if rw == 0 {
+                                        "Restored Host native display resolution (1:1)".to_string()
+                                    } else {
+                                        format!("Host display switched natively to {rw}x{rh} (1:1 pixel-perfect!)")
+                                    };
+                                    shared_t.lock().unwrap().log(msg.clone());
+                                    append_live_perf_log(&format!("DISPLAY {msg}"));
                                 } else {
-                                    // Exotic aspect ratio (e.g. 2400x1080 20:9 Xiaomi 11T on 16:9 monitor) -> GPU VRAM scale
                                     active_scale_dims = (rw, rh);
                                     active_max_h = 0;
-                                    shared_t.lock().unwrap().log(format!(
+                                    let msg = format!(
                                         "Resolution {rw}x{rh} not native on monitor — applying crisp GPU VRAM scaling"
-                                    ));
+                                    );
+                                    shared_t.lock().unwrap().log(msg.clone());
+                                    append_live_perf_log(&format!("DISPLAY {msg}"));
                                 }
-                                force_recreate_pipeline = true;
+                                need_full_dxgi_reinit = true;
                             }
 
-                            // Live codec or resolution switch when Client changes Video Settings
+                            // 3) Check live codec or legacy max_h change
                             let req_c = req_codec_t.swap(0, Ordering::Relaxed);
                             let want_hevc_next = match req_c {
                                 1 => false,
                                 2 => true,
                                 _ => active_prefer_hevc,
                             };
+                            if want_hevc_next != active_prefer_hevc {
+                                active_prefer_hevc = want_hevc_next;
+                                need_encoder_reinit = true;
+                            }
+
                             let desired_max_h = if active_scale_dims != (0, 0) {
                                 0
                             } else {
                                 req_max_h_t.load(Ordering::Relaxed)
                             };
-                            let (desired_w, desired_h) = calc_out_size(
-                                cap.width,
-                                cap.height,
-                                active_scale_dims,
-                                desired_max_h,
-                            );
-                            let need_res_change = force_recreate_pipeline
-                                || desired_w != conv.out_width
-                                || desired_h != conv.out_height;
-                            if want_hevc_next != active_prefer_hevc || need_res_change {
+                            if desired_max_h != active_max_h {
                                 active_max_h = desired_max_h;
-                                let conv_ok = if need_res_change {
-                                    match rustsec_capture::gpu_convert::GpuBgraToNv12::new(
+                                need_encoder_reinit = true;
+                            }
+
+                            if need_full_dxgi_reinit || cap_opt.is_none() {
+                                // Ensure old duplication is fully dropped before acquiring new one!
+                                enc_opt = None;
+                                conv_opt = None;
+                                drop(cap_opt.take());
+                                cap_opt = acquire_dxgi(monitor_idx);
+                                if cap_opt.is_none() && monitor_idx != 0 {
+                                    monitor_idx = 0;
+                                    cap_opt = acquire_dxgi(0);
+                                }
+                                need_encoder_reinit = true;
+                            }
+
+                            if need_encoder_reinit || conv_opt.is_none() || enc_opt.is_none() {
+                                if let Some(cap) = cap_opt.as_ref() {
+                                    let (nw, nh) = calc_out_size(
+                                        cap.width,
+                                        cap.height,
+                                        active_scale_dims,
+                                        active_max_h,
+                                    );
+                                    enc_opt = None;
+                                    conv_opt = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                                         cap.device(),
                                         cap.context(),
                                         cap.width,
                                         cap.height,
-                                        desired_w,
-                                        desired_h,
-                                    ) {
-                                        Ok(new_conv) => {
-                                            conv = new_conv;
-                                            true
-                                        }
-                                        Err(_) => false,
-                                    }
-                                } else {
-                                    true
-                                };
-                                if conv_ok {
-                                    if let Ok(new_enc) =
-                                        rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                                        nw,
+                                        nh,
+                                    )
+                                    .ok();
+                                    if let Some(conv) = conv_opt.as_ref() {
+                                        match rustsec_capture::hw_encoder::HwVideoEncoder::new(
                                             cap.device(),
                                             conv.out_width,
                                             conv.out_height,
                                             target_fps,
                                             br_t.load(Ordering::Relaxed),
-                                            want_hevc_next,
-                                        )
-                                    {
-                                        active_prefer_hevc = want_hevc_next;
-                                        enc = new_enc;
-                                        enc.force_keyframe();
-                                        flush_tail_frames = 5;
-                                        let mut st = shared_t.lock().unwrap();
-                                        st.log(format!(
-                                            "Live encoder active: {} ({:?} {}x{})",
-                                            enc.encoder_name, enc.codec, conv.out_width, conv.out_height
-                                        ));
-                                        st.hud.codec_label =
-                                            format!("{} ({:?})", enc.encoder_name, enc.codec);
+                                            active_prefer_hevc,
+                                        ) {
+                                            Ok(new_enc) => {
+                                                new_enc.force_keyframe();
+                                                flush_tail_frames = 5;
+                                                let msg = format!(
+                                                    "Live encoder active: {} ({:?} {}x{} | monitor {}x{})",
+                                                    new_enc.encoder_name,
+                                                    new_enc.codec,
+                                                    new_enc.width,
+                                                    new_enc.height,
+                                                    cap.width,
+                                                    cap.height
+                                                );
+                                                let mut st = shared_t.lock().unwrap();
+                                                st.log(msg.clone());
+                                                st.hud.codec_label = format!(
+                                                    "{} ({:?})",
+                                                    new_enc.encoder_name, new_enc.codec
+                                                );
+                                                append_live_perf_log(&format!("ENCODER {msg}"));
+                                                enc_opt = Some(new_enc);
+                                            }
+                                            Err(e) => {
+                                                let msg = format!("Encoder rebuild failed: {e}");
+                                                shared_t.lock().unwrap().log(msg.clone());
+                                                append_live_perf_log(&format!("ENCODER-ERR {msg}"));
+                                            }
+                                        }
                                     }
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(80));
+                                    continue;
                                 }
                             }
 
@@ -1231,6 +1237,13 @@ pub async fn run_host_service(
                                 std::thread::sleep(Duration::from_millis(2));
                                 continue;
                             }
+
+                            let (Some(cap), Some(conv), Some(enc)) =
+                                (cap_opt.as_mut(), conv_opt.as_ref(), enc_opt.as_mut())
+                            else {
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            };
 
                             let tick_start = Instant::now();
                             enc.set_bitrate_kbps(br_t.load(Ordering::Relaxed));
@@ -1253,45 +1266,12 @@ pub async fn run_host_service(
                                 }
                                 Ok(None) => None,
                                 Err(_) => {
-                                    // Auto-recover from DXGI_ERROR_ACCESS_LOST (UAC / Admin window / fullscreen game switch)
-                                    std::thread::sleep(Duration::from_millis(40));
-                                    if let Ok(new_cap) = rustsec_capture::dxgi::DxgiCapturer::new(monitor_idx)
-                                        .or_else(|_| rustsec_capture::dxgi::DxgiCapturer::new(0))
-                                    {
-                                        cap = new_cap;
-                                        let (nw, nh) = calc_out_size(
-                                            cap.width,
-                                            cap.height,
-                                            active_scale_dims,
-                                            active_max_h,
-                                        );
-                                        if let Ok(new_conv) =
-                                            rustsec_capture::gpu_convert::GpuBgraToNv12::new(
-                                                cap.device(),
-                                                cap.context(),
-                                                cap.width,
-                                                cap.height,
-                                                nw,
-                                                nh,
-                                            )
-                                        {
-                                            conv = new_conv;
-                                            if let Ok(new_enc) =
-                                                rustsec_capture::hw_encoder::HwVideoEncoder::new(
-                                                    cap.device(),
-                                                    conv.out_width,
-                                                    conv.out_height,
-                                                    target_fps,
-                                                    br_t.load(Ordering::Relaxed),
-                                                    active_prefer_hevc,
-                                                )
-                                            {
-                                                enc = new_enc;
-                                                enc.force_keyframe();
-                                            }
-                                        }
-                                    }
-                                    None
+                                    // Drop old DXGI duplication FIRST before re-acquiring on next iteration!
+                                    enc_opt = None;
+                                    conv_opt = None;
+                                    cap_opt = None;
+                                    std::thread::sleep(Duration::from_millis(60));
+                                    continue;
                                 }
                             };
 
@@ -1305,24 +1285,29 @@ pub async fn run_host_service(
                                     {
                                         enc.force_keyframe();
                                     }
-                                    if let Ok(Some(bs)) =
-                                        enc.encode_nv12_texture(&nv12_tex, frame_id as u64)
-                                    {
-                                        if bs.data.len() < 4_000_000 {
-                                            let pkt = EncodedVideoPacket {
-                                                frame_id,
-                                                codec: bs.codec,
-                                                width: enc.width as u16,
-                                                height: enc.height as u16,
-                                                is_keyframe: bs.is_keyframe || need_kf || frame_id <= 2,
-                                                encode_us: bs.encode_us,
-                                                bitrate_kbps: enc.current_bitrate_kbps,
-                                                data: bs.data,
-                                            };
-                                            if frame_tx.try_send(pkt).is_err() {
-                                                // Defense-in-depth: force clean IDR recovery if channel ever races full
-                                                enc.force_keyframe();
+                                    match enc.encode_nv12_texture(&nv12_tex, frame_id as u64) {
+                                        Ok(Some(bs)) => {
+                                            if bs.data.len() < 4_000_000 {
+                                                let pkt = EncodedVideoPacket {
+                                                    frame_id,
+                                                    codec: bs.codec,
+                                                    width: enc.width as u16,
+                                                    height: enc.height as u16,
+                                                    is_keyframe: bs.is_keyframe || need_kf || frame_id <= 2,
+                                                    encode_us: bs.encode_us,
+                                                    bitrate_kbps: enc.current_bitrate_kbps,
+                                                    data: bs.data,
+                                                };
+                                                if frame_tx.try_send(pkt).is_err() {
+                                                    enc.force_keyframe();
+                                                }
                                             }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            append_live_perf_log(&format!("ENCODE-ERR {e}"));
+                                            enc_opt = None;
+                                            continue;
                                         }
                                     }
                                 }

@@ -589,3 +589,86 @@ impl HwVideoEncoder {
         }))
     }
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::gpu_convert::GpuBgraToNv12;
+
+    #[test]
+    fn encodes_h264_high_profile_frames_on_gpu() {
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_BIND_RENDER_TARGET,
+            D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        unsafe {
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            let mut dev: Option<ID3D11Device> = None;
+            let mut ctx: Option<ID3D11DeviceContext> = None;
+            if D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .is_err()
+            {
+                return; // headless CI without GPU
+            }
+            let dev = dev.unwrap();
+            let ctx = ctx.unwrap();
+            let w = 1920u32;
+            let h = 1080u32;
+            let pixels = vec![128u8; (w * h * 4) as usize];
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: pixels.as_ptr() as *const _,
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut tex = None;
+            dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex))
+                .unwrap();
+            let tex = tex.unwrap();
+
+            let conv = GpuBgraToNv12::new(&dev, &ctx, w, h, w, h).unwrap();
+            let mut enc = HwVideoEncoder::new(&dev, w, h, 60, 8_000, false).unwrap();
+            enc.force_keyframe();
+            let mut emitted = 0usize;
+            for i in 1..=5u64 {
+                let nv12 = conv.convert(&tex).unwrap();
+                if let Some(bs) = enc.encode_nv12_texture(&nv12, i).unwrap() {
+                    assert!(!bs.data.is_empty());
+                    emitted += 1;
+                }
+            }
+            assert!(emitted >= 1, "H.264 High Profile encoder must emit frames!");
+        }
+    }
+}
