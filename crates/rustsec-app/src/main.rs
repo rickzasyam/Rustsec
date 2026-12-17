@@ -2,6 +2,7 @@ mod bench;
 mod diag;
 mod engine;
 mod gui;
+mod updater;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -50,6 +51,7 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    updater::cleanup_old_binary();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

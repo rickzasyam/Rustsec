@@ -2,6 +2,9 @@ use crate::engine::{
     fetch_wan_hosts, run_client_session, run_client_session_wan, run_host_service, OutgoingInput,
     SharedStreamState,
 };
+use crate::updater::{
+    self, UpdateUiState, CURRENT_VERSION_CODE, CURRENT_VERSION_NAME,
+};
 use anyhow::Result;
 use eframe::egui;
 use rustsec_net::lan::{discover_lan_hosts, DiscoveredLanHost};
@@ -103,6 +106,7 @@ pub struct RustsecGuiApp {
     prev_alt: bool,
     input_forwarding_enabled: bool,
     audio_enabled: bool,
+    update_state: Arc<Mutex<UpdateUiState>>,
 }
 
 impl RustsecGuiApp {
@@ -172,11 +176,80 @@ impl RustsecGuiApp {
             prev_alt: false,
             input_forwarding_enabled: true,
             audio_enabled: true,
+            update_state: Arc::new(Mutex::new(UpdateUiState::default())),
         };
+        app.trigger_update_check(true);
         if app.signed_in {
             app.scan_computers();
         }
         app
+    }
+
+    fn trigger_update_check(&self, silent: bool) {
+        let st_arc = Arc::clone(&self.update_state);
+        {
+            let mut st = st_arc.lock().unwrap();
+            if st.checking || st.downloading {
+                return;
+            }
+            st.checking = true;
+            if !silent {
+                st.status_text = "Checking GitHub Releases...".into();
+            }
+        }
+        std::thread::spawn(move || match updater::check_for_update() {
+            Ok(Some(info)) => {
+                let mut st = st_arc.lock().unwrap();
+                st.checking = false;
+                st.status_text = format!(
+                    "Update baru tersedia: v{} (build {}) — klik untuk update & restart otomatis!",
+                    info.version_name, info.version_code
+                );
+                st.available = Some(info);
+            }
+            Ok(None) => {
+                let mut st = st_arc.lock().unwrap();
+                st.checking = false;
+                if !silent {
+                    st.status_text = format!(
+                        "Rustsec sudah versi paling baru (v{CURRENT_VERSION_NAME}, build {CURRENT_VERSION_CODE})."
+                    );
+                }
+            }
+            Err(e) => {
+                let mut st = st_arc.lock().unwrap();
+                st.checking = false;
+                if !silent {
+                    st.status_text = format!("Gagal cek update: {e}");
+                }
+            }
+        });
+    }
+
+    fn start_self_update(&self) {
+        let st_arc = Arc::clone(&self.update_state);
+        let info_opt = {
+            let mut st = st_arc.lock().unwrap();
+            if st.downloading {
+                return;
+            }
+            let Some(info) = st.available.clone() else {
+                return;
+            };
+            st.downloading = true;
+            st.progress_pct = 0.0;
+            st.status_text = format!("Downloading v{}...", info.version_name);
+            Some(info)
+        };
+        if let Some(info) = info_opt {
+            std::thread::spawn(move || {
+                if let Err(e) = updater::download_and_restart(info, Arc::clone(&st_arc)) {
+                    let mut st = st_arc.lock().unwrap();
+                    st.downloading = false;
+                    st.status_text = format!("Update gagal: {e}");
+                }
+            });
+        }
     }
 
     fn persist_account(&self) {
@@ -556,6 +629,13 @@ impl eframe::App for RustsecGuiApp {
                         if ui.small_button("Sign Out").clicked() {
                             self.perform_sign_out();
                         }
+                        if ui
+                            .small_button(format!("v{CURRENT_VERSION_NAME} | Update"))
+                            .on_hover_text("Check for Rustsec Windows updates")
+                            .clicked()
+                        {
+                            self.trigger_update_check(false);
+                        }
                         ui.label(
                             egui::RichText::new(&self.account_username)
                                 .strong()
@@ -600,7 +680,70 @@ impl eframe::App for RustsecGuiApp {
         } else {
             egui::Frame::central_panel(&ctx.style())
         };
-        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| match self.tab {
+        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| {
+            // In-App 1-Click Self-Update Banner (visible on Computers & Host tabs whenever an update or status exists)
+            if !in_live_stream {
+                let upd = self.update_state.lock().unwrap().clone();
+                if upd.checking || upd.downloading {
+                    ctx.request_repaint();
+                }
+                if upd.available.is_some() || upd.downloading || !upd.status_text.is_empty() {
+                    let bg = if upd.available.is_some() || upd.downloading {
+                        egui::Color32::from_rgb(15, 36, 56)
+                    } else {
+                        egui::Color32::from_rgb(24, 30, 42)
+                    };
+                    let stroke = if upd.available.is_some() || upd.downloading {
+                        egui::Color32::from_rgb(2, 132, 199)
+                    } else {
+                        egui::Color32::from_rgb(51, 65, 85)
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0_f32, stroke))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&upd.status_text)
+                                        .color(egui::Color32::from_rgb(0xE0, 0xF2, 0xFE)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if upd.downloading {
+                                            ui.add(
+                                                egui::ProgressBar::new(upd.progress_pct)
+                                                    .desired_width(140.0)
+                                                    .show_percentage(),
+                                            );
+                                        } else if let Some(info) = &upd.available {
+                                            if ui
+                                                .button(
+                                                    egui::RichText::new(format!(
+                                                        "Update ke v{} & Restart",
+                                                        info.version_name
+                                                    ))
+                                                    .strong()
+                                                    .color(egui::Color32::WHITE),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.start_self_update();
+                                            }
+                                        } else if ui.small_button("Close").clicked() {
+                                            self.update_state.lock().unwrap().status_text.clear();
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+            }
+
+            match self.tab {
             ActiveTab::Computers => {
                 ui.heading("Computers (Zero-VPN Direct LAN & WAN P2P)");
                 ui.add_space(6.0);
@@ -1109,6 +1252,7 @@ impl eframe::App for RustsecGuiApp {
                         ui.label("Waiting for video frames... Connect to a Host from 'Computers'.");
                     });
                 }
+            }
             }
         });
     }

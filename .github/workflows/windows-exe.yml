@@ -1,0 +1,63 @@
+name: Build Windows Desktop (rustsec.exe)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'crates/rustsec-protocol/**'
+      - 'crates/rustsec-net/**'
+      - 'crates/rustsec-capture/**'
+      - 'crates/rustsec-app/**'
+      - '.github/workflows/windows-exe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release rustsec.exe
+        run: |
+          cargo build --release -p rustsec-app
+          Copy-Item target\release\rustsec.exe .\rustsec.exe
+
+      - name: Generate OTA version-win.json metadata
+        shell: pwsh
+        run: |
+          $src = Get-Content crates\rustsec-app\src\updater.rs -Raw
+          $verCode = [regex]::Match($src, 'CURRENT_VERSION_CODE:\s*u32\s*=\s*(\d+)').Groups[1].Value
+          $verName = [regex]::Match($src, 'CURRENT_VERSION_NAME:\s*&str\s*=\s*"([^"]+)"').Groups[1].Value
+          $notes = (git log -1 --pretty=%s)
+          @{
+            versionCode = [int]$verCode
+            versionName = $verName
+            exeUrl = "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/rustsec.exe"
+            notes = $notes
+          } | ConvertTo-Json | Set-Content -Path version-win.json -Encoding UTF8
+          Get-Content version-win.json
+
+      - name: Publish rustsec.exe & version-win.json to GitHub Release (windows-latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release view windows-latest *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload windows-latest rustsec.exe version-win.json --clobber
+          } else {
+            gh release create windows-latest rustsec.exe version-win.json `
+              --title "Rustsec Windows Desktop (Host + Client — Latest)" `
+              --notes "Standalone single-file Windows x64 binary with 1-click self-updater, Zero-Copy NVENC + DXVA GPU Decode, Immersive Mode, and Zero-VPN P2P/WSS." `
+              --prerelease
+          }
