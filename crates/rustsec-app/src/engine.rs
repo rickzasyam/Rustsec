@@ -471,7 +471,7 @@ pub async fn run_host_service(
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_keyframe_flag = Arc::new(AtomicBool::new(true));
         let target_bitrate_atomic = Arc::new(AtomicU32::new(transport.target_bitrate_kbps()));
-        let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(3);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(2);
         let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(32);
 
         // 1. Dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
@@ -496,7 +496,7 @@ pub async fn run_host_service(
                             shared_t.lock().unwrap().log("DXGI capture init failed.");
                             return;
                         };
-                        let Ok(conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
+                        let Ok(mut conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                             cap.device(),
                             cap.context(),
                             cap.width,
@@ -536,6 +536,14 @@ pub async fn run_host_service(
                         let mut frame_id = 0u32;
 
                         while !stop_t.load(Ordering::Relaxed) {
+                            // CRITICAL: Pre-encode backpressure! Never encode a frame if the send queue is full,
+                            // because dropping an already-encoded HEVC P-frame breaks NVENC's DPB reference chain
+                            // and freezes the Android hardware decoder until the next IDR keyframe!
+                            if frame_tx.capacity() == 0 {
+                                std::thread::sleep(Duration::from_millis(2));
+                                continue;
+                            }
+
                             let tick_start = Instant::now();
                             enc.set_bitrate_kbps(br_t.load(Ordering::Relaxed));
 
@@ -545,13 +553,46 @@ pub async fn run_host_service(
                                 Ok(None) if need_kf || frame_id < 10 => cap
                                     .last_gpu_texture()
                                     .or_else(|| cap.create_test_bgra_texture().ok()),
-                                _ => None,
+                                Ok(None) => None,
+                                Err(_) => {
+                                    // Auto-recover from DXGI_ERROR_ACCESS_LOST (UAC / Admin window / fullscreen game switch)
+                                    std::thread::sleep(Duration::from_millis(40));
+                                    if let Ok(new_cap) = rustsec_capture::dxgi::DxgiCapturer::new(0) {
+                                        cap = new_cap;
+                                        if let Ok(new_conv) =
+                                            rustsec_capture::gpu_convert::GpuBgraToNv12::new(
+                                                cap.device(),
+                                                cap.context(),
+                                                cap.width,
+                                                cap.height,
+                                                cap.width,
+                                                cap.height,
+                                            )
+                                        {
+                                            conv = new_conv;
+                                            if let Ok(new_enc) =
+                                                rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                                                    cap.device(),
+                                                    conv.out_width,
+                                                    conv.out_height,
+                                                    target_fps,
+                                                    br_t.load(Ordering::Relaxed),
+                                                    true,
+                                                )
+                                            {
+                                                enc = new_enc;
+                                                enc.force_keyframe();
+                                            }
+                                        }
+                                    }
+                                    None
+                                }
                             };
 
                             if let Some(bgra_tex) = tex_opt {
                                 if let Ok(nv12_tex) = conv.convert(&bgra_tex) {
                                     frame_id = frame_id.wrapping_add(1);
-                                    if need_kf || frame_id <= 2 || frame_id % 300 == 0 {
+                                    if need_kf || frame_id <= 2 || frame_id % 120 == 0 {
                                         enc.force_keyframe();
                                     }
                                     if let Ok(Some(bs)) =
@@ -568,7 +609,10 @@ pub async fn run_host_service(
                                                 bitrate_kbps: enc.current_bitrate_kbps,
                                                 data: bs.data,
                                             };
-                                            let _ = frame_tx.try_send(pkt);
+                                            if frame_tx.try_send(pkt).is_err() {
+                                                // Defense-in-depth: force clean IDR recovery if channel ever races full
+                                                enc.force_keyframe();
+                                            }
                                         }
                                     }
                                 }
