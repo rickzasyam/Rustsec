@@ -146,6 +146,14 @@ impl RustsecTransport {
         self.congestion.set_max_bitrate_kbps(cap);
     }
 
+    pub fn set_lock_bitrate(&mut self, locked: bool) {
+        self.congestion.set_lock_bitrate(locked);
+    }
+
+    pub fn recommended_fps(&self, base_fps: u32, constant_fps: bool) -> u32 {
+        self.congestion.recommended_fps(base_fps, constant_fps)
+    }
+
     pub fn is_wss_relay(&self) -> bool {
         self.path_kind == PathKind::WssRelay
     }

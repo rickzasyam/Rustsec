@@ -1,6 +1,7 @@
 pub mod audio_wasapi;
 pub mod clipboard;
 pub mod codec;
+pub mod display;
 pub mod dxgi;
 pub mod gpu_convert;
 pub mod hw_decoder;

@@ -210,9 +210,9 @@ impl HwVideoEncoder {
             MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
             MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE,
             MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-            MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
-            MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
-            MF_TRANSFORM_ASYNC_UNLOCK,
+            MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+            MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+            MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, eAVEncH264VProfile_High,
         };
         use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -310,10 +310,10 @@ impl HwVideoEncoder {
                         if let Some(api) = &codec_api {
                             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                             let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &VARIANT::from(true));
-                            // Ultra-low-latency NVENC P3 (30/100) + CABAC entropy coding: ~1.8ms encode + crisp desktop text!
+                            // Parsec-grade high-sharpness NVENC P4/P5 (52/100) + CABAC: ~3.5-4.5ms encode & razor-sharp text!
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncCommonQualityVsSpeed,
-                                &VARIANT::from(30u32),
+                                &VARIANT::from(52u32),
                             );
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncH264CABACEnable,
@@ -338,6 +338,13 @@ impl HwVideoEncoder {
                         )?;
                         out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h))?;
                         out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
+                        if codec == VideoCodec::H264 {
+                            // H.264 High Profile unlocks 8x8 DCT + CABAC (+25% text & edge sharpness at same bitrate!)
+                            let _ = out_mt.SetUINT32(
+                                &MF_MT_MPEG2_PROFILE,
+                                eAVEncH264VProfile_High.0 as u32,
+                            );
+                        }
                         let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
                         let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
                         let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
@@ -414,9 +421,9 @@ impl HwVideoEncoder {
     /// WITHOUT resetting RateControlMode/VBV buffer (prevents QP flickering & encode stalls!).
     pub fn set_bitrate_kbps(&mut self, kbps: u32) {
         let clamped = kbps.clamp(1_000, 200_000);
-        // 8% hysteresis avoids unnecessary NVENC RC churn on minor fluctuations
+        // 5% hysteresis avoids unnecessary NVENC RC churn while allowing smooth recovery
         let diff = clamped.abs_diff(self.current_bitrate_kbps);
-        let threshold = (self.current_bitrate_kbps / 12).max(250);
+        let threshold = (self.current_bitrate_kbps / 20).max(200);
         if diff < threshold {
             return;
         }

@@ -1,6 +1,7 @@
 use crate::engine::{
     fetch_wan_hosts, machine_peer_id, run_client_session, run_client_session_wan,
-    run_host_service, CodecPreference, OutgoingInput, ResolutionCap, SharedStreamState,
+    run_host_service, ClientVideoPrefs, CodecPreference, OutgoingInput, ResolutionPreset,
+    SharedStreamState,
 };
 use crate::updater::{self, UpdateUiState, CURRENT_VERSION_CODE, CURRENT_VERSION_NAME};
 use anyhow::Result;
@@ -59,7 +60,11 @@ struct SavedAccount {
     #[serde(default = "default_max_bitrate_kbps")]
     max_bitrate_kbps: u32,
     #[serde(default)]
-    resolution_cap: ResolutionCap,
+    res_preset: ResolutionPreset,
+    #[serde(default)]
+    lock_bitrate: bool,
+    #[serde(default)]
+    constant_fps: bool,
 }
 
 fn default_max_bitrate_kbps() -> u32 {
@@ -233,7 +238,9 @@ pub struct RustsecGuiApp {
     mode: StreamMode,
     codec_pref: CodecPreference,
     max_bitrate_kbps: u32,
-    resolution_cap: ResolutionCap,
+    res_preset: ResolutionPreset,
+    lock_bitrate: bool,
+    constant_fps: bool,
     lan_hosts: Arc<Mutex<Vec<DiscoveredLanHost>>>,
     wan_hosts: Arc<Mutex<Vec<HostRecord>>>,
     // Runtime channels
@@ -247,6 +254,8 @@ pub struct RustsecGuiApp {
     pan_offset: egui::Vec2,
     show_hud: bool,
     overlay_menu_open: bool,
+    video_settings_open: bool,
+    resolution_submenu_open: bool,
     overlay_btn_hidden: bool,
     is_fullscreen: bool,
     immersive_mode: bool,
@@ -286,48 +295,62 @@ impl RustsecGuiApp {
 
         let saved = load_saved_account();
         let signed_in = saved.is_some();
-        let (acc_user, secret, host_name, host_port, sig_url, auto_host, max_br_kbps, res_cap) =
-            match saved {
-                Some(mut s) => {
-                    let mut migrated = false;
-                    let trimmed_sig = s.signaling_url.trim();
-                    // Migrate legacy localhost or ephemeral trycloudflare URLs to Auto Zero-Config mode
-                    if trimmed_sig == "ws://127.0.0.1:8443"
-                        || trimmed_sig.to_lowercase().contains(".trycloudflare.com")
-                    {
-                        s.signaling_url.clear();
-                        migrated = true;
-                    }
-                    // Migrate legacy hardcoded v0.2.9 default "PC-RUMAH-RTX3070" on non-RTX-3070 machines (e.g. office laptop)
-                    if s.host_name == "PC-RUMAH-RTX3070" && !is_rtx_3070 {
-                        s.host_name = default_computer_name();
-                        migrated = true;
-                    }
-                    if migrated {
-                        save_account(&s);
-                    }
-                    (
-                        s.username,
-                        s.derived_secret,
-                        s.host_name,
-                        s.host_port,
-                        s.signaling_url,
-                        s.auto_host_enabled,
-                        s.max_bitrate_kbps.clamp(3_000, 50_000),
-                        s.resolution_cap,
-                    )
+        let (
+            acc_user,
+            secret,
+            host_name,
+            host_port,
+            sig_url,
+            auto_host,
+            max_br_kbps,
+            res_preset,
+            lock_bitrate,
+            constant_fps,
+        ) = match saved {
+            Some(mut s) => {
+                let mut migrated = false;
+                let trimmed_sig = s.signaling_url.trim();
+                // Migrate legacy localhost or ephemeral trycloudflare URLs to Auto Zero-Config mode
+                if trimmed_sig == "ws://127.0.0.1:8443"
+                    || trimmed_sig.to_lowercase().contains(".trycloudflare.com")
+                {
+                    s.signaling_url.clear();
+                    migrated = true;
                 }
-                None => (
-                    String::new(),
-                    String::new(),
-                    default_computer_name(),
-                    47960,
-                    String::new(),
-                    true,
-                    default_max_bitrate_kbps(),
-                    ResolutionCap::Auto,
-                ),
-            };
+                // Migrate legacy hardcoded v0.2.9 default "PC-RUMAH-RTX3070" on non-RTX-3070 machines (e.g. office laptop)
+                if s.host_name == "PC-RUMAH-RTX3070" && !is_rtx_3070 {
+                    s.host_name = default_computer_name();
+                    migrated = true;
+                }
+                if migrated {
+                    save_account(&s);
+                }
+                (
+                    s.username,
+                    s.derived_secret,
+                    s.host_name,
+                    s.host_port,
+                    s.signaling_url,
+                    s.auto_host_enabled,
+                    s.max_bitrate_kbps.clamp(3_000, 50_000),
+                    s.res_preset,
+                    s.lock_bitrate,
+                    s.constant_fps,
+                )
+            }
+            None => (
+                String::new(),
+                String::new(),
+                default_computer_name(),
+                47960,
+                String::new(),
+                true,
+                default_max_bitrate_kbps(),
+                ResolutionPreset::UseClient,
+                false,
+                false,
+            ),
+        };
 
         let app = Self {
             rt,
@@ -357,7 +380,9 @@ impl RustsecGuiApp {
             mode: StreamMode::GameLan,
             codec_pref: CodecPreference::Auto,
             max_bitrate_kbps: max_br_kbps,
-            resolution_cap: res_cap,
+            res_preset,
+            lock_bitrate,
+            constant_fps,
             lan_hosts,
             wan_hosts,
             host_stop_tx: None,
@@ -369,6 +394,8 @@ impl RustsecGuiApp {
             pan_offset: egui::Vec2::ZERO,
             show_hud: false,
             overlay_menu_open: false,
+            video_settings_open: false,
+            resolution_submenu_open: false,
             overlay_btn_hidden: false,
             is_fullscreen: false,
             immersive_mode: false,
@@ -494,7 +521,9 @@ impl RustsecGuiApp {
                 signaling_url: self.custom_signaling_url.clone(),
                 auto_host_enabled: self.auto_host_enabled,
                 max_bitrate_kbps: self.max_bitrate_kbps,
-                resolution_cap: self.resolution_cap,
+                res_preset: self.res_preset,
+                lock_bitrate: self.lock_bitrate,
+                constant_fps: self.constant_fps,
             });
         }
     }
@@ -605,9 +634,13 @@ impl RustsecGuiApp {
         self.client_input_tx = Some(in_tx);
         let secret = self.shared_secret.clone();
         let mode = self.mode;
-        let codec_pref = self.codec_pref;
-        let max_bitrate_kbps = self.max_bitrate_kbps;
-        let resolution_cap = self.resolution_cap;
+        let video_prefs = ClientVideoPrefs {
+            codec_pref: self.codec_pref,
+            max_bitrate_kbps: self.max_bitrate_kbps,
+            res_preset: self.res_preset,
+            lock_bitrate: self.lock_bitrate,
+            constant_fps: self.constant_fps,
+        };
         let shared = Arc::clone(&self.shared);
         let ctx_cb = self.egui_ctx.clone();
         let on_frame: Option<Arc<dyn Fn() + Send + Sync>> =
@@ -619,9 +652,7 @@ impl RustsecGuiApp {
                 addr,
                 secret,
                 mode,
-                codec_pref,
-                max_bitrate_kbps,
-                resolution_cap,
+                video_prefs,
                 shared.clone(),
                 in_rx,
                 on_frame,
@@ -647,9 +678,13 @@ impl RustsecGuiApp {
         self.client_input_tx = Some(in_tx);
         let secret = self.shared_secret.clone();
         let mode = self.mode;
-        let codec_pref = self.codec_pref;
-        let max_bitrate_kbps = self.max_bitrate_kbps;
-        let resolution_cap = self.resolution_cap;
+        let video_prefs = ClientVideoPrefs {
+            codec_pref: self.codec_pref,
+            max_bitrate_kbps: self.max_bitrate_kbps,
+            res_preset: self.res_preset,
+            lock_bitrate: self.lock_bitrate,
+            constant_fps: self.constant_fps,
+        };
         let shared = Arc::clone(&self.shared);
         let ctx_cb = self.egui_ctx.clone();
         let on_frame: Option<Arc<dyn Fn() + Send + Sync>> =
@@ -662,9 +697,7 @@ impl RustsecGuiApp {
                 host_id,
                 secret,
                 mode,
-                codec_pref,
-                max_bitrate_kbps,
-                resolution_cap,
+                video_prefs,
                 shared.clone(),
                 in_rx,
                 on_frame,
@@ -1611,28 +1644,61 @@ impl eframe::App for RustsecGuiApp {
                                     ui.end_row();
 
                                     ui.vertical(|ui| {
-                                        ui.label(egui::RichText::new("Stream Resolution").strong().color(egui::Color32::WHITE));
-                                        ui.label(egui::RichText::new("Auto keeps Intel UHD laptops at silky <10ms 1080p decode & unlocks 1440p/4K on NVIDIA GPUs.").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
+                                        ui.label(egui::RichText::new("Resolution (Parsec-Style Auto Match)").strong().color(egui::Color32::WHITE));
+                                        ui.label(egui::RichText::new("Use Client Resolution switches Host PC 1:1 to your laptop/phone screen (zero blur!) & restores on disconnect.").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        let prev = self.res_preset;
+                                        ui.selectable_value(&mut self.res_preset, ResolutionPreset::UseClient, "Use Client Resolution");
+                                        ui.selectable_value(&mut self.res_preset, ResolutionPreset::KeepHost, "Keep Host Resolution");
+                                        ui.selectable_value(&mut self.res_preset, ResolutionPreset::Fixed(1920, 1080), "1920x1080");
+                                        ui.selectable_value(&mut self.res_preset, ResolutionPreset::Fixed(2560, 1440), "2560x1440");
+                                        ui.selectable_value(&mut self.res_preset, ResolutionPreset::Fixed(2400, 1080), "2400x1080 (20:9)");
+                                        ui.selectable_value(&mut self.res_preset, ResolutionPreset::Fixed(1600, 900), "1600x900");
+                                        ui.selectable_value(&mut self.res_preset, ResolutionPreset::Fixed(1280, 720), "1280x720");
+                                        if self.res_preset != prev {
+                                            self.persist_account();
+                                            if let Some(tx) = &self.client_input_tx {
+                                                let _ = tx.try_send(OutgoingInput::SetResolution(self.res_preset));
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.vertical(|ui| {
+                                        ui.label(egui::RichText::new("Quality vs FPS Priority").strong().color(egui::Color32::WHITE));
+                                        ui.label(egui::RichText::new("Parsec default: Constant FPS OFF sacrifices slight FPS on bad Wi-Fi to keep image sharp. Lock Bitrate disables auto-cut.").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
                                     });
                                     ui.horizontal(|ui| {
-                                        let prev = self.resolution_cap;
-                                        ui.selectable_value(&mut self.resolution_cap, ResolutionCap::Auto, "Auto (Recommended)");
-                                        ui.selectable_value(&mut self.resolution_cap, ResolutionCap::Fhd1080, "1080p");
-                                        ui.selectable_value(&mut self.resolution_cap, ResolutionCap::Native, "Native (1440p/4K)");
-                                        if self.resolution_cap != prev {
+                                        if ui.checkbox(&mut self.lock_bitrate, "Lock Bitrate (Anti-Burem)").changed() {
                                             self.persist_account();
+                                            if let Some(tx) = &self.client_input_tx {
+                                                let _ = tx.try_send(OutgoingInput::SetLockBitrate(self.lock_bitrate));
+                                            }
+                                        }
+                                        if ui.checkbox(&mut self.constant_fps, "Constant FPS").changed() {
+                                            self.persist_account();
+                                            if let Some(tx) = &self.client_input_tx {
+                                                let _ = tx.try_send(OutgoingInput::SetConstantFps(self.constant_fps));
+                                            }
                                         }
                                     });
                                     ui.end_row();
 
                                     ui.vertical(|ui| {
                                         ui.label(egui::RichText::new("Hardware Decoder Codec").strong().color(egui::Color32::WHITE));
-                                        ui.label(egui::RichText::new("Auto picks H.264 QuickSync DXVA on Intel laptops (~1.5ms) & HEVC on RTX/GTX GPUs.").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
+                                        ui.label(egui::RichText::new("Auto picks H.264 QuickSync DXVA on Intel laptops & HEVC on RTX/GTX GPUs.").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
                                     });
                                     ui.horizontal(|ui| {
+                                        let prev = self.codec_pref;
                                         ui.selectable_value(&mut self.codec_pref, CodecPreference::Auto, "Auto (Recommended)");
-                                        ui.selectable_value(&mut self.codec_pref, CodecPreference::H264, "H.264 (Fastest Intel)");
-                                        ui.selectable_value(&mut self.codec_pref, CodecPreference::Hevc, "HEVC");
+                                        ui.selectable_value(&mut self.codec_pref, CodecPreference::H264, "H.264");
+                                        ui.selectable_value(&mut self.codec_pref, CodecPreference::Hevc, "HEVC (H.265)");
+                                        if self.codec_pref != prev {
+                                            if let Some(tx) = &self.client_input_tx {
+                                                let _ = tx.try_send(OutgoingInput::SetCodec(self.codec_pref));
+                                            }
+                                        }
                                     });
                                     ui.end_row();
 
@@ -1898,8 +1964,17 @@ impl eframe::App for RustsecGuiApp {
                                     .clicked()
                                 {
                                     self.overlay_menu_open = !self.overlay_menu_open;
+                                    if !self.overlay_menu_open {
+                                        self.video_settings_open = false;
+                                        self.resolution_submenu_open = false;
+                                    }
                                 }
                             });
+                    }
+
+                    if !self.overlay_menu_open {
+                        self.video_settings_open = false;
+                        self.resolution_submenu_open = false;
                     }
 
                     if self.overlay_menu_open {
@@ -1908,7 +1983,7 @@ impl eframe::App for RustsecGuiApp {
                             .order(egui::Order::Foreground)
                             .show(ctx, |ui| {
                                 egui::Frame::new()
-                                    .fill(egui::Color32::from_rgba_unmultiplied(22, 25, 34, 244))
+                                    .fill(egui::Color32::from_rgba_unmultiplied(22, 25, 34, 246))
                                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)))
                                     .corner_radius(8.0)
                                     .inner_margin(10.0)
@@ -1935,6 +2010,27 @@ impl eframe::App for RustsecGuiApp {
                                         };
                                         if ui.button(imm_label).clicked() {
                                             self.toggle_immersive();
+                                        }
+                                        // Parsec-style Video Settings cascading submenu trigger!
+                                        let vid_btn = egui::Button::new(
+                                            egui::RichText::new("Video Settings        >")
+                                                .strong()
+                                                .color(if self.video_settings_open {
+                                                    egui::Color32::from_rgb(0x38, 0xBD, 0xF8)
+                                                } else {
+                                                    egui::Color32::WHITE
+                                                }),
+                                        )
+                                        .fill(if self.video_settings_open {
+                                            egui::Color32::from_rgb(30, 41, 59)
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        });
+                                        if ui.add_sized([248.0, 26.0], vid_btn).clicked() {
+                                            self.video_settings_open = !self.video_settings_open;
+                                            if !self.video_settings_open {
+                                                self.resolution_submenu_open = false;
+                                            }
                                         }
                                         if ui.button("Switch Monitor        Ctrl+Shift+D").clicked() {
                                             self.overlay_menu_open = false;
@@ -1974,7 +2070,7 @@ impl eframe::App for RustsecGuiApp {
                                         if ui
                                             .checkbox(
                                                 &mut self.clipboard_sync_enabled,
-                                                "Clipboard Sync (Ctrl+C / Ctrl+V)",
+                                                "Clipboard Sync (Text & Images)",
                                             )
                                             .changed()
                                         {
@@ -1988,38 +2084,6 @@ impl eframe::App for RustsecGuiApp {
                                             &mut self.hide_local_cursor,
                                             "Hide Local Cursor (Game Mode)",
                                         );
-                                        ui.separator();
-                                        ui.horizontal(|ui| {
-                                            ui.label("Bitrate:");
-                                            let prev = self.max_bitrate_kbps;
-                                            for (kbps, lbl) in [
-                                                (5_000u32, "5M"),
-                                                (8_000, "8M"),
-                                                (10_000, "10M"),
-                                                (15_000, "15M"),
-                                                (25_000, "25M"),
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut self.max_bitrate_kbps,
-                                                    kbps,
-                                                    lbl,
-                                                );
-                                            }
-                                            if self.max_bitrate_kbps != prev {
-                                                self.persist_account();
-                                                if let Some(tx) = &self.client_input_tx {
-                                                    let _ = tx.try_send(
-                                                        OutgoingInput::SetMaxBitrateKbps(
-                                                            self.max_bitrate_kbps,
-                                                        ),
-                                                    );
-                                                }
-                                                self.show_toast(format!(
-                                                    "Max Bitrate -> {} Mbps",
-                                                    self.max_bitrate_kbps / 1000
-                                                ));
-                                            }
-                                        });
                                         ui.separator();
                                         ui.horizontal(|ui| {
                                             ui.label(format!("Zoom: {:.0}%", self.zoom_level * 100.0));
@@ -2057,7 +2121,7 @@ impl eframe::App for RustsecGuiApp {
                                         if client_running {
                                             if ui
                                                 .button(
-                                                    egui::RichText::new("Disconnect")
+                                                    egui::RichText::new("Disconnect            Ctrl+Alt+`")
                                                         .strong()
                                                         .color(egui::Color32::from_rgb(0xF8, 0x71, 0x71)),
                                                 )
@@ -2075,6 +2139,201 @@ impl eframe::App for RustsecGuiApp {
                                         }
                                     });
                             });
+
+                        // Parsec-exact Column 2: Video Settings floating submenu
+                        if self.video_settings_open {
+                            egui::Area::new(egui::Id::new("rustsec_video_settings_menu"))
+                                .fixed_pos(egui::pos2(284.0, 50.0))
+                                .order(egui::Order::Foreground)
+                                .show(ctx, |ui| {
+                                    egui::Frame::new()
+                                        .fill(egui::Color32::from_rgba_unmultiplied(20, 23, 31, 248))
+                                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)))
+                                        .corner_radius(8.0)
+                                        .inner_margin(10.0)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(235.0);
+                                            ui.label(
+                                                egui::RichText::new("VIDEO SETTINGS")
+                                                    .small()
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(0x94, 0xA3, 0xB8)),
+                                            );
+                                            ui.add_space(6.0);
+
+                                            let res_btn = egui::Button::new(
+                                                egui::RichText::new(format!(
+                                                    "Resolution: {}  >",
+                                                    match self.res_preset {
+                                                        ResolutionPreset::UseClient => "Client".into(),
+                                                        ResolutionPreset::KeepHost => "Host".into(),
+                                                        ResolutionPreset::Fixed(w, h) => format!("{w}x{h}"),
+                                                    }
+                                                ))
+                                                .color(if self.resolution_submenu_open {
+                                                    egui::Color32::from_rgb(0x38, 0xBD, 0xF8)
+                                                } else {
+                                                    egui::Color32::WHITE
+                                                }),
+                                            );
+                                            if ui.add_sized([232.0, 26.0], res_btn).clicked() {
+                                                self.resolution_submenu_open = !self.resolution_submenu_open;
+                                            }
+
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new("Bandwidth Limit")
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                let prev = self.max_bitrate_kbps;
+                                                for (kbps, lbl) in [
+                                                    (5_000u32, "5M"),
+                                                    (8_000, "8M"),
+                                                    (10_000, "10M"),
+                                                    (15_000, "15M"),
+                                                    (25_000, "25M"),
+                                                    (50_000, "50M"),
+                                                ] {
+                                                    ui.selectable_value(&mut self.max_bitrate_kbps, kbps, lbl);
+                                                }
+                                                if self.max_bitrate_kbps != prev {
+                                                    self.persist_account();
+                                                    if let Some(tx) = &self.client_input_tx {
+                                                        let _ = tx.try_send(OutgoingInput::SetMaxBitrateKbps(
+                                                            self.max_bitrate_kbps,
+                                                        ));
+                                                    }
+                                                    self.show_toast(format!(
+                                                        "Bandwidth Limit -> {} Mbps",
+                                                        self.max_bitrate_kbps / 1000
+                                                    ));
+                                                }
+                                            });
+
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                egui::RichText::new("Codec")
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let prev = self.codec_pref;
+                                                ui.selectable_value(&mut self.codec_pref, CodecPreference::Auto, "Auto");
+                                                ui.selectable_value(&mut self.codec_pref, CodecPreference::H264, "H.264");
+                                                ui.selectable_value(&mut self.codec_pref, CodecPreference::Hevc, "H.265");
+                                                if self.codec_pref != prev {
+                                                    if let Some(tx) = &self.client_input_tx {
+                                                        let _ = tx.try_send(OutgoingInput::SetCodec(self.codec_pref));
+                                                    }
+                                                    self.show_toast(format!("Switching Codec -> {:?}", self.codec_pref));
+                                                }
+                                            });
+
+                                            ui.separator();
+                                            if ui
+                                                .checkbox(&mut self.lock_bitrate, "Lock Bitrate (Anti-Burem)")
+                                                .on_hover_text("Keeps bitrate locked to your Bandwidth Limit without auto-lowering on minor Wi-Fi jitter.")
+                                                .changed()
+                                            {
+                                                self.persist_account();
+                                                if let Some(tx) = &self.client_input_tx {
+                                                    let _ = tx.try_send(OutgoingInput::SetLockBitrate(self.lock_bitrate));
+                                                }
+                                                self.show_toast(if self.lock_bitrate {
+                                                    "Lock Bitrate ON — constant crisp quality!"
+                                                } else {
+                                                    "Lock Bitrate OFF — smooth adaptive bitrate"
+                                                });
+                                            }
+                                            if ui
+                                                .checkbox(&mut self.constant_fps, "Constant FPS")
+                                                .on_hover_text("OFF (Parsec default): prioritizes image sharpness by easing FPS slightly on slow Wi-Fi. ON: keeps locked 60/120 FPS.")
+                                                .changed()
+                                            {
+                                                self.persist_account();
+                                                if let Some(tx) = &self.client_input_tx {
+                                                    let _ = tx.try_send(OutgoingInput::SetConstantFps(self.constant_fps));
+                                                }
+                                                self.show_toast(if self.constant_fps {
+                                                    "Constant FPS ON"
+                                                } else {
+                                                    "Quality-First Mode (Parsec Default)"
+                                                });
+                                            }
+                                        });
+                                });
+                        }
+
+                        // Parsec-exact Column 3: Resolution preset picker (switches Host PC natively & restores on disconnect!)
+                        if self.video_settings_open && self.resolution_submenu_open {
+                            egui::Area::new(egui::Id::new("rustsec_resolution_menu"))
+                                .fixed_pos(egui::pos2(544.0, 50.0))
+                                .order(egui::Order::Foreground)
+                                .show(ctx, |ui| {
+                                    egui::Frame::new()
+                                        .fill(egui::Color32::from_rgba_unmultiplied(18, 21, 28, 250))
+                                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)))
+                                        .corner_radius(8.0)
+                                        .inner_margin(8.0)
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(225.0);
+                                            let (cw, ch) = rustsec_capture::display::primary_screen_resolution();
+                                            let options: Vec<(ResolutionPreset, String)> = vec![
+                                                (ResolutionPreset::UseClient, format!("Use Client Resolution ({cw}x{ch})")),
+                                                (ResolutionPreset::KeepHost, "Keep Host Resolution".into()),
+                                                (ResolutionPreset::Fixed(2560, 1440), "2560x1440 (16:9)".into()),
+                                                (ResolutionPreset::Fixed(2400, 1080), "2400x1080 (20:9 Mobile)".into()),
+                                                (ResolutionPreset::Fixed(1920, 1200), "1920x1200 (16:10)".into()),
+                                                (ResolutionPreset::Fixed(1920, 1080), "1920x1080 (16:9)".into()),
+                                                (ResolutionPreset::Fixed(1680, 1050), "1680x1050 (16:10)".into()),
+                                                (ResolutionPreset::Fixed(1600, 900), "1600x900 (16:9)".into()),
+                                                (ResolutionPreset::Fixed(1366, 768), "1366x768 (16:9)".into()),
+                                                (ResolutionPreset::Fixed(1280, 720), "1280x720 (16:9)".into()),
+                                            ];
+                                            for (idx, (preset, label)) in options.into_iter().enumerate() {
+                                                if idx == 2 {
+                                                    ui.separator();
+                                                }
+                                                let active = self.res_preset == preset;
+                                                let text = if active {
+                                                    format!("* {label}")
+                                                } else {
+                                                    format!("  {label}")
+                                                };
+                                                if ui
+                                                    .add_sized(
+                                                        [222.0, 24.0],
+                                                        egui::Button::new(
+                                                            egui::RichText::new(text).color(if active {
+                                                                egui::Color32::from_rgb(0x38, 0xBD, 0xF8)
+                                                            } else {
+                                                                egui::Color32::from_rgb(0xE2, 0xE8, 0xF0)
+                                                            }),
+                                                        )
+                                                        .fill(if active {
+                                                            egui::Color32::from_rgb(28, 39, 56)
+                                                        } else {
+                                                            egui::Color32::TRANSPARENT
+                                                        }),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.res_preset = preset;
+                                                    self.persist_account();
+                                                    if let Some(tx) = &self.client_input_tx {
+                                                        let _ = tx.try_send(OutgoingInput::SetResolution(preset));
+                                                    }
+                                                    self.show_toast(format!("Resolution -> {label}"));
+                                                    self.resolution_submenu_open = false;
+                                                    self.video_settings_open = false;
+                                                    self.overlay_menu_open = false;
+                                                }
+                                            }
+                                        });
+                                });
+                        }
                     }
 
                     // Parsec-style Seamless Auto-Reconnect Banner (Wi-Fi switch / Host restart recovery!)

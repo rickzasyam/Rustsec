@@ -44,40 +44,62 @@ impl Default for CodecPreference {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum ResolutionCap {
-    /// Automatically caps to 1080p on Intel/AMD iGPUs & WSS Relay (<10ms decode) and Native on NVIDIA RTX/GTX.
-    Auto,
-    /// Caps stream to 1080p (fastest decode on laptops & lowest WAN bandwidth).
-    Fhd1080,
-    /// Streams at the Host monitor's full native resolution (e.g., 2560x1440).
-    Native,
+pub enum ResolutionPreset {
+    /// Parsec default: switches Host Windows display to match Client's exact native resolution & restores on disconnect!
+    UseClient,
+    /// Keeps Host PC's native display resolution untouched (e.g. 2560x1440).
+    KeepHost,
+    /// Explicit resolution preset `(width, height)` (e.g. 1920x1080, 2400x1080 20:9, 1600x900, 1280x720).
+    Fixed(u16, u16),
 }
 
-impl Default for ResolutionCap {
+impl Default for ResolutionPreset {
     fn default() -> Self {
-        Self::Auto
+        Self::UseClient
     }
 }
 
-fn resolve_max_height(cap: ResolutionCap, gpu: Option<&GpuHardwareReport>, is_wss: bool) -> u32 {
-    match cap {
-        ResolutionCap::Fhd1080 => 1080,
-        ResolutionCap::Native => 0,
-        ResolutionCap::Auto => {
-            if is_wss {
-                return 1080;
+impl ResolutionPreset {
+    pub fn resolve_dims(self) -> (u16, u16) {
+        match self {
+            Self::UseClient => {
+                let (w, h) = rustsec_capture::display::primary_screen_resolution();
+                (w.clamp(640, 3840) as u16, h.clamp(480, 2160) as u16)
             }
-            let is_nvidia = gpu
-                .map(|g| {
-                    let n = g.adapter_name.to_lowercase();
-                    n.contains("nvidia") || n.contains("rtx") || n.contains("gtx")
-                })
-                .unwrap_or(false);
-            if is_nvidia {
-                0
-            } else {
-                1080
+            Self::KeepHost => (0, 0),
+            Self::Fixed(w, h) => (w, h),
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::UseClient => {
+                let (w, h) = rustsec_capture::display::primary_screen_resolution();
+                format!("Use Client Resolution ({w}x{h})")
             }
+            Self::KeepHost => "Keep Host Resolution".into(),
+            Self::Fixed(w, h) => format!("{w}x{h}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct ClientVideoPrefs {
+    pub codec_pref: CodecPreference,
+    pub max_bitrate_kbps: u32,
+    pub res_preset: ResolutionPreset,
+    pub lock_bitrate: bool,
+    pub constant_fps: bool,
+}
+
+impl Default for ClientVideoPrefs {
+    fn default() -> Self {
+        Self {
+            codec_pref: CodecPreference::Auto,
+            max_bitrate_kbps: 10_000,
+            res_preset: ResolutionPreset::UseClient,
+            lock_bitrate: false,
+            constant_fps: false,
         }
     }
 }
@@ -88,6 +110,19 @@ fn parse_json_u32_field(json: &str, key: &str) -> Option<u32> {
     let rest = json[start..].trim_start();
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<u32>().ok()
+}
+
+fn parse_json_bool_field(json: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 struct ClipboardImageReassembler {
@@ -478,6 +513,10 @@ pub enum OutgoingInput {
     SetClipboardSync(bool),
     FlushClipboardNow,
     SetMaxBitrateKbps(u32),
+    SetResolution(ResolutionPreset),
+    SetLockBitrate(bool),
+    SetConstantFps(bool),
+    SetCodec(CodecPreference),
     SwitchMonitor,
     Disconnect,
 }
@@ -734,6 +773,10 @@ pub async fn run_host_service(
     }
 
     // Persistent Host Accept Loop: seamlessly handles repeated connects, Wi-Fi roaming & instant preemption!
+    // Keeps HostDisplayManager alive across Wi-Fi preemption so monitor never blinks on roaming, and restores on disconnect/Drop!
+    let host_display_mgr = Arc::new(Mutex::new(
+        rustsec_capture::display::HostDisplayManager::new(),
+    ));
     let mut pending_next_session: Option<(u32, Vec<EndpointCandidate>, NatType, Option<SocketAddr>)> =
         None;
     'host_outer: loop {
@@ -921,34 +964,40 @@ pub async fn run_host_service(
         let transport_congested = Arc::new(AtomicBool::new(false));
         // Live codec negotiation from client: 0 = default, 1 = H.264, 2 = HEVC
         let requested_codec = Arc::new(AtomicU8::new(0));
-        // Live resolution cap from client (e.g. 1080 for Intel iGPU / WSS Relay, 0 = native 1440p)
+        // Parsec native resolution switch request: u32::MAX = no pending change, 0 = Keep Host Native, (w<<16)|h = WxH!
+        let requested_res_packed = Arc::new(AtomicU32::new(u32::MAX));
+        // Legacy fallback max_h for Android clients that don't send res_w/res_h yet
         let requested_max_height = Arc::new(AtomicU32::new(if path_kind == PathKind::WssRelay {
             1080
         } else {
             0
         }));
+        let is_wss_relay = path_kind == PathKind::WssRelay;
+        let base_fps = if is_wss_relay {
+            profile.target_fps.clamp(30, 60)
+        } else {
+            profile.target_fps.clamp(30, 120)
+        };
+        let target_fps_atomic = Arc::new(AtomicU32::new(base_fps));
         // Parsec-style Ctrl+Shift+D multi-monitor switcher
         let switch_monitor_flag = Arc::new(AtomicBool::new(false));
         let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(2);
         let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(32);
 
-        // 1. Dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
+        // 1. Dedicated OS thread for Zero-Copy D3D11 Capture + Native Display Switch + GPU NV12 + Hardware NVENC MFT
         let vid_thread = {
             let stop_t = Arc::clone(&stop_flag);
             let kf_t = Arc::clone(&force_keyframe_flag);
             let br_t = Arc::clone(&target_bitrate_atomic);
+            let fps_t = Arc::clone(&target_fps_atomic);
             let congested_t = Arc::clone(&transport_congested);
             let req_codec_t = Arc::clone(&requested_codec);
+            let req_res_t = Arc::clone(&requested_res_packed);
             let req_max_h_t = Arc::clone(&requested_max_height);
+            let display_mgr_t = Arc::clone(&host_display_mgr);
             let switch_mon_t = Arc::clone(&switch_monitor_flag);
             let shared_t = Arc::clone(&shared);
-            // Smooth 60fps pacing over WSS Relay avoids TCP burst jitter; full 120fps on Direct LAN/WAN!
-            let is_wss_relay = path_kind == PathKind::WssRelay;
-            let target_fps = if is_wss_relay {
-                profile.target_fps.clamp(30, 60)
-            } else {
-                profile.target_fps.clamp(30, 120)
-            };
+            let target_fps = base_fps;
 
             std::thread::Builder::new()
                 .name("rustsec-nvenc-host".into())
@@ -959,16 +1008,21 @@ pub async fn run_host_service(
                             shared_t.lock().unwrap().log("DXGI capture init failed.");
                             return;
                         };
-                        let calc_out_size = |w: u32, h: u32, max_h: u32| -> (u32, u32) {
-                            if max_h > 0 && h > max_h {
-                                let scaled_w = ((w as u64 * max_h as u64) / h.max(1) as u64) as u32;
-                                ((scaled_w & !1).max(2), (max_h & !1).max(2))
-                            } else {
-                                (w, h)
-                            }
-                        };
+                        let calc_out_size =
+                            |w: u32, h: u32, scale_dims: (u32, u32), max_h: u32| -> (u32, u32) {
+                                if scale_dims.0 >= 320 && scale_dims.1 >= 240 {
+                                    ((scale_dims.0 & !1).max(2), (scale_dims.1 & !1).max(2))
+                                } else if max_h > 0 && h > max_h {
+                                    let scaled_w = ((w as u64 * max_h as u64) / h.max(1) as u64) as u32;
+                                    ((scaled_w & !1).max(2), (max_h & !1).max(2))
+                                } else {
+                                    (w, h)
+                                }
+                            };
+                        let mut active_scale_dims: (u32, u32) = (0, 0);
                         let mut active_max_h = req_max_h_t.load(Ordering::Relaxed);
-                        let (out_w, out_h) = calc_out_size(cap.width, cap.height, active_max_h);
+                        let (out_w, out_h) =
+                            calc_out_size(cap.width, cap.height, active_scale_dims, active_max_h);
                         let Ok(mut conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                             cap.device(),
                             cap.context(),
@@ -1005,7 +1059,6 @@ pub async fn run_host_service(
                             st.hud.codec_label = format!("{} ({:?})", enc.encoder_name, enc.codec);
                         }
 
-                        let frame_period = Duration::from_micros(1_000_000 / target_fps as u64);
                         let mut frame_id = 0u32;
                         // Tail-frame flusher: after any real pixel change (e.g. clicking Minimize),
                         // emit 5 tiny repeat frames (~80ms) to flush NVENC MFT + MediaTek MediaCodec's
@@ -1027,7 +1080,12 @@ pub async fn run_host_service(
                                 if let Ok((new_idx, new_cap)) = picked {
                                     monitor_idx = new_idx;
                                     cap = new_cap;
-                                    let (nw, nh) = calc_out_size(cap.width, cap.height, active_max_h);
+                                    let (nw, nh) = calc_out_size(
+                                        cap.width,
+                                        cap.height,
+                                        active_scale_dims,
+                                        active_max_h,
+                                    );
                                     if let Ok(new_conv) =
                                         rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                                             cap.device(),
@@ -1063,18 +1121,64 @@ pub async fn run_host_service(
                                 }
                             }
 
-                            // Live codec or resolution-cap switch when Client reports its GPU capability
+                            // Parsec-style Native Host Display Resolution Switch (ChangeDisplaySettingsExW)
+                            // Switches Windows monitor 1:1 to Client's resolution (zero downscale blur!) & restores on disconnect!
+                            let mut force_recreate_pipeline = false;
+                            let res_req = req_res_t.swap(u32::MAX, Ordering::Relaxed);
+                            if res_req != u32::MAX {
+                                let rw = (res_req >> 16) & 0xFFFF;
+                                let rh = res_req & 0xFFFF;
+                                let (mode_changed, matched_native) =
+                                    display_mgr_t.lock().unwrap().apply_resolution(rw, rh);
+                                if mode_changed {
+                                    // Let Windows DWM settle mode switch before re-acquiring DXGI Desktop Duplication
+                                    std::thread::sleep(Duration::from_millis(160));
+                                    if let Ok(new_cap) =
+                                        rustsec_capture::dxgi::DxgiCapturer::new(monitor_idx)
+                                            .or_else(|_| rustsec_capture::dxgi::DxgiCapturer::new(0))
+                                    {
+                                        cap = new_cap;
+                                    }
+                                }
+                                if matched_native {
+                                    active_scale_dims = (0, 0);
+                                    active_max_h = 0;
+                                    shared_t.lock().unwrap().log(format!(
+                                        "Host display switched natively to {}x{} (1:1 pixel-perfect!)",
+                                        cap.width, cap.height
+                                    ));
+                                } else {
+                                    // Exotic aspect ratio (e.g. 2400x1080 20:9 Xiaomi 11T on 16:9 monitor) -> GPU VRAM scale
+                                    active_scale_dims = (rw, rh);
+                                    active_max_h = 0;
+                                    shared_t.lock().unwrap().log(format!(
+                                        "Resolution {rw}x{rh} not native on monitor — applying crisp GPU VRAM scaling"
+                                    ));
+                                }
+                                force_recreate_pipeline = true;
+                            }
+
+                            // Live codec or resolution switch when Client changes Video Settings
                             let req_c = req_codec_t.swap(0, Ordering::Relaxed);
                             let want_hevc_next = match req_c {
                                 1 => false,
                                 2 => true,
                                 _ => active_prefer_hevc,
                             };
-                            let desired_max_h = req_max_h_t.load(Ordering::Relaxed);
-                            let (desired_w, desired_h) =
-                                calc_out_size(cap.width, cap.height, desired_max_h);
-                            let need_res_change =
-                                desired_w != conv.out_width || desired_h != conv.out_height;
+                            let desired_max_h = if active_scale_dims != (0, 0) {
+                                0
+                            } else {
+                                req_max_h_t.load(Ordering::Relaxed)
+                            };
+                            let (desired_w, desired_h) = calc_out_size(
+                                cap.width,
+                                cap.height,
+                                active_scale_dims,
+                                desired_max_h,
+                            );
+                            let need_res_change = force_recreate_pipeline
+                                || desired_w != conv.out_width
+                                || desired_h != conv.out_height;
                             if want_hevc_next != active_prefer_hevc || need_res_change {
                                 active_max_h = desired_max_h;
                                 let conv_ok = if need_res_change {
@@ -1112,7 +1216,7 @@ pub async fn run_host_service(
                                         flush_tail_frames = 5;
                                         let mut st = shared_t.lock().unwrap();
                                         st.log(format!(
-                                            "Switched live encoder to {} ({:?} {}x{}) per client capability!",
+                                            "Live encoder active: {} ({:?} {}x{})",
                                             enc.encoder_name, enc.codec, conv.out_width, conv.out_height
                                         ));
                                         st.hud.codec_label =
@@ -1155,7 +1259,12 @@ pub async fn run_host_service(
                                         .or_else(|_| rustsec_capture::dxgi::DxgiCapturer::new(0))
                                     {
                                         cap = new_cap;
-                                        let (nw, nh) = calc_out_size(cap.width, cap.height, active_max_h);
+                                        let (nw, nh) = calc_out_size(
+                                            cap.width,
+                                            cap.height,
+                                            active_scale_dims,
+                                            active_max_h,
+                                        );
                                         if let Ok(new_conv) =
                                             rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                                                 cap.device(),
@@ -1219,9 +1328,11 @@ pub async fn run_host_service(
                                 }
                             }
 
+                            let cur_target_fps = fps_t.load(Ordering::Relaxed).clamp(24, 120);
+                            let dyn_period = Duration::from_micros(1_000_000 / cur_target_fps as u64);
                             let elapsed = tick_start.elapsed();
-                            if elapsed < frame_period {
-                                std::thread::sleep(frame_period - elapsed);
+                            if elapsed < dyn_period {
+                                std::thread::sleep(dyn_period - elapsed);
                             }
                         }
                     }
@@ -1279,6 +1390,7 @@ pub async fn run_host_service(
         let mut watchdog = tokio::time::interval(Duration::from_secs(1));
         let mut last_client_seen = Instant::now();
         let mut last_host_tx = Instant::now();
+        let mut constant_fps_mode = false;
         let mut fps_counter = 0u32;
         let mut fps_window = Instant::now();
         let mut stop_host_requested = false;
@@ -1310,6 +1422,10 @@ pub async fn run_host_service(
                                 ReceivedEvent::InputGamepad(g) => injector.inject_gamepad(&g),
                                 ReceivedEvent::AckFeedback(ack) => {
                                     target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
+                                    target_fps_atomic.store(
+                                        transport.recommended_fps(base_fps, constant_fps_mode),
+                                        Ordering::Relaxed,
+                                    );
                                     // Request IDR only on actual packet loss or before client receives its first frame
                                     // (when desktop is idle & static, AccumulatedFrames==0 intentionally sends 0 fps!)
                                     if ack.recv_fps_x10 == 0 || ack.loss_permille > 30 {
@@ -1321,7 +1437,7 @@ pub async fn run_host_service(
                                         match tag {
                                             1 => {
                                                 if let Ok(text) = std::str::from_utf8(body) {
-                                                    // Client Hello / Codec + Bitrate + Resolution Preference
+                                                    // Client Hello / Codec + Bitrate + Native Resolution + Quality-First Preference
                                                     if text.contains("\"codec\":\"h264\"") {
                                                         requested_codec.store(1, Ordering::Relaxed);
                                                     } else if text.contains("\"codec\":\"hevc\"") {
@@ -1329,12 +1445,31 @@ pub async fn run_host_service(
                                                     }
                                                     if let Some(max_kbps) = parse_json_u32_field(text, "max_kbps") {
                                                         transport.set_max_bitrate_kbps(max_kbps);
-                                                        target_bitrate_atomic.store(
-                                                            transport.target_bitrate_kbps(),
+                                                    }
+                                                    if let Some(locked) = parse_json_bool_field(text, "lock_br") {
+                                                        transport.set_lock_bitrate(locked);
+                                                    }
+                                                    if let Some(cfps) = parse_json_bool_field(text, "const_fps") {
+                                                        constant_fps_mode = cfps;
+                                                        target_fps_atomic.store(
+                                                            transport.recommended_fps(base_fps, constant_fps_mode),
                                                             Ordering::Relaxed,
                                                         );
                                                     }
-                                                    if let Some(max_h) = parse_json_u32_field(text, "max_h") {
+                                                    target_bitrate_atomic.store(
+                                                        transport.target_bitrate_kbps(),
+                                                        Ordering::Relaxed,
+                                                    );
+                                                    if let (Some(rw), Some(rh)) = (
+                                                        parse_json_u32_field(text, "res_w"),
+                                                        parse_json_u32_field(text, "res_h"),
+                                                    ) {
+                                                        requested_max_height.store(0, Ordering::Relaxed);
+                                                        requested_res_packed.store(
+                                                            ((rw & 0xFFFF) << 16) | (rh & 0xFFFF),
+                                                            Ordering::Relaxed,
+                                                        );
+                                                    } else if let Some(max_h) = parse_json_u32_field(text, "max_h") {
                                                         requested_max_height.store(max_h, Ordering::Relaxed);
                                                     }
                                                     shared.lock().unwrap().log(format!("Client hello: {text}"));
@@ -1410,6 +1545,46 @@ pub async fn run_host_service(
                                                                 dib.len() / 1024
                                                             ));
                                                         }
+                                                    }
+                                                }
+                                            }
+                                            7 => {
+                                                // Live Parsec Video Settings Control!
+                                                if let Some((&sub, rest)) = body.split_first() {
+                                                    match sub {
+                                                        1 if rest.len() >= 4 => {
+                                                            let rw = u16::from_be_bytes([rest[0], rest[1]]) as u32;
+                                                            let rh = u16::from_be_bytes([rest[2], rest[3]]) as u32;
+                                                            requested_max_height.store(0, Ordering::Relaxed);
+                                                            requested_res_packed.store((rw << 16) | rh, Ordering::Relaxed);
+                                                        }
+                                                        2 if !rest.is_empty() => {
+                                                            let locked = rest[0] != 0;
+                                                            transport.set_lock_bitrate(locked);
+                                                            target_bitrate_atomic.store(
+                                                                transport.target_bitrate_kbps(),
+                                                                Ordering::Relaxed,
+                                                            );
+                                                            shared.lock().unwrap().log(format!(
+                                                                "Lock Bitrate (Anti-Burem): {}",
+                                                                if locked { "ON" } else { "OFF" }
+                                                            ));
+                                                        }
+                                                        3 if !rest.is_empty() => {
+                                                            constant_fps_mode = rest[0] != 0;
+                                                            target_fps_atomic.store(
+                                                                transport.recommended_fps(base_fps, constant_fps_mode),
+                                                                Ordering::Relaxed,
+                                                            );
+                                                            shared.lock().unwrap().log(format!(
+                                                                "Constant FPS mode: {}",
+                                                                if constant_fps_mode { "ON" } else { "OFF (Quality-First)" }
+                                                            ));
+                                                        }
+                                                        4 if !rest.is_empty() => {
+                                                            requested_codec.store(rest[0], Ordering::Relaxed);
+                                                        }
+                                                        _ => {}
                                                     }
                                                 }
                                             }
@@ -1514,6 +1689,16 @@ pub async fn run_host_service(
         stop_flag.store(true, Ordering::Relaxed);
         let _ = vid_thread.join();
         let _ = aud_thread.join();
+        // Restore Host PC's native Windows resolution (e.g. 2560x1440) when client truly disconnects!
+        // Skip restoring during instant Wi-Fi roam preemption so the monitor doesn't blink unnecessarily.
+        if pending_next_session.is_none() || stop_host_requested {
+            if host_display_mgr.lock().unwrap().restore() {
+                shared
+                    .lock()
+                    .unwrap()
+                    .log("Restored Host PC's native display resolution.");
+            }
+        }
         {
             let mut st = shared.lock().unwrap();
             st.hud.connected = false;
@@ -1524,6 +1709,7 @@ pub async fn run_host_service(
             break 'host_outer;
         }
     }
+    let _ = host_display_mgr.lock().unwrap().restore();
 
     lan_task.abort();
     if let Some(t) = sig_task {
@@ -1545,7 +1731,7 @@ enum ClientLoopExit {
 struct ClientRuntimeSettings {
     audio_enabled: bool,
     clipboard_sync_enabled: bool,
-    max_bitrate_kbps: u32,
+    video: ClientVideoPrefs,
 }
 
 async fn wait_reconnect_backoff(
@@ -1563,7 +1749,11 @@ async fn wait_reconnect_backoff(
             Ok(Some(OutgoingInput::Disconnect)) | Ok(None) => return false,
             Ok(Some(OutgoingInput::SetAudioEnabled(en))) => cfg.audio_enabled = en,
             Ok(Some(OutgoingInput::SetClipboardSync(en))) => cfg.clipboard_sync_enabled = en,
-            Ok(Some(OutgoingInput::SetMaxBitrateKbps(kbps))) => cfg.max_bitrate_kbps = kbps,
+            Ok(Some(OutgoingInput::SetMaxBitrateKbps(kbps))) => cfg.video.max_bitrate_kbps = kbps,
+            Ok(Some(OutgoingInput::SetResolution(res))) => cfg.video.res_preset = res,
+            Ok(Some(OutgoingInput::SetLockBitrate(l))) => cfg.video.lock_bitrate = l,
+            Ok(Some(OutgoingInput::SetConstantFps(c))) => cfg.video.constant_fps = c,
+            Ok(Some(OutgoingInput::SetCodec(cp))) => cfg.video.codec_pref = cp,
             Ok(Some(_)) => {}
             Err(_) => return true,
         }
@@ -1577,9 +1767,7 @@ pub async fn run_client_session_wan(
     target_host_id: String,
     shared_secret: String,
     mode: StreamMode,
-    codec_pref: CodecPreference,
-    max_bitrate_kbps: u32,
-    resolution_cap: ResolutionCap,
+    video_prefs: ClientVideoPrefs,
     shared: Arc<Mutex<SharedStreamState>>,
     mut input_rx: mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1587,7 +1775,7 @@ pub async fn run_client_session_wan(
     let mut cfg = ClientRuntimeSettings {
         audio_enabled: true,
         clipboard_sync_enabled: true,
-        max_bitrate_kbps,
+        video: video_prefs,
     };
     let mut attempt = 0u32;
     let mut has_connected_once = false;
@@ -1720,8 +1908,6 @@ pub async fn run_client_session_wan(
                     path_label,
                     remote_label,
                     initial_rtt,
-                    codec_pref,
-                    resolution_cap,
                     Some(stun_addrs_log),
                     Arc::clone(&shared),
                     &mut cfg,
@@ -1779,9 +1965,7 @@ pub async fn run_client_session(
     target_addr: SocketAddr,
     shared_secret: String,
     mode: StreamMode,
-    codec_pref: CodecPreference,
-    max_bitrate_kbps: u32,
-    resolution_cap: ResolutionCap,
+    video_prefs: ClientVideoPrefs,
     shared: Arc<Mutex<SharedStreamState>>,
     mut input_rx: mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1789,7 +1973,7 @@ pub async fn run_client_session(
     let mut cfg = ClientRuntimeSettings {
         audio_enabled: true,
         clipboard_sync_enabled: true,
-        max_bitrate_kbps,
+        video: video_prefs,
     };
     let mut attempt = 0u32;
     let mut has_connected_once = false;
@@ -1854,8 +2038,6 @@ pub async fn run_client_session(
                     path_label,
                     remote_label,
                     rtt_ms,
-                    codec_pref,
-                    resolution_cap,
                     None,
                     Arc::clone(&shared),
                     &mut cfg,
@@ -1912,24 +2094,21 @@ async fn run_client_loop(
     path_label: String,
     remote_label: String,
     initial_rtt_ms: f32,
-    codec_pref: CodecPreference,
-    resolution_cap: ResolutionCap,
     stun_addrs_log: Option<String>,
     shared: Arc<Mutex<SharedStreamState>>,
     cfg: &mut ClientRuntimeSettings,
     input_rx: &mut mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> ClientLoopExit {
-    let is_wss = transport.is_wss_relay();
-    let (client_gpu_name, requested_codec_str, requested_max_h) = {
+    let (res_w, res_h) = cfg.video.res_preset.resolve_dims();
+    let (client_gpu_name, requested_codec_str) = {
         let mut st = shared.lock().unwrap();
         let gpu_name = st
             .gpu
             .as_ref()
             .map(|g| g.adapter_name.clone())
             .unwrap_or_else(|| "Unknown GPU".into());
-        let req = resolve_codec_request(codec_pref, st.gpu.as_ref());
-        let max_h = resolve_max_height(resolution_cap, st.gpu.as_ref(), is_wss);
+        let req = resolve_codec_request(cfg.video.codec_pref, st.gpu.as_ref());
         st.hud.connected = true;
         st.reconnecting = false;
         st.reconnect_status.clear();
@@ -1937,31 +2116,35 @@ async fn run_client_loop(
         st.hud.remote_addr = remote_label.clone();
         st.hud.rtt_ms = initial_rtt_ms;
         st.log(format!(
-            "Connected via {} ({}) — initial RTT {:.2} ms | Codec: {} | Max Bitrate: {:.1} Mbps ({})",
+            "Connected via {} ({}) — RTT {:.1} ms | Codec: {} | Max: {:.1} Mbps | Res: {} ({})",
             path_label,
             remote_label,
             initial_rtt_ms,
             req,
-            cfg.max_bitrate_kbps as f32 / 1000.0,
+            cfg.video.max_bitrate_kbps as f32 / 1000.0,
+            cfg.video.res_preset.label(),
             gpu_name
         ));
-        (gpu_name, req, max_h)
+        (gpu_name, req)
     };
     if let Some(cb) = &on_frame_ready {
         cb();
     }
 
-    // Immediately inform Host of client GPU, optimal hardware codec, Max Bitrate & Resolution Cap!
+    // Immediately inform Host of client GPU, codec, Max Bitrate, Native Resolution, Lock Bitrate & Constant FPS!
     {
         let mut hello = vec![1u8];
         let stun_str = stun_addrs_log.unwrap_or_else(|| "[]".into());
         let msg = format!(
-            "{{\"codec\":\"{}\",\"gpu\":\"{}\",\"os\":\"Windows\",\"stun\":\"{}\",\"max_kbps\":{},\"max_h\":{}}}",
+            "{{\"codec\":\"{}\",\"gpu\":\"{}\",\"os\":\"Windows\",\"stun\":\"{}\",\"max_kbps\":{},\"res_w\":{},\"res_h\":{},\"lock_br\":{},\"const_fps\":{}}}",
             requested_codec_str,
             client_gpu_name.replace('"', ""),
             stun_str.replace('"', ""),
-            cfg.max_bitrate_kbps,
-            requested_max_h
+            cfg.video.max_bitrate_kbps,
+            res_w,
+            res_h,
+            cfg.video.lock_bitrate,
+            cfg.video.constant_fps
         );
         hello.extend_from_slice(msg.as_bytes());
         let _ = transport.send_bridge_payload(&hello).await;
@@ -1973,12 +2156,14 @@ async fn run_client_loop(
     let audio_enabled = Arc::new(AtomicBool::new(cfg.audio_enabled));
     let last_decode_us = Arc::new(AtomicU32::new(0));
     let current_fps_x10 = Arc::new(AtomicU32::new(0));
+    let fallback_h264_flag = Arc::new(AtomicBool::new(false));
 
     // 1. Dedicated OS Video Decode Thread (D3D11 DXVA GPU Decode + Zero-Alloc GPU NV12->RGBA)
     let dec_thread = {
         let shared_dec = Arc::clone(&shared);
         let dec_us_atomic = Arc::clone(&last_decode_us);
         let fps_atomic = Arc::clone(&current_fps_x10);
+        let fallback_h264_t = Arc::clone(&fallback_h264_flag);
         let repaint_cb = on_frame_ready.clone();
 
         std::thread::Builder::new()
@@ -2029,7 +2214,11 @@ async fn run_client_loop(
                                 #[cfg(windows)]
                                 {
                                     let need_init = match &hw_decoder {
-                                        Some(d) => d.codec != frame.codec,
+                                        Some(d) => {
+                                            d.codec != frame.codec
+                                                || d.display_width() != frame.width as u32
+                                                || d.display_height() != frame.height as u32
+                                        }
                                         None => true,
                                     };
                                     if need_init {
@@ -2048,7 +2237,10 @@ async fn run_client_loop(
                                                 shared_dec
                                                     .lock()
                                                     .unwrap()
-                                                    .log(format!("HW Decoder init error: {e}"));
+                                                    .log(format!("HW Decoder init error for {:?} ({e}) — requesting H.264 fallback!", frame.codec));
+                                                if frame.codec != VideoCodec::H264 {
+                                                    fallback_h264_t.store(true, Ordering::Relaxed);
+                                                }
                                             }
                                         }
                                     }
@@ -2224,11 +2416,40 @@ async fn run_client_loop(
                             }
                         }
                         OutgoingInput::SetMaxBitrateKbps(kbps) => {
-                            cfg.max_bitrate_kbps = kbps;
+                            cfg.video.max_bitrate_kbps = kbps;
                             let mut pkt = [0u8; 5];
                             pkt[0] = 5u8;
                             pkt[1..5].copy_from_slice(&kbps.to_be_bytes());
                             let _ = transport.send_bridge_payload(&pkt).await;
+                        }
+                        OutgoingInput::SetResolution(preset) => {
+                            cfg.video.res_preset = preset;
+                            let (w, h) = preset.resolve_dims();
+                            let mut pkt = [0u8; 6];
+                            pkt[0] = 7u8;
+                            pkt[1] = 1u8;
+                            pkt[2..4].copy_from_slice(&w.to_be_bytes());
+                            pkt[4..6].copy_from_slice(&h.to_be_bytes());
+                            let _ = transport.send_bridge_payload(&pkt).await;
+                        }
+                        OutgoingInput::SetLockBitrate(locked) => {
+                            cfg.video.lock_bitrate = locked;
+                            let _ = transport
+                                .send_bridge_payload(&[7u8, 2u8, u8::from(locked)])
+                                .await;
+                        }
+                        OutgoingInput::SetConstantFps(const_fps) => {
+                            cfg.video.constant_fps = const_fps;
+                            let _ = transport
+                                .send_bridge_payload(&[7u8, 3u8, u8::from(const_fps)])
+                                .await;
+                        }
+                        OutgoingInput::SetCodec(cp) => {
+                            cfg.video.codec_pref = cp;
+                            let gpu_opt = shared.lock().unwrap().gpu.clone();
+                            let req = resolve_codec_request(cp, gpu_opt.as_ref());
+                            let code = if req == "hevc" { 2u8 } else { 1u8 };
+                            let _ = transport.send_bridge_payload(&[7u8, 4u8, code]).await;
                         }
                         OutgoingInput::SwitchMonitor => {
                             let _ = transport.send_bridge_payload(&[4u8]).await;
@@ -2296,6 +2517,10 @@ async fn run_client_loop(
             }
             _ = ack_interval.tick() => {
                 ack_ticks += 1;
+                if fallback_h264_flag.swap(false, Ordering::Relaxed) {
+                    cfg.video.codec_pref = CodecPreference::H264;
+                    let _ = transport.send_bridge_payload(&[7u8, 4u8, 1u8]).await;
+                }
                 let fps_x10 = current_fps_x10.load(Ordering::Relaxed) as u16;
                 let has_decoded = shared.lock().unwrap().hud.resolution_label != "-";
                 let echoed_ts = match pending_echo_ts.take() {
@@ -2454,9 +2679,7 @@ pub async fn run_headless_client_test(addr: String, secret: String) -> Result<()
         target,
         secret,
         StreamMode::GameLan,
-        CodecPreference::Auto,
-        10_000,
-        ResolutionCap::Auto,
+        ClientVideoPrefs::default(),
         shared,
         rx,
         None,

@@ -283,6 +283,14 @@ impl HwVideoDecoder {
         Err(anyhow!("decoder MFT does not expose NV12 output format"))
     }
 
+    pub fn display_width(&self) -> u32 {
+        self.display_width
+    }
+
+    pub fn display_height(&self) -> u32 {
+        self.display_height
+    }
+
     /// Feeds one Annex-B H.264/HEVC access unit and returns the decoded RGBA8 frame immediately.
     pub fn decode_frame(&mut self, annex_b_bytes: &[u8]) -> Result<Option<DecodedVideoFrame>> {
         self.decode_frame_ex(annex_b_bytes, false)

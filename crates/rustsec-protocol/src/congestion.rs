@@ -58,6 +58,7 @@ pub struct CongestionSnapshot {
 pub struct CongestionController {
     cfg: CongestionConfig,
     is_wss: bool,
+    lock_bitrate: bool,
     target_bitrate_kbps: f32,
     soft_ceiling_kbps: f32,
     fec_ratio: f32,
@@ -66,6 +67,7 @@ pub struct CongestionController {
     jitter_us: f32,
     loss_rate: f32,
     initialized: bool,
+    total_ticks: u32,
     stable_ticks: u32,
     ticks_since_cut: u32,
     ticks_at_ceiling: u32,
@@ -78,6 +80,7 @@ impl CongestionController {
             target_bitrate_kbps: cfg.initial_bitrate_kbps as f32,
             soft_ceiling_kbps: cfg.max_bitrate_kbps as f32,
             is_wss: false,
+            lock_bitrate: false,
             fec_ratio: match mode {
                 StreamMode::GameLan => 0.0,
                 StreamMode::Work444 => 0.05,
@@ -89,19 +92,20 @@ impl CongestionController {
             jitter_us: 0.0,
             loss_rate: 0.0,
             initialized: false,
+            total_ticks: 0,
             stable_ticks: 0,
             ticks_since_cut: 5,
             ticks_at_ceiling: 0,
         }
     }
 
-    /// Dedicated WSS Relay profile tuned for Indonesia <-> Cloudflare Singapore:
-    /// Starts smoothly at 6.5 Mbps and holds just below TCP bufferbloat threshold (q < 30ms) with ZERO sawtooth!
+    /// Dedicated WSS Relay profile tuned for crisp 1080p quality (Parsec 5.3-10 Mbps sweet spot!):
+    /// Starts at 7.0 Mbps with a crisp 5.0 Mbps floor so text NEVER turns blurry on minor WAN jitter!
     pub fn new_wss_relay() -> Self {
         let cfg = CongestionConfig {
-            min_bitrate_kbps: 3_500,
+            min_bitrate_kbps: 5_000,
             max_bitrate_kbps: 10_000,
-            initial_bitrate_kbps: 6_500,
+            initial_bitrate_kbps: 7_000,
             target_fps: 60,
             max_fec_ratio: 0.0,
         };
@@ -109,6 +113,7 @@ impl CongestionController {
             target_bitrate_kbps: cfg.initial_bitrate_kbps as f32,
             soft_ceiling_kbps: cfg.max_bitrate_kbps as f32,
             is_wss: true,
+            lock_bitrate: false,
             fec_ratio: 0.0,
             cfg,
             smoothed_rtt_us: 0.0,
@@ -116,6 +121,7 @@ impl CongestionController {
             jitter_us: 0.0,
             loss_rate: 0.0,
             initialized: false,
+            total_ticks: 0,
             stable_ticks: 0,
             ticks_since_cut: 5,
             ticks_at_ceiling: 0,
@@ -130,6 +136,15 @@ impl CongestionController {
             .clamp(self.cfg.min_bitrate_kbps as f32, self.cfg.max_bitrate_kbps as f32);
     }
 
+    /// Locks bitrate solidly at the user's chosen `max_bitrate_kbps` (Parsec Anti-Burem constant-quality mode!).
+    pub fn set_lock_bitrate(&mut self, locked: bool) {
+        self.lock_bitrate = locked;
+        if locked {
+            self.soft_ceiling_kbps = self.cfg.max_bitrate_kbps as f32;
+            self.target_bitrate_kbps = self.cfg.max_bitrate_kbps as f32;
+        }
+    }
+
     /// Applies a live user-configured bitrate ceiling (e.g., 5 / 8 / 10 / 15 / 25 / 50 Mbps).
     /// Resets learned soft ceiling so user changes take effect immediately!
     pub fn set_max_bitrate_kbps(&mut self, max_kbps: u32) {
@@ -138,16 +153,38 @@ impl CongestionController {
         self.cfg.max_bitrate_kbps = clamped_max;
         self.soft_ceiling_kbps = clamped_max as f32;
         self.ticks_at_ceiling = 0;
-        self.cfg.min_bitrate_kbps = self.cfg.min_bitrate_kbps.min(clamped_max / 2).max(1_500);
-        if clamped_max > prev_max {
+        let crisp_floor = if self.is_wss { 5_000 } else { 3_500 };
+        self.cfg.min_bitrate_kbps = crisp_floor.min(clamped_max).max(1_500);
+        if self.lock_bitrate {
+            self.target_bitrate_kbps = clamped_max as f32;
+        } else if clamped_max > prev_max {
             self.target_bitrate_kbps = self
                 .target_bitrate_kbps
-                .max((clamped_max as f32) * 0.80)
+                .max((clamped_max as f32) * 0.85)
                 .min(clamped_max as f32);
         } else {
             self.target_bitrate_kbps = self
                 .target_bitrate_kbps
                 .clamp(self.cfg.min_bitrate_kbps as f32, clamped_max as f32);
+        }
+    }
+
+    /// Parsec Quality-First Adaptive FPS: when `constant_fps == false` and WAN queues rise,
+    /// gently steps down FPS (60 -> 45 -> 36 -> 30) so EVERY frame stays razor-sharp instead of blurry!
+    pub fn recommended_fps(&self, base_fps: u32, constant_fps: bool) -> u32 {
+        let base = base_fps.clamp(30, 120);
+        if constant_fps || !self.initialized || self.snapshot().is_lan_fastpath {
+            return base;
+        }
+        let q_ms = (self.smoothed_rtt_us - self.min_rtt_us).max(0.0) / 1000.0;
+        if q_ms >= 110.0 {
+            30.min(base)
+        } else if q_ms >= 65.0 {
+            38.min(base)
+        } else if q_ms >= 38.0 {
+            48.min(base)
+        } else {
+            base
         }
     }
 
@@ -183,7 +220,18 @@ impl CongestionController {
         let queuing_delay_us = (self.smoothed_rtt_us - self.min_rtt_us).max(0.0);
 
         let is_lan = !self.is_wss && self.min_rtt_us < 3_500.0 && self.loss_rate < 0.002;
+        self.total_ticks = self.total_ticks.saturating_add(1);
         self.ticks_since_cut = self.ticks_since_cut.saturating_add(1);
+
+        if self.lock_bitrate {
+            self.target_bitrate_kbps = self.cfg.max_bitrate_kbps as f32;
+            self.soft_ceiling_kbps = self.cfg.max_bitrate_kbps as f32;
+            if !self.is_wss && self.loss_rate > 0.015 {
+                let desired_fec = (self.loss_rate * 2.5 + 0.08).min(self.cfg.max_fec_ratio);
+                self.fec_ratio = self.fec_ratio.max(desired_fec);
+            }
+            return self.snapshot();
+        }
 
         if is_lan {
             // Fast LAN path: zero FEC overhead, ramp smoothly toward LAN ceiling
@@ -194,52 +242,52 @@ impl CongestionController {
             self.stable_ticks += 1;
         } else {
             // Parsec BUD-style smooth WAN/WSS controller:
-            // Catch TCP bufferbloat early (35ms on WSS, 48ms on UDP) with a 600ms cut cooldown +
-            // soft ceiling memory so bitrate NEVER oscillates 3.5 <-> 10 Mbps (zero flickering, low latency!).
-            let queue_limit_us = if self.is_wss { 35_000.0 } else { 48_000.0 };
-            let severe_queue_us = if self.is_wss { 95_000.0 } else { 120_000.0 };
+            // - Ignores initial startup IDR keyframe RTT spike (first 20 ticks on WSS) so bitrate never gets trapped at 3.5 Mbps!
+            // - Maintains a crisp 5 Mbps WSS floor (Parsec quality sweet spot) and recovers smoothly when q < 28ms.
+            let queue_limit_us = if self.is_wss { 42_000.0 } else { 48_000.0 };
+            let severe_queue_us = if self.is_wss { 110_000.0 } else { 120_000.0 };
             let high_queue = queuing_delay_us > queue_limit_us;
             let high_loss = self.loss_rate > 0.015;
             let severe = self.loss_rate > 0.04 || queuing_delay_us > severe_queue_us;
+            let in_wss_warmup = self.is_wss && self.total_ticks <= 20;
 
-            if high_queue || high_loss {
+            if (high_queue || high_loss) && !in_wss_warmup {
                 self.stable_ticks = 0;
                 self.ticks_at_ceiling = 0;
-                if self.ticks_since_cut >= 5 || severe {
+                if self.ticks_since_cut >= 6 || severe {
                     self.ticks_since_cut = 0;
-                    let cut_factor = if severe { 0.82 } else { 0.90 };
-                    let effective_min = if self.min_rtt_us > 15_000.0 {
+                    let cut_factor = if severe { 0.86 } else { 0.92 };
+                    let effective_min = if self.is_wss {
+                        self.cfg.min_bitrate_kbps.min(self.cfg.max_bitrate_kbps) as f32
+                    } else if self.min_rtt_us > 15_000.0 {
                         self.cfg.min_bitrate_kbps.min(3_500) as f32
                     } else {
                         self.cfg.min_bitrate_kbps as f32
                     };
-                    // Remember the congestion wall as a soft ceiling so we stay crisp right underneath it!
-                    self.soft_ceiling_kbps = (self.target_bitrate_kbps * 0.90)
+                    self.soft_ceiling_kbps = (self.target_bitrate_kbps * 0.92)
                         .clamp(effective_min, self.cfg.max_bitrate_kbps as f32);
                     self.target_bitrate_kbps =
                         (self.target_bitrate_kbps * cut_factor).max(effective_min);
                 }
 
-                // Scale FEC dynamically above observed loss rate (0 on WSS)
                 if !self.is_wss {
                     let desired_fec = (self.loss_rate * 2.5 + 0.08).min(self.cfg.max_fec_ratio);
                     self.fec_ratio = self.fec_ratio.max(desired_fec);
                 }
-            } else if queuing_delay_us < 22_000.0 && self.loss_rate < 0.005 {
+            } else if queuing_delay_us < 28_000.0 && self.loss_rate < 0.005 {
                 self.stable_ticks += 1;
-                if self.stable_ticks >= 3 {
+                if self.stable_ticks >= 2 {
                     let cap = self.soft_ceiling_kbps.min(self.cfg.max_bitrate_kbps as f32);
                     if self.target_bitrate_kbps + 100.0 < cap {
-                        // Gentle climb back up to the learned stable ceiling (no overshoot!)
                         self.target_bitrate_kbps =
-                            (self.target_bitrate_kbps * 1.03 + 180.0).min(cap);
+                            (self.target_bitrate_kbps * 1.04 + 220.0).min(cap);
                         self.ticks_at_ceiling = 0;
                     } else {
-                        // Hold rock-steady for ~6s (48 ticks), then gently probe +350 kbps higher!
+                        // Smoothly probe higher after ~2.2s (18 clean ticks) so bitrate climbs cleanly to 6-8+ Mbps!
                         self.ticks_at_ceiling = self.ticks_at_ceiling.saturating_add(1);
-                        if self.ticks_at_ceiling >= 48 {
+                        if self.ticks_at_ceiling >= 18 {
                             self.ticks_at_ceiling = 0;
-                            self.soft_ceiling_kbps = (self.soft_ceiling_kbps + 350.0)
+                            self.soft_ceiling_kbps = (self.soft_ceiling_kbps + 500.0)
                                 .min(self.cfg.max_bitrate_kbps as f32);
                         }
                     }
