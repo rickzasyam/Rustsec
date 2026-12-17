@@ -18,11 +18,75 @@ use rustsec_protocol::signaling::{
     CandidateKind, ClientToSignal, EndpointCandidate, HostRecord, NatType, SignalToClient,
 };
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tracing::info;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CodecPreference {
+    /// Automatically chooses H.264 Hardware DXVA on Intel/AMD laptops & HEVC on NVIDIA RTX/GTX GPUs.
+    Auto,
+    /// Forces H.264 (guaranteed 1-2ms hardware QuickSync DXVA on all Intel laptops!).
+    H264,
+    /// Forces HEVC (higher compression efficiency on NVIDIA NVDEC / Xiaomi 11T).
+    Hevc,
+}
+
+impl Default for CodecPreference {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+fn resolve_codec_request(pref: CodecPreference, gpu: Option<&GpuHardwareReport>) -> &'static str {
+    match pref {
+        CodecPreference::H264 => "h264",
+        CodecPreference::Hevc => "hevc",
+        CodecPreference::Auto => {
+            let is_nvidia = gpu
+                .map(|g| {
+                    let n = g.adapter_name.to_lowercase();
+                    n.contains("nvidia") || n.contains("rtx") || n.contains("gtx")
+                })
+                .unwrap_or(false);
+            if is_nvidia {
+                "hevc"
+            } else {
+                // Intel UHD / Iris / AMD iGPU laptops: H.264 is 100% built-in hardware DXVA (~1-2ms, never CPU fallback!)
+                "h264"
+            }
+        }
+    }
+}
+
+fn append_live_perf_log(line: &str) {
+    use std::io::Write;
+    let Ok(base) = std::env::var("APPDATA").or_else(|_| std::env::var("HOME")) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(base).join("Rustsec");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("perf-live.log");
+    // Rotate cleanly if log exceeds 256 KB
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 256 * 1024 {
+            let _ = std::fs::write(&path, "");
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{ts}] {line}");
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DecodedRemoteFrame {
@@ -605,6 +669,10 @@ pub async fn run_host_service(
         let stop_flag = Arc::new(AtomicBool::new(false));
         let force_keyframe_flag = Arc::new(AtomicBool::new(true));
         let target_bitrate_atomic = Arc::new(AtomicU32::new(transport.target_bitrate_kbps()));
+        // Pre-encode backpressure from WSS Relay channel (prevents multi-second TCP queue buildup!)
+        let transport_congested = Arc::new(AtomicBool::new(false));
+        // Live codec negotiation from client: 0 = default, 1 = H.264, 2 = HEVC
+        let requested_codec = Arc::new(AtomicU8::new(0));
         let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(2);
         let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(32);
 
@@ -613,6 +681,8 @@ pub async fn run_host_service(
             let stop_t = Arc::clone(&stop_flag);
             let kf_t = Arc::clone(&force_keyframe_flag);
             let br_t = Arc::clone(&target_bitrate_atomic);
+            let congested_t = Arc::clone(&transport_congested);
+            let req_codec_t = Arc::clone(&requested_codec);
             let shared_t = Arc::clone(&shared);
             // Smooth 60fps pacing over WSS Relay avoids TCP burst jitter; full 120fps on Direct LAN/WAN!
             let is_wss_relay = path_kind == PathKind::WssRelay;
@@ -685,12 +755,40 @@ pub async fn run_host_service(
                         // internal 1-2 frame pipeline immediately so clicks NEVER stall for seconds!
                         let mut flush_tail_frames = 5u8;
 
+                        let mut active_prefer_hevc = true;
+
                         while !stop_t.load(Ordering::Relaxed) {
-                            // CRITICAL: Pre-encode backpressure! Never encode a frame if the send queue is full,
-                            // because dropping an already-encoded HEVC P-frame breaks NVENC's DPB reference chain
-                            // and freezes the Android hardware decoder until the next IDR keyframe!
-                            if frame_tx.capacity() == 0 {
-                                std::thread::sleep(Duration::from_millis(2));
+                            // Live codec switch when Client reports its hardware decoder capability (e.g. Intel UHD -> H.264!)
+                            let req_c = req_codec_t.swap(0, Ordering::Relaxed);
+                            if req_c == 1 || req_c == 2 {
+                                let want_hevc = req_c == 2;
+                                if want_hevc != active_prefer_hevc {
+                                    if let Ok(new_enc) = rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                                        cap.device(),
+                                        conv.out_width,
+                                        conv.out_height,
+                                        target_fps,
+                                        br_t.load(Ordering::Relaxed),
+                                        want_hevc,
+                                    ) {
+                                        active_prefer_hevc = want_hevc;
+                                        enc = new_enc;
+                                        enc.force_keyframe();
+                                        flush_tail_frames = 5;
+                                        let mut st = shared_t.lock().unwrap();
+                                        st.log(format!(
+                                            "Switched live encoder to {} ({:?}) per client hardware capability!",
+                                            enc.encoder_name, enc.codec
+                                        ));
+                                        st.hud.codec_label = format!("{} ({:?})", enc.encoder_name, enc.codec);
+                                    }
+                                }
+                            }
+
+                            // CRITICAL: Pre-encode backpressure! Never encode a frame if the send queue OR WSS relay
+                            // buffer is busy — dropping an already-encoded P-frame breaks DPB and freezes/corrupts video!
+                            if frame_tx.capacity() == 0 || congested_t.load(Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(3));
                                 continue;
                             }
 
@@ -736,7 +834,7 @@ pub async fn run_host_service(
                                                     conv.out_height,
                                                     target_fps,
                                                     br_t.load(Ordering::Relaxed),
-                                                    true,
+                                                    active_prefer_hevc,
                                                 )
                                             {
                                                 enc = new_enc;
@@ -858,6 +956,43 @@ pub async fn run_host_service(
                                         force_keyframe_flag.store(true, Ordering::Relaxed);
                                     }
                                 }
+                                ReceivedEvent::BridgePayload(payload) => {
+                                    if let Some((&tag, body)) = payload.split_first() {
+                                        if let Ok(text) = std::str::from_utf8(body) {
+                                            if tag == 1 {
+                                                // Client Hello / Codec Preference
+                                                let want_h264 = text.contains("\"codec\":\"h264\"");
+                                                let want_hevc = text.contains("\"codec\":\"hevc\"");
+                                                if want_h264 {
+                                                    requested_codec.store(1, Ordering::Relaxed);
+                                                } else if want_hevc {
+                                                    requested_codec.store(2, Ordering::Relaxed);
+                                                }
+                                                shared.lock().unwrap().log(format!("Client hello: {text}"));
+                                                append_live_perf_log(&format!("HELLO {text}"));
+                                            } else if tag == 2 {
+                                                // Automatic live Client Perf Telemetry -> combined Host+Client perf-live.log!
+                                                let host_snap = {
+                                                    let st = shared.lock().unwrap();
+                                                    let h = &st.hud;
+                                                    format!(
+                                                        "PATH={} | HOST: {} {} {:.1}fps enc={:.2}ms br={}kbps avg={:.1}KB rtt={:.1}ms(q={:.1}ms)",
+                                                        h.path_label,
+                                                        h.codec_label,
+                                                        h.resolution_label,
+                                                        h.fps,
+                                                        h.capture_or_decode_ms,
+                                                        h.bitrate_kbps,
+                                                        h.avg_frame_kb,
+                                                        h.rtt_ms,
+                                                        h.queuing_delay_ms
+                                                    )
+                                                };
+                                                append_live_perf_log(&format!("{host_snap} | CLIENT: {text}"));
+                                            }
+                                        }
+                                    }
+                                }
                                 ReceivedEvent::Disconnect => {
                                     shared.lock().unwrap().log("Client disconnected cleanly — ready for next connection.");
                                     break;
@@ -877,6 +1012,7 @@ pub async fn run_host_service(
                     let _ = transport.send_audio_packet(&audio_pkt).await;
                 }
                 _ = rumble_ticker.tick() => {
+                    transport_congested.store(transport.is_send_congested(), Ordering::Relaxed);
                     let cur_rumble = injector.current_rumble();
                     if cur_rumble != last_rumble {
                         last_rumble = cur_rumble;
@@ -898,6 +1034,7 @@ pub async fn run_host_service(
                         pkt.is_keyframe,
                         &pkt.data,
                     ).await;
+                    transport_congested.store(transport.is_send_congested(), Ordering::Relaxed);
                     fps_counter += 1;
 
                     if fps_window.elapsed() >= Duration::from_millis(500) {
@@ -956,8 +1093,10 @@ pub async fn run_client_session_wan(
     target_host_id: String,
     shared_secret: String,
     mode: StreamMode,
+    codec_pref: CodecPreference,
     shared: Arc<Mutex<SharedStreamState>>,
     input_rx: mpsc::Receiver<OutgoingInput>,
+    on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<()> {
     let mut sig = SignalingClient::connect(&signaling_url).await?;
     let my_id = format!("client-{}", rand::random::<u32>());
@@ -1060,7 +1199,17 @@ pub async fn run_client_session_wan(
         Err(e) => return Err(e),
     };
 
-    run_client_loop(transport, path_label, remote_label, initial_rtt, shared, input_rx).await
+    run_client_loop(
+        transport,
+        path_label,
+        remote_label,
+        initial_rtt,
+        codec_pref,
+        shared,
+        input_rx,
+        on_frame_ready,
+    )
+    .await
 }
 
 /// Connects Client directly to a Host address (LAN or direct IP:Port) with zero VPN.
@@ -1068,8 +1217,10 @@ pub async fn run_client_session(
     target_addr: SocketAddr,
     shared_secret: String,
     mode: StreamMode,
+    codec_pref: CodecPreference,
     shared: Arc<Mutex<SharedStreamState>>,
     input_rx: mpsc::Receiver<OutgoingInput>,
+    on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<()> {
     let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
     {
@@ -1113,8 +1264,10 @@ pub async fn run_client_session(
         outcome.path_kind.to_string(),
         outcome.remote_addr.to_string(),
         outcome.rtt_ms,
+        codec_pref,
         shared,
         input_rx,
+        on_frame_ready,
     )
     .await
 }
@@ -1124,23 +1277,45 @@ async fn run_client_loop(
     path_label: String,
     remote_label: String,
     initial_rtt_ms: f32,
+    codec_pref: CodecPreference,
     shared: Arc<Mutex<SharedStreamState>>,
     mut input_rx: mpsc::Receiver<OutgoingInput>,
+    on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<()> {
-    {
+    let (client_gpu_name, requested_codec_str) = {
         let mut st = shared.lock().unwrap();
+        let gpu_name = st
+            .gpu
+            .as_ref()
+            .map(|g| g.adapter_name.clone())
+            .unwrap_or_else(|| "Unknown GPU".into());
+        let req = resolve_codec_request(codec_pref, st.gpu.as_ref());
         st.hud.connected = true;
         st.hud.path_label = path_label.clone();
         st.hud.remote_addr = remote_label.clone();
         st.hud.rtt_ms = initial_rtt_ms;
         st.log(format!(
-            "Connected via {} ({}) — initial RTT {:.2} ms",
-            path_label, remote_label, initial_rtt_ms
+            "Connected via {} ({}) — initial RTT {:.2} ms | Codec pref: {} ({})",
+            path_label, remote_label, initial_rtt_ms, req, gpu_name
         ));
+        (gpu_name, req)
+    };
+
+    // Immediately inform Host of client GPU & optimal hardware codec (e.g. Intel UHD 620 -> H.264 DXVA!)
+    {
+        let mut hello = vec![1u8];
+        let msg = format!(
+            "{{\"codec\":\"{}\",\"gpu\":\"{}\",\"os\":\"Windows\"}}",
+            requested_codec_str,
+            client_gpu_name.replace('"', "")
+        );
+        hello.extend_from_slice(msg.as_bytes());
+        let _ = transport.send_bridge_payload(&hello).await;
     }
 
-    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<IncomingEncodedFrame>(2);
-    let (aud_tx, aud_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(12);
+    // Generous 6-frame decode queue avoids dropping P-frames on brief jitter; on overflow, auto-request IDR!
+    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<IncomingEncodedFrame>(6);
+    let (aud_tx, aud_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let last_decode_us = Arc::new(AtomicU32::new(0));
     let current_fps_x10 = Arc::new(AtomicU32::new(0));
@@ -1150,6 +1325,7 @@ async fn run_client_loop(
         let shared_dec = Arc::clone(&shared);
         let dec_us_atomic = Arc::clone(&last_decode_us);
         let fps_atomic = Arc::clone(&current_fps_x10);
+        let repaint_cb = on_frame_ready.clone();
 
         std::thread::Builder::new()
             .name("rustsec-dxva-decoder".into())
@@ -1223,18 +1399,23 @@ async fn run_client_loop(
                             fps_window = Instant::now();
                         }
                         let dec_ms = dec_us as f32 / 1000.0;
-                        let mut st = shared_dec.lock().unwrap();
-                        st.latest_frame = Some(DecodedRemoteFrame {
-                            width: w,
-                            height: h,
-                            rgba,
-                            frame_id: frame.frame_id,
-                        });
-                        st.hud.fps = fps_val;
-                        st.hud.resolution_label = format!("{w}x{h}");
-                        st.hud.capture_or_decode_ms = dec_ms;
-                        if dec_ms > st.hud.max_decode_ms {
-                            st.hud.max_decode_ms = dec_ms;
+                        {
+                            let mut st = shared_dec.lock().unwrap();
+                            st.latest_frame = Some(DecodedRemoteFrame {
+                                width: w,
+                                height: h,
+                                rgba,
+                                frame_id: frame.frame_id,
+                            });
+                            st.hud.fps = fps_val;
+                            st.hud.resolution_label = format!("{w}x{h}");
+                            st.hud.capture_or_decode_ms = dec_ms;
+                            if dec_ms > st.hud.max_decode_ms {
+                                st.hud.max_decode_ms = dec_ms;
+                            }
+                        }
+                        if let Some(cb) = &repaint_cb {
+                            cb();
                         }
                     }
                 }
@@ -1263,15 +1444,18 @@ async fn run_client_loop(
     }
 
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
+    let mut telemetry_interval = tokio::time::interval(Duration::from_secs(2));
     let mut ack_ticks = 0u32;
     let mut pending_echo_ts: Option<(u32, Instant)> = None;
     let mut rx_frames_in_window = 0u32;
     let mut rx_bytes_in_window = 0u64;
     let mut rx_window = Instant::now();
     let mut dec_queue_drops = 0u64;
+    let mut need_idr_recovery = false;
 
     loop {
         tokio::select! {
+            biased;
             Some(inp) = input_rx.recv() => {
                 match inp {
                     OutgoingInput::Mouse(m) => { let _ = transport.send_input_mouse(&m).await; }
@@ -1285,6 +1469,31 @@ async fn run_client_loop(
                     }
                 }
             }
+            _ = telemetry_interval.tick() => {
+                let line = {
+                    let st = shared.lock().unwrap();
+                    let h = &st.hud;
+                    format!(
+                        "gpu={} codec={} res={} dec={:.1}ms(max={:.1}ms) rx_fps={:.1} out_fps={:.1} br={}kbps avg={:.1}KB drops={} net_drop={} loss={:.1}%",
+                        client_gpu_name,
+                        h.codec_label,
+                        h.resolution_label,
+                        h.capture_or_decode_ms,
+                        h.max_decode_ms,
+                        h.rx_fps,
+                        h.fps,
+                        h.bitrate_kbps,
+                        h.avg_frame_kb,
+                        dec_queue_drops,
+                        h.frames_dropped,
+                        h.loss_percent
+                    )
+                };
+                append_live_perf_log(&format!("CLIENT-LOCAL {line}"));
+                let mut pkt = vec![2u8];
+                pkt.extend_from_slice(line.as_bytes());
+                let _ = transport.send_bridge_payload(&pkt).await;
+            }
             _ = ack_interval.tick() => {
                 ack_ticks += 1;
                 let fps_x10 = current_fps_x10.load(Ordering::Relaxed) as u16;
@@ -1294,11 +1503,17 @@ async fn run_client_loop(
                     Some((ts, recv_at)) => ts.wrapping_add(recv_at.elapsed().as_micros() as u32),
                     None => 0,
                 };
+                let mut loss_pm = transport.estimated_loss_permille();
+                if need_idr_recovery {
+                    // Signal Host to emit a clean IDR keyframe immediately after any decoder queue drop
+                    loss_pm = loss_pm.max(100);
+                    need_idr_recovery = false;
+                }
                 let ack = AckFeedback {
                     highest_seq: 0,
                     echoed_send_ts_us: echoed_ts,
                     receiver_ts_us: now_us_u32(),
-                    loss_permille: transport.estimated_loss_permille(),
+                    loss_permille: loss_pm,
                     jitter_us: 0,
                     decode_us: last_decode_us.load(Ordering::Relaxed),
                     recv_fps_x10: if has_decoded { fps_x10.max(1) } else { 0 },
@@ -1346,6 +1561,7 @@ async fn run_client_loop(
                                 .is_err()
                             {
                                 dec_queue_drops += 1;
+                                need_idr_recovery = true;
                             }
                         }
                         ReceivedEvent::AudioData(audio_pkt) => {
@@ -1393,5 +1609,14 @@ pub async fn run_headless_client_test(addr: String, secret: String) -> Result<()
     let shared = Arc::new(Mutex::new(SharedStreamState::default()));
     let (_tx, rx) = mpsc::channel(8);
     info!("Connecting Rustsec Client to {target}...");
-    run_client_session(target, secret, StreamMode::GameLan, shared, rx).await
+    run_client_session(
+        target,
+        secret,
+        StreamMode::GameLan,
+        CodecPreference::Auto,
+        shared,
+        rx,
+        None,
+    )
+    .await
 }

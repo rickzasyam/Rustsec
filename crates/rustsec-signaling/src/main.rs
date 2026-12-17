@@ -6,6 +6,7 @@ use rustsec_protocol::signaling::{ClientToSignal, HostRecord, SignalToClient};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, RwLock};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -34,6 +35,7 @@ struct Args {
 struct ConnectedPeer {
     account_token: String,
     tx: mpsc::UnboundedSender<SignalToClient>,
+    last_seen: Instant,
 }
 
 #[derive(Default)]
@@ -44,6 +46,8 @@ struct ServerState {
     ws_relay: HashMap<u32, (Option<mpsc::Sender<Vec<u8>>>, Option<mpsc::Sender<Vec<u8>>>)>,
     next_session_id: u32,
 }
+
+const HOST_STALE_TTL: Duration = Duration::from_secs(75);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -99,7 +103,8 @@ async fn handle_ws_client(
     let ws = accept_async(stream).await?;
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<SignalToClient>();
-    let (bin_tx, mut bin_rx) = mpsc::channel::<Vec<u8>>(1024);
+    // Tight 16-message relay queue prevents multi-second TCP bufferbloat over Cloudflare tunnels!
+    let (bin_tx, mut bin_rx) = mpsc::channel::<Vec<u8>>(16);
 
     let writer = tokio::spawn(async move {
         loop {
@@ -115,7 +120,23 @@ async fn handle_ws_client(
                 }
                 maybe_bin = bin_rx.recv() => {
                     let Some(bin) = maybe_bin else { break; };
-                    if ws_tx.send(Message::Binary(bin.into())).await.is_err() {
+                    if ws_tx.feed(Message::Binary(bin.into())).await.is_err() {
+                        break;
+                    }
+                    // Coalesce any immediately ready binary frames into one TCP flush
+                    let mut drained = 0usize;
+                    while drained < 4 {
+                        match bin_rx.try_recv() {
+                            Ok(next_bin) => {
+                                if ws_tx.feed(Message::Binary(next_bin.into())).await.is_err() {
+                                    break;
+                                }
+                                drained += 1;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if ws_tx.flush().await.is_err() {
                         break;
                     }
                 }
@@ -127,6 +148,8 @@ async fn handle_ws_client(
     let mut authed_name = String::new();
     let mut authed_token = String::new();
     let mut joined_relay_sessions: Vec<(u32, u8)> = Vec::new();
+    // Lock-free cached relay peer sender once bridged (ZERO global RwLock during active streaming!)
+    let mut cached_relay_dest: Option<(u32, u8, mpsc::Sender<Vec<u8>>)> = None;
 
     while let Some(frame) = ws_rx.next().await {
         let msg = frame?;
@@ -135,7 +158,12 @@ async fn handle_ws_client(
                 // Zero-knowledge E2E encrypted WSS Binary Relay fallback!
                 // Server ONLY inspects the 8-byte RL session header and forwards opaque AEAD ciphertext.
                 if let Some((session_id, role_byte, _inner)) = unwrap_relay_envelope(&bytes) {
-                    let peer_tx_opt = {
+                    let mut dest_opt = cached_relay_dest
+                        .as_ref()
+                        .filter(|(s, r, ch)| *s == session_id && *r == role_byte && !ch.is_closed())
+                        .map(|(_, _, ch)| ch.clone());
+
+                    if dest_opt.is_none() {
                         let mut guard = state.write().await;
                         let entry = guard.ws_relay.entry(session_id).or_insert((None, None));
                         let already_joined = joined_relay_sessions.contains(&(session_id, role_byte));
@@ -150,16 +178,20 @@ async fn handle_ws_client(
                                 info!("WSS Encrypted Relay BRIDGED session #{session_id} (Host <-> Client)");
                             }
                         }
-                        if role_byte == 1 {
+                        dest_opt = if role_byte == 1 {
                             entry.1.clone()
                         } else {
                             entry.0.clone()
+                        };
+                        if let Some(ref d) = dest_opt {
+                            cached_relay_dest = Some((session_id, role_byte, d.clone()));
                         }
-                    };
-                    if let Some(dest) = peer_tx_opt {
-                        // NEVER drop HEVC shards over WSS Relay while peer is alive — propagate clean backpressure!
+                    }
+
+                    if let Some(dest) = dest_opt {
+                        // Clean bounded backpressure (max 1.5s) — never accumulate multi-second stale queues!
                         let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(5),
+                            Duration::from_millis(1500),
                             dest.send(bytes.to_vec()),
                         )
                         .await;
@@ -199,6 +231,7 @@ async fn handle_ws_client(
                             ConnectedPeer {
                                 account_token,
                                 tx: tx.clone(),
+                                last_seen: Instant::now(),
                             },
                         );
                         let _ = tx.send(SignalToClient::Authenticated {
@@ -211,11 +244,54 @@ async fn handle_ws_client(
                             record.peer_id = pid.clone();
                             record.online = true;
                             let mut guard = state.write().await;
+                            // Evict any ghost/duplicate host under the same account with the same display_name
+                            let dup_ids: Vec<String> = guard
+                                .hosts
+                                .iter()
+                                .filter(|(k, h)| {
+                                    *k != pid
+                                        && h.display_name.eq_ignore_ascii_case(&record.display_name)
+                                        && guard
+                                            .peers
+                                            .get(*k)
+                                            .map(|p| p.account_token == authed_token)
+                                            .unwrap_or(true)
+                                })
+                                .map(|(k, _)| k.clone())
+                                .collect();
+                            for old_id in dup_ids {
+                                guard.hosts.remove(&old_id);
+                                guard.peers.remove(&old_id);
+                            }
+                            if let Some(peer) = guard.peers.get_mut(pid) {
+                                peer.last_seen = Instant::now();
+                            }
                             guard.hosts.insert(pid.clone(), record);
                         }
                     }
                     ClientToSignal::ListHosts => {
-                        let guard = state.read().await;
+                        let now = Instant::now();
+                        let mut guard = state.write().await;
+                        // Prune dead or heartbeat-expired ghost hosts automatically
+                        let stale_ids: Vec<String> = guard
+                            .hosts
+                            .keys()
+                            .filter(|pid| {
+                                match guard.peers.get(*pid) {
+                                    Some(p) => {
+                                        p.tx.is_closed()
+                                            || now.duration_since(p.last_seen) > HOST_STALE_TTL
+                                    }
+                                    None => true,
+                                }
+                            })
+                            .cloned()
+                            .collect();
+                        for sid in stale_ids {
+                            guard.hosts.remove(&sid);
+                            guard.peers.remove(&sid);
+                        }
+
                         let hosts: Vec<HostRecord> = guard
                             .hosts
                             .values()
@@ -223,7 +299,7 @@ async fn handle_ws_client(
                                 guard
                                     .peers
                                     .get(&h.peer_id)
-                                    .map(|p| p.account_token == authed_token)
+                                    .map(|p| p.account_token == authed_token && !p.tx.is_closed())
                                     .unwrap_or(false)
                             })
                             .cloned()
@@ -285,6 +361,12 @@ async fn handle_ws_client(
                         }
                     }
                     ClientToSignal::Heartbeat => {
+                        if let Some(pid) = &authed_peer_id {
+                            let mut guard = state.write().await;
+                            if let Some(p) = guard.peers.get_mut(pid) {
+                                p.last_seen = Instant::now();
+                            }
+                        }
                         let _ = tx.send(SignalToClient::Pong);
                     }
                 }

@@ -51,13 +51,28 @@ impl SignalingClient {
     /// Used automatically when direct UDP hole-punching is blocked by strict corporate/symmetric NAT.
     pub fn into_binary_relay_channels(self) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
         let (mut ws_tx, mut ws_rx) = self.ws.split();
-        // Ultra-tight 24-shard send queue (~28 KB) minimizes WSS Relay queuing delay (<30ms!)
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(24);
-        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
+        // Whole-frame WSS mode: 8 slots (~1-2 frames + input/audio) prevents multi-second TCP bufferbloat!
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(64);
 
         tokio::spawn(async move {
             while let Some(bytes) = out_rx.recv().await {
-                if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
+                if ws_tx.feed(Message::Binary(bytes.into())).await.is_err() {
+                    break;
+                }
+                let mut coalesced = 0usize;
+                while coalesced < 3 {
+                    match out_rx.try_recv() {
+                        Ok(more) => {
+                            if ws_tx.feed(Message::Binary(more.into())).await.is_err() {
+                                break;
+                            }
+                            coalesced += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if ws_tx.flush().await.is_err() {
                     break;
                 }
             }

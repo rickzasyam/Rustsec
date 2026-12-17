@@ -39,11 +39,37 @@ pub fn encode_frame_shards(
     frame_bytes: &[u8],
     fec_ratio: f32,
 ) -> Result<Vec<EncodedShard>, FecError> {
+    encode_frame_shards_with_mtu(
+        frame_id,
+        codec,
+        width,
+        height,
+        frame_bytes,
+        fec_ratio,
+        MAX_VIDEO_SHARD_BYTES,
+    )
+}
+
+/// Like `encode_frame_shards`, but lets reliable transports (WSS Relay) use large 60 KB chunks
+/// (1 whole video frame per WebSocket binary message instead of 50+ tiny 1.2 KB shards!).
+/// 100% wire-compatible with `FecFrameCollector::push_shard` on all Windows & Android clients.
+pub fn encode_frame_shards_with_mtu(
+    frame_id: u32,
+    codec: VideoCodec,
+    width: u16,
+    height: u16,
+    frame_bytes: &[u8],
+    fec_ratio: f32,
+    max_shard_bytes: usize,
+) -> Result<Vec<EncodedShard>, FecError> {
     if frame_bytes.is_empty() {
         return Err(FecError::EmptyFrame);
     }
 
-    let total_blocks = frame_bytes.len().div_ceil(MAX_BYTES_PER_BLOCK);
+    // Clamp each block's byte length to u16::MAX so `block_orig_bytes: u16` never overflows!
+    let shard_cap = max_shard_bytes.clamp(512, 60_000);
+    let max_bytes_per_block = (MAX_DATA_SHARDS_PER_BLOCK * shard_cap).min(60_000);
+    let total_blocks = frame_bytes.len().div_ceil(max_bytes_per_block);
     if total_blocks > 255 {
         return Err(FecError::FrameTooLarge(frame_bytes.len()));
     }
@@ -51,8 +77,8 @@ pub fn encode_frame_shards(
     let orig_frame_bytes = frame_bytes.len() as u32;
     let mut out = Vec::new();
 
-    for (block_idx, block_slice) in frame_bytes.chunks(MAX_BYTES_PER_BLOCK).enumerate() {
-        let data_shards = block_slice.len().div_ceil(MAX_VIDEO_SHARD_BYTES).max(1);
+    for (block_idx, block_slice) in frame_bytes.chunks(max_bytes_per_block).enumerate() {
+        let data_shards = block_slice.len().div_ceil(shard_cap).max(1);
         let parity_shards = if fec_ratio <= 0.001 {
             0usize
         } else {

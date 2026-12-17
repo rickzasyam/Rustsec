@@ -3,7 +3,10 @@ use crate::punch::{unwrap_relay_envelope, wrap_relay_envelope, PathKind, WssRela
 use anyhow::{anyhow, Result};
 use rustsec_protocol::congestion::{CongestionController, CongestionSnapshot};
 use rustsec_protocol::crypto::{PeerRole, SessionCipher};
-use rustsec_protocol::fec::{encode_frame_shards, FecFrameCollector, ReassembledFrame};
+use rustsec_protocol::fec::{
+    encode_frame_shards_with_mtu, FecFrameCollector, ReassembledFrame,
+};
+use rustsec_protocol::MAX_VIDEO_SHARD_BYTES;
 use rustsec_protocol::packet::{
     AckFeedback, InputGamepadEvent, InputKeyEvent, InputMouseEvent, PacketHeader, PacketType,
     StreamMode, VideoCodec, FLAG_CHROMA_444, FLAG_HDR_10BIT, FLAG_KEYFRAME,
@@ -129,10 +132,19 @@ impl RustsecTransport {
     pub fn target_bitrate_kbps(&self) -> u32 {
         let kbps = self.congestion.snapshot().target_bitrate_kbps;
         if self.path_kind == PathKind::WssRelay {
-            // Crisp 9.5 Mbps peak HEVC 1080p for sharp desktop text (idle frames are skipped -> ~0 Mbps when reading!)
-            kbps.min(9_500)
+            // Smooth 6.5 Mbps cap over WSS Relay avoids Cloudflare TCP cwnd bufferbloat while keeping 1080p sharp!
+            kbps.min(6_500)
         } else {
             kbps
+        }
+    }
+
+    /// Returns true when the reliable WSS Relay outbound queue is already busy, so the Host
+    /// encoder can apply clean pre-encode backpressure (keeping latency low with ZERO dropped P-frames!).
+    pub fn is_send_congested(&self) -> bool {
+        match &self.link {
+            TransportLink::WssRelay(link) => link.tx.capacity() <= 2,
+            TransportLink::Udp { .. } => false,
         }
     }
 
@@ -208,7 +220,18 @@ impl RustsecTransport {
             r
         };
 
-        let shards = encode_frame_shards(frame_id, codec, width, height, frame_bytes, fec_ratio)?;
+        // Whole-frame 60 KB chunks on reliable WSS Relay (1 WS frame per video frame = 50x less framing/lock overhead!);
+        // MTU-safe 1180 B shards on Direct UDP / LAN.
+        let shard_mtu = if is_wss { 60_000 } else { MAX_VIDEO_SHARD_BYTES };
+        let shards = encode_frame_shards_with_mtu(
+            frame_id,
+            codec,
+            width,
+            height,
+            frame_bytes,
+            fec_ratio,
+            shard_mtu,
+        )?;
         let count = shards.len();
 
         let mut base_flags = 0u16;

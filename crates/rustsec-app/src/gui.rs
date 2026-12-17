@@ -1,6 +1,6 @@
 use crate::engine::{
     fetch_wan_hosts, machine_peer_id, run_client_session, run_client_session_wan,
-    run_host_service, OutgoingInput, SharedStreamState,
+    run_host_service, CodecPreference, OutgoingInput, SharedStreamState,
 };
 use crate::updater::{self, UpdateUiState, CURRENT_VERSION_CODE, CURRENT_VERSION_NAME};
 use anyhow::Result;
@@ -106,8 +106,101 @@ fn configure_parsec_visuals(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+#[derive(Clone, Copy)]
+enum SidebarIcon {
+    Computers,
+    Settings,
+    SignOut,
+}
+
+/// Renders a Parsec-style circular sidebar button with crisp custom vector icons (DPI-independent!).
+fn sidebar_icon_button(
+    ui: &mut egui::Ui,
+    icon: SidebarIcon,
+    active: bool,
+    danger: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let size = egui::vec2(44.0, 44.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+
+    let bg = if danger {
+        if hovered {
+            egui::Color32::from_rgb(0x3B, 0x1D, 0x24)
+        } else {
+            egui::Color32::from_rgb(0x21, 0x17, 0x1C)
+        }
+    } else if active {
+        egui::Color32::from_rgb(0x02, 0x84, 0xC7)
+    } else if hovered {
+        egui::Color32::from_rgb(0x26, 0x2B, 0x36)
+    } else {
+        egui::Color32::from_rgb(0x1B, 0x1F, 0x28)
+    };
+
+    let fg = if danger {
+        egui::Color32::from_rgb(0xF8, 0x71, 0x71)
+    } else if active || hovered {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
+    };
+
+    let p = ui.painter();
+    let c = rect.center();
+    p.circle_filled(c, 21.0, bg);
+    if active {
+        p.circle_stroke(
+            c,
+            21.0,
+            egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(0x38, 0xBD, 0xF8)),
+        );
+    }
+
+    let stroke = egui::Stroke::new(1.8_f32, fg);
+    match icon {
+        SidebarIcon::Computers => {
+            // Crisp vector desktop monitor + stand
+            let screen = egui::Rect::from_center_size(c - egui::vec2(0.0, 2.0), egui::vec2(18.0, 12.0));
+            p.rect_stroke(screen, 2.0, stroke, egui::StrokeKind::Middle);
+            p.line_segment([c + egui::vec2(0.0, 4.0), c + egui::vec2(0.0, 8.0)], stroke);
+            p.line_segment([c + egui::vec2(-5.5, 8.0), c + egui::vec2(5.5, 8.0)], stroke);
+        }
+        SidebarIcon::Settings => {
+            // Crisp 8-tooth precision vector gear
+            p.circle_stroke(c, 5.2, stroke);
+            p.circle_filled(c, 1.8, fg);
+            for i in 0..8 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let dir = egui::vec2(a.cos(), a.sin());
+                p.line_segment(
+                    [c + dir * 6.0, c + dir * 8.6],
+                    egui::Stroke::new(2.2_f32, fg),
+                );
+            }
+        }
+        SidebarIcon::SignOut => {
+            // Crisp doorway bracket + exit arrow
+            let x0 = c.x - 7.5;
+            let x1 = c.x - 1.5;
+            let y0 = c.y - 7.0;
+            let y1 = c.y + 7.0;
+            p.line_segment([egui::pos2(x1, y0), egui::pos2(x0, y0)], stroke);
+            p.line_segment([egui::pos2(x0, y0), egui::pos2(x0, y1)], stroke);
+            p.line_segment([egui::pos2(x0, y1), egui::pos2(x1, y1)], stroke);
+            p.line_segment([c + egui::vec2(-2.0, 0.0), c + egui::vec2(7.5, 0.0)], stroke);
+            p.line_segment([c + egui::vec2(3.8, -3.6), c + egui::vec2(7.5, 0.0)], stroke);
+            p.line_segment([c + egui::vec2(3.8, 3.6), c + egui::vec2(7.5, 0.0)], stroke);
+        }
+    }
+
+    resp.on_hover_text(tooltip)
+}
+
 pub struct RustsecGuiApp {
     rt: tokio::runtime::Runtime,
+    egui_ctx: egui::Context,
     shared: Arc<Mutex<SharedStreamState>>,
     tab: ActiveTab,
     settings_tab: SettingsSubTab,
@@ -130,6 +223,7 @@ pub struct RustsecGuiApp {
     search_query: String,
     connect_addr: String,
     mode: StreamMode,
+    codec_pref: CodecPreference,
     lan_hosts: Arc<Mutex<Vec<DiscoveredLanHost>>>,
     wan_hosts: Arc<Mutex<Vec<HostRecord>>>,
     // Runtime channels
@@ -217,6 +311,7 @@ impl RustsecGuiApp {
 
         let app = Self {
             rt,
+            egui_ctx: cc.egui_ctx.clone(),
             shared,
             tab: ActiveTab::Computers,
             settings_tab: SettingsSubTab::Client,
@@ -240,6 +335,7 @@ impl RustsecGuiApp {
             search_query: String::new(),
             connect_addr: String::new(),
             mode: StreamMode::GameLan,
+            codec_pref: CodecPreference::Auto,
             lan_hosts,
             wan_hosts,
             host_stop_tx: None,
@@ -480,11 +576,25 @@ impl RustsecGuiApp {
         self.client_input_tx = Some(in_tx);
         let secret = self.shared_secret.clone();
         let mode = self.mode;
+        let codec_pref = self.codec_pref;
         let shared = Arc::clone(&self.shared);
+        let ctx_cb = self.egui_ctx.clone();
+        let on_frame: Option<Arc<dyn Fn() + Send + Sync>> =
+            Some(Arc::new(move || ctx_cb.request_repaint()));
         self.tab = ActiveTab::StreamView;
 
         self.rt.spawn(async move {
-            if let Err(e) = run_client_session(addr, secret, mode, shared.clone(), in_rx).await {
+            if let Err(e) = run_client_session(
+                addr,
+                secret,
+                mode,
+                codec_pref,
+                shared.clone(),
+                in_rx,
+                on_frame,
+            )
+            .await
+            {
                 shared.lock().unwrap().log(format!("Connect error: {e}"));
                 shared.lock().unwrap().client_running = false;
             }
@@ -504,12 +614,25 @@ impl RustsecGuiApp {
         self.client_input_tx = Some(in_tx);
         let secret = self.shared_secret.clone();
         let mode = self.mode;
+        let codec_pref = self.codec_pref;
         let shared = Arc::clone(&self.shared);
+        let ctx_cb = self.egui_ctx.clone();
+        let on_frame: Option<Arc<dyn Fn() + Send + Sync>> =
+            Some(Arc::new(move || ctx_cb.request_repaint()));
         self.tab = ActiveTab::StreamView;
 
         self.rt.spawn(async move {
-            if let Err(e) =
-                run_client_session_wan(sig_url, host_id, secret, mode, shared.clone(), in_rx).await
+            if let Err(e) = run_client_session_wan(
+                sig_url,
+                host_id,
+                secret,
+                mode,
+                codec_pref,
+                shared.clone(),
+                in_rx,
+                on_frame,
+            )
+            .await
             {
                 shared.lock().unwrap().log(format!("WAN Connect error: {e}"));
                 shared.lock().unwrap().client_running = false;
@@ -683,8 +806,10 @@ impl eframe::App for RustsecGuiApp {
             )
         };
 
+        // Event-driven repaint: decoder thread wakes egui immediately on every new video frame!
+        // Gentle 50ms fallback updates HUD/input cleanly without spinning Intel UHD 620 at 1000 Hz!
         if host_running || client_running {
-            ctx.request_repaint_after(Duration::from_millis(if client_running { 1 } else { 250 }));
+            ctx.request_repaint_after(Duration::from_millis(if client_running { 50 } else { 300 }));
         }
 
         // Sync Parsec-style Immersive Mode low-level Windows keyboard hook
@@ -768,62 +893,42 @@ impl eframe::App for RustsecGuiApp {
                         ui.add_space(28.0);
 
                         let comp_active = self.tab == ActiveTab::Computers;
-                        let comp_btn = egui::Button::new(
-                            egui::RichText::new("PC")
-                                .strong()
-                                .size(13.0)
-                                .color(egui::Color32::WHITE),
+                        if sidebar_icon_button(
+                            ui,
+                            SidebarIcon::Computers,
+                            comp_active,
+                            false,
+                            "Computers",
                         )
-                        .fill(if comp_active {
-                            egui::Color32::from_rgb(0x02, 0x84, 0xC7)
-                        } else {
-                            egui::Color32::from_rgb(0x1E, 0x22, 0x2B)
-                        })
-                        .corner_radius(22.0);
-                        if ui
-                            .add_sized([44.0, 44.0], comp_btn)
-                            .on_hover_text("Computers")
-                            .clicked()
+                        .clicked()
                         {
                             self.tab = ActiveTab::Computers;
                         }
                         ui.add_space(12.0);
 
                         let set_active = self.tab == ActiveTab::Settings;
-                        let set_btn = egui::Button::new(
-                            egui::RichText::new("Set")
-                                .strong()
-                                .size(13.0)
-                                .color(egui::Color32::WHITE),
+                        if sidebar_icon_button(
+                            ui,
+                            SidebarIcon::Settings,
+                            set_active,
+                            false,
+                            "Settings & Diagnostics",
                         )
-                        .fill(if set_active {
-                            egui::Color32::from_rgb(0x02, 0x84, 0xC7)
-                        } else {
-                            egui::Color32::from_rgb(0x1E, 0x22, 0x2B)
-                        })
-                        .corner_radius(22.0);
-                        if ui
-                            .add_sized([44.0, 44.0], set_btn)
-                            .on_hover_text("Settings & Diagnostics")
-                            .clicked()
+                        .clicked()
                         {
                             self.tab = ActiveTab::Settings;
                         }
 
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
                             ui.add_space(8.0);
-                            let out_btn = egui::Button::new(
-                                egui::RichText::new("Out")
-                                    .strong()
-                                    .size(12.0)
-                                    .color(egui::Color32::from_rgb(0xF8, 0x71, 0x71)),
+                            if sidebar_icon_button(
+                                ui,
+                                SidebarIcon::SignOut,
+                                false,
+                                true,
+                                "Sign Out",
                             )
-                            .fill(egui::Color32::from_rgb(0x23, 0x18, 0x1C))
-                            .corner_radius(20.0);
-                            if ui
-                                .add_sized([44.0, 40.0], out_btn)
-                                .on_hover_text("Sign Out")
-                                .clicked()
+                            .clicked()
                             {
                                 self.perform_sign_out();
                             }
@@ -1051,7 +1156,11 @@ impl eframe::App for RustsecGuiApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(16.0, 16.0);
 
-                                    // Card 1: THIS COMPUTER (Parsec-style first card!)
+                                    // Uniform Parsec-style Computer Card renderer (strictly vertical inside each card -> zero staircase!)
+                                    let card_w = 196.0;
+                                    let card_h = 204.0;
+
+                                    // Card 1: THIS COMPUTER
                                     if q.is_empty() || self.host_name.to_lowercase().contains(&q) {
                                         egui::Frame::new()
                                             .fill(egui::Color32::from_rgb(0x23, 0x27, 0x31))
@@ -1059,208 +1168,241 @@ impl eframe::App for RustsecGuiApp {
                                                 1.0_f32,
                                                 egui::Color32::from_rgb(0x33, 0x3A, 0x48),
                                             ))
-                                            .corner_radius(6.0)
+                                            .corner_radius(8.0)
                                             .inner_margin(14.0)
                                             .show(ui, |ui| {
-                                                ui.set_width(182.0);
-                                                ui.set_min_height(198.0);
-                                                ui.vertical_centered(|ui| {
-                                                    ui.add_space(10.0);
-                                                    if let Some(logo) = &self.logo_texture {
-                                                        ui.image(egui::load::SizedTexture::new(
-                                                            logo.id(),
-                                                            egui::vec2(54.0, 54.0),
-                                                        ));
-                                                    }
-                                                    ui.add_space(16.0);
-                                                });
-                                                ui.label(
-                                                    egui::RichText::new(self.host_name.to_uppercase())
-                                                        .strong()
-                                                        .size(13.0)
-                                                        .color(egui::Color32::WHITE),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(if host_running {
-                                                        "This Computer · Hosting"
-                                                    } else {
-                                                        "This Computer · Paused"
-                                                    })
-                                                    .small()
-                                                    .color(if host_running {
-                                                        egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
-                                                    } else {
-                                                        egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
-                                                    }),
-                                                );
-                                                ui.add_space(12.0);
-                                                let btn_lbl = if host_running {
-                                                    "Host Ready"
-                                                } else {
-                                                    "Enable Hosting"
-                                                };
-                                                if ui
-                                                    .add_sized(
-                                                        [182.0, 34.0],
-                                                        egui::Button::new(
-                                                            egui::RichText::new(btn_lbl)
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(card_w, card_h),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.vertical_centered(|ui| {
+                                                            ui.add_space(12.0);
+                                                            if let Some(logo) = &self.logo_texture {
+                                                                ui.image(egui::load::SizedTexture::new(
+                                                                    logo.id(),
+                                                                    egui::vec2(54.0, 54.0),
+                                                                ));
+                                                            }
+                                                        });
+                                                        ui.add_space(20.0);
+                                                        ui.label(
+                                                            egui::RichText::new(self.host_name.to_uppercase())
                                                                 .strong()
+                                                                .size(13.5)
                                                                 .color(egui::Color32::WHITE),
-                                                        )
-                                                        .fill(egui::Color32::from_rgb(0x02, 0x84, 0xC7)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    if host_running {
-                                                        self.tab = ActiveTab::Settings;
-                                                        self.settings_tab = SettingsSubTab::Host;
-                                                    } else {
-                                                        self.auto_host_enabled = true;
-                                                        self.start_hosting();
-                                                    }
-                                                }
+                                                        );
+                                                        ui.add_space(2.0);
+                                                        ui.label(
+                                                            egui::RichText::new(if host_running {
+                                                                "This Computer · Hosting"
+                                                            } else {
+                                                                "This Computer · Paused"
+                                                            })
+                                                            .small()
+                                                            .color(if host_running {
+                                                                egui::Color32::from_rgb(0x4A, 0xDE, 0x80)
+                                                            } else {
+                                                                egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)
+                                                            }),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::bottom_up(egui::Align::Center),
+                                                            |ui| {
+                                                                let btn_lbl = if host_running {
+                                                                    "Host Ready"
+                                                                } else {
+                                                                    "Enable Hosting"
+                                                                };
+                                                                if ui
+                                                                    .add_sized(
+                                                                        [card_w, 34.0],
+                                                                        egui::Button::new(
+                                                                            egui::RichText::new(btn_lbl)
+                                                                                .strong()
+                                                                                .color(egui::Color32::WHITE),
+                                                                        )
+                                                                        .fill(egui::Color32::from_rgb(0x02, 0x84, 0xC7)),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    if host_running {
+                                                                        self.tab = ActiveTab::Settings;
+                                                                        self.settings_tab = SettingsSubTab::Host;
+                                                                    } else {
+                                                                        self.auto_host_enabled = true;
+                                                                        self.start_hosting();
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    },
+                                                );
                                             });
                                     }
 
-                                    // Track shown peer_ids so LAN + WAN never duplicate the same PC
+                                    // Deduplicate by both peer_id AND display_name so LAN + WAN + ghost entries NEVER duplicate!
                                     let mut shown_peers: Vec<String> = vec![my_peer_id.clone()];
+                                    let mut shown_names: Vec<String> =
+                                        vec![self.host_name.to_lowercase()];
                                     let mut pending_direct: Option<SocketAddr> = None;
                                     let mut pending_wan: Option<String> = None;
 
                                     // LAN Discovered Computers (<1ms!)
                                     for h in &lan_list {
-                                        if shown_peers.contains(&h.beacon.peer_id) {
-                                            continue;
-                                        }
-                                        if !q.is_empty()
-                                            && !h.beacon.display_name.to_lowercase().contains(&q)
+                                        let lname = h.beacon.display_name.to_lowercase();
+                                        if shown_peers.contains(&h.beacon.peer_id)
+                                            || shown_names.contains(&lname)
                                         {
                                             continue;
                                         }
+                                        if !q.is_empty() && !lname.contains(&q) {
+                                            continue;
+                                        }
                                         shown_peers.push(h.beacon.peer_id.clone());
+                                        shown_names.push(lname);
                                         egui::Frame::new()
                                             .fill(egui::Color32::from_rgb(0x1E, 0x22, 0x2B))
                                             .stroke(egui::Stroke::new(
                                                 1.0_f32,
                                                 egui::Color32::from_rgb(0x2F, 0x36, 0x45),
                                             ))
-                                            .corner_radius(6.0)
+                                            .corner_radius(8.0)
                                             .inner_margin(14.0)
                                             .show(ui, |ui| {
-                                                ui.set_width(182.0);
-                                                ui.set_min_height(198.0);
-                                                ui.vertical_centered(|ui| {
-                                                    ui.add_space(10.0);
-                                                    if let Some(logo) = &self.logo_texture {
-                                                        ui.image(egui::load::SizedTexture::new(
-                                                            logo.id(),
-                                                            egui::vec2(54.0, 54.0),
-                                                        ));
-                                                    }
-                                                    ui.add_space(16.0);
-                                                });
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        h.beacon.display_name.to_uppercase(),
-                                                    )
-                                                    .strong()
-                                                    .size(13.0)
-                                                    .color(egui::Color32::WHITE),
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(card_w, card_h),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.vertical_centered(|ui| {
+                                                            ui.add_space(12.0);
+                                                            if let Some(logo) = &self.logo_texture {
+                                                                ui.image(egui::load::SizedTexture::new(
+                                                                    logo.id(),
+                                                                    egui::vec2(54.0, 54.0),
+                                                                ));
+                                                            }
+                                                        });
+                                                        ui.add_space(20.0);
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                h.beacon.display_name.to_uppercase(),
+                                                            )
+                                                            .strong()
+                                                            .size(13.5)
+                                                            .color(egui::Color32::WHITE),
+                                                        );
+                                                        ui.add_space(2.0);
+                                                        ui.label(
+                                                            egui::RichText::new("Your Computer · Direct LAN")
+                                                                .small()
+                                                                .color(egui::Color32::from_rgb(0x38, 0xBD, 0xF8)),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::bottom_up(egui::Align::Center),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add_sized(
+                                                                        [card_w, 34.0],
+                                                                        egui::Button::new(
+                                                                            egui::RichText::new("Connect")
+                                                                                .strong()
+                                                                                .color(egui::Color32::WHITE),
+                                                                        )
+                                                                        .fill(egui::Color32::from_rgb(0x23, 0x28, 0x33))
+                                                                        .stroke(egui::Stroke::new(
+                                                                            1.0_f32,
+                                                                            egui::Color32::from_rgb(0x94, 0xA3, 0xB8),
+                                                                        )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pending_direct = Some(h.lan_addr);
+                                                                }
+                                                            },
+                                                        );
+                                                    },
                                                 );
-                                                ui.label(
-                                                    egui::RichText::new("Your Computer · Direct LAN")
-                                                        .small()
-                                                        .color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)),
-                                                );
-                                                ui.add_space(12.0);
-                                                if ui
-                                                    .add_sized(
-                                                        [182.0, 34.0],
-                                                        egui::Button::new(
-                                                            egui::RichText::new("Connect")
-                                                                .strong()
-                                                                .color(egui::Color32::WHITE),
-                                                        )
-                                                        .fill(egui::Color32::from_rgb(0x23, 0x28, 0x33))
-                                                        .stroke(egui::Stroke::new(
-                                                            1.0_f32,
-                                                            egui::Color32::from_rgb(0x94, 0xA3, 0xB8),
-                                                        )),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    pending_direct = Some(h.lan_addr);
-                                                }
                                             });
                                     }
 
                                     // WAN Discovered Computers (Zero-VPN Cloud Auto-Pairing!)
                                     for h in &wan_list {
-                                        if shown_peers.contains(&h.peer_id) {
-                                            continue;
-                                        }
-                                        if !q.is_empty()
-                                            && !h.display_name.to_lowercase().contains(&q)
+                                        let lname = h.display_name.to_lowercase();
+                                        if shown_peers.contains(&h.peer_id)
+                                            || shown_names.contains(&lname)
                                         {
                                             continue;
                                         }
+                                        if !q.is_empty() && !lname.contains(&q) {
+                                            continue;
+                                        }
                                         shown_peers.push(h.peer_id.clone());
+                                        shown_names.push(lname);
                                         egui::Frame::new()
                                             .fill(egui::Color32::from_rgb(0x1E, 0x22, 0x2B))
                                             .stroke(egui::Stroke::new(
                                                 1.0_f32,
                                                 egui::Color32::from_rgb(0x2F, 0x36, 0x45),
                                             ))
-                                            .corner_radius(6.0)
+                                            .corner_radius(8.0)
                                             .inner_margin(14.0)
                                             .show(ui, |ui| {
-                                                ui.set_width(182.0);
-                                                ui.set_min_height(198.0);
-                                                ui.vertical_centered(|ui| {
-                                                    ui.add_space(10.0);
-                                                    if let Some(logo) = &self.logo_texture {
-                                                        ui.image(egui::load::SizedTexture::new(
-                                                            logo.id(),
-                                                            egui::vec2(54.0, 54.0),
-                                                        ));
-                                                    }
-                                                    ui.add_space(16.0);
-                                                });
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        h.display_name.to_uppercase(),
-                                                    )
-                                                    .strong()
-                                                    .size(13.0)
-                                                    .color(egui::Color32::WHITE),
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(card_w, card_h),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.vertical_centered(|ui| {
+                                                            ui.add_space(12.0);
+                                                            if let Some(logo) = &self.logo_texture {
+                                                                ui.image(egui::load::SizedTexture::new(
+                                                                    logo.id(),
+                                                                    egui::vec2(54.0, 54.0),
+                                                                ));
+                                                            }
+                                                        });
+                                                        ui.add_space(20.0);
+                                                        ui.label(
+                                                            egui::RichText::new(
+                                                                h.display_name.to_uppercase(),
+                                                            )
+                                                            .strong()
+                                                            .size(13.5)
+                                                            .color(egui::Color32::WHITE),
+                                                        );
+                                                        ui.add_space(2.0);
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "Your Computer · WAN ({:?})",
+                                                                h.nat_type
+                                                            ))
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)),
+                                                        );
+                                                        ui.with_layout(
+                                                            egui::Layout::bottom_up(egui::Align::Center),
+                                                            |ui| {
+                                                                if ui
+                                                                    .add_sized(
+                                                                        [card_w, 34.0],
+                                                                        egui::Button::new(
+                                                                            egui::RichText::new("Connect")
+                                                                                .strong()
+                                                                                .color(egui::Color32::WHITE),
+                                                                        )
+                                                                        .fill(egui::Color32::from_rgb(0x23, 0x28, 0x33))
+                                                                        .stroke(egui::Stroke::new(
+                                                                            1.0_f32,
+                                                                            egui::Color32::from_rgb(0x94, 0xA3, 0xB8),
+                                                                        )),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    pending_wan = Some(h.peer_id.clone());
+                                                                }
+                                                            },
+                                                        );
+                                                    },
                                                 );
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "Your Computer · WAN ({:?})",
-                                                        h.nat_type
-                                                    ))
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)),
-                                                );
-                                                ui.add_space(12.0);
-                                                if ui
-                                                    .add_sized(
-                                                        [182.0, 34.0],
-                                                        egui::Button::new(
-                                                            egui::RichText::new("Connect")
-                                                                .strong()
-                                                                .color(egui::Color32::WHITE),
-                                                        )
-                                                        .fill(egui::Color32::from_rgb(0x23, 0x28, 0x33))
-                                                        .stroke(egui::Stroke::new(
-                                                            1.0_f32,
-                                                            egui::Color32::from_rgb(0x94, 0xA3, 0xB8),
-                                                        )),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    pending_wan = Some(h.peer_id.clone());
-                                                }
                                             });
                                     }
 
@@ -1360,6 +1502,17 @@ impl eframe::App for RustsecGuiApp {
                                         ui.selectable_value(&mut self.mode, StreamMode::GameLan, "Game LAN 120Hz");
                                         ui.selectable_value(&mut self.mode, StreamMode::GameWan, "Game WAN");
                                         ui.selectable_value(&mut self.mode, StreamMode::Work444, "Work 4:4:4");
+                                    });
+                                    ui.end_row();
+
+                                    ui.vertical(|ui| {
+                                        ui.label(egui::RichText::new("Hardware Decoder Codec").strong().color(egui::Color32::WHITE));
+                                        ui.label(egui::RichText::new("Auto picks H.264 QuickSync DXVA on Intel laptops (~1.5ms) & HEVC on RTX/GTX GPUs.").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(&mut self.codec_pref, CodecPreference::Auto, "Auto (Recommended)");
+                                        ui.selectable_value(&mut self.codec_pref, CodecPreference::H264, "H.264 (Fastest Intel)");
+                                        ui.selectable_value(&mut self.codec_pref, CodecPreference::Hevc, "HEVC");
                                     });
                                     ui.end_row();
 
