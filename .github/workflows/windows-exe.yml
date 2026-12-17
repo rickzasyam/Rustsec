@@ -39,12 +39,13 @@ jobs:
           $verCode = [regex]::Match($src, 'CURRENT_VERSION_CODE:\s*u32\s*=\s*(\d+)').Groups[1].Value
           $verName = [regex]::Match($src, 'CURRENT_VERSION_NAME:\s*&str\s*=\s*"([^"]+)"').Groups[1].Value
           $notes = (git log -1 --pretty=%s)
-          @{
+          $json = @{
             versionCode = [int]$verCode
             versionName = $verName
             exeUrl = "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/rustsec.exe"
             notes = $notes
-          } | ConvertTo-Json | Set-Content -Path version-win.json -Encoding UTF8
+          } | ConvertTo-Json
+          [System.IO.File]::WriteAllText("$PWD\version-win.json", $json, (New-Object System.Text.UTF8Encoding $false))
           Get-Content version-win.json
 
       - name: Publish rustsec.exe & version-win.json to GitHub Release (windows-latest)

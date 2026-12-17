@@ -63,6 +63,7 @@ class MainActivity : AppCompatActivity() {
     private var updateBannerBox: LinearLayout? = null
     private var updateStatusLabel: TextView? = null
     private var updateActionBtn: Button? = null
+    @Volatile private var resolvedSignalingUrl: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -205,17 +206,17 @@ class MainActivity : AppCompatActivity() {
 
         val userEdit = cleanInput("Username (e.g. Rickzasyam)", prefs.getString("last_user", "Rickzasyam") ?: "Rickzasyam")
         val passEdit = cleanInput("Password / Pair PIN", "", password = true)
-        val serverEdit = cleanInput(
-            "WAN Signaling Server (optional, e.g. ws://...)",
-            prefs.getString("signaling_url", "") ?: ""
-        )
 
         card.addView(fieldLabel("Username"))
         card.addView(userEdit)
         card.addView(fieldLabel("Password"))
         card.addView(passEdit)
-        card.addView(fieldLabel("WAN Server (Optional — leave blank for LAN)"))
-        card.addView(serverEdit)
+        card.addView(TextView(this).apply {
+            text = "LAN & WAN Signaling configured automatically — just sign in like Parsec."
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#64748B"))
+            setPadding(0, dp(2), 0, dp(6))
+        })
 
         val signInBtn = Button(this).apply {
             text = "Sign In"
@@ -243,7 +244,6 @@ class MainActivity : AppCompatActivity() {
                     .putString("account_user", u)
                     .putString("last_user", u)
                     .putString("account_secret", derived)
-                    .putString("signaling_url", serverEdit.text.toString().trim())
                     .apply()
                 activeTab = 0
                 renderCurrentScreen()
@@ -465,12 +465,33 @@ class MainActivity : AppCompatActivity() {
         return col
     }
 
+    private fun resolveEffectiveSignalingUrl(): String {
+        val custom = prefs.getString("signaling_url", "")?.trim() ?: ""
+        // If user entered a permanent self-hosted custom URL (not an ephemeral trycloudflare tunnel), respect it.
+        if (custom.isNotEmpty() && !custom.contains(".trycloudflare.com", ignoreCase = true)) {
+            resolvedSignalingUrl = custom
+            return custom
+        }
+        // Otherwise auto-fetch the live Zero-Config Rustsec signaling server URL!
+        val autoUrl = AppUpdater.fetchAutoSignalingUrl()
+        if (!autoUrl.isNullOrBlank()) {
+            if (resolvedSignalingUrl != autoUrl) {
+                AppLog.info("Auto-Signaling ready: $autoUrl")
+            }
+            resolvedSignalingUrl = autoUrl
+            return autoUrl
+        }
+        // Offline / fallback to cached URL if GitHub is momentarily unreachable
+        val fallback = resolvedSignalingUrl.ifEmpty { custom }
+        return fallback
+    }
+
     private fun refreshComputers() {
         statusHintView?.text = "Scanning LAN (<1ms) & WAN..."
-        val sigUrl = prefs.getString("signaling_url", "")?.trim() ?: ""
         val secret = prefs.getString("account_secret", "") ?: ""
 
         Thread {
+            val sigUrl = resolveEffectiveSignalingUrl()
             val discovered = mutableListOf<DiscoveredComputer>()
 
             // 1. Auto-discover LAN PCs (<1ms)
@@ -627,8 +648,11 @@ class MainActivity : AppCompatActivity() {
         val mode = prefs.getInt("stream_mode", 1)
         val intent = Intent(this, StreamActivity::class.java).apply {
             if (pc.isWan) {
+                val activeSig = resolvedSignalingUrl.ifEmpty {
+                    prefs.getString("signaling_url", "")?.trim() ?: ""
+                }
                 putExtra("connect_type", "wan")
-                putExtra("signaling_url", prefs.getString("signaling_url", "") ?: "")
+                putExtra("signaling_url", activeSig)
                 putExtra("host_id", pc.peerId)
             } else {
                 putExtra("connect_type", "direct")
@@ -687,9 +711,19 @@ class MainActivity : AppCompatActivity() {
         val ipEdit = cleanInput("192.168.2.200:47960", prefs.getString("manual_ip", "192.168.2.200:47960") ?: "192.168.2.200:47960")
         netCard.addView(ipEdit)
 
-        netCard.addView(fieldLabel("WAN Signaling Server URL (Optional)"))
-        val sigEdit = cleanInput("ws://your-jakarta-vps:8443", prefs.getString("signaling_url", "") ?: "")
+        netCard.addView(fieldLabel("Custom Signaling Server (Optional — leave blank for Auto)"))
+        val savedSig = prefs.getString("signaling_url", "")?.trim() ?: ""
+        val displayCustomSig = if (savedSig.contains(".trycloudflare.com", ignoreCase = true)) "" else savedSig
+        val sigEdit = cleanInput("Auto (Zero-Config Parsec Mode)", displayCustomSig)
         netCard.addView(sigEdit)
+        if (resolvedSignalingUrl.isNotEmpty()) {
+            netCard.addView(TextView(this).apply {
+                text = "Active WAN Signaling: $resolvedSignalingUrl"
+                textSize = 11f
+                setTextColor(Color.parseColor("#38BDF8"))
+                setPadding(0, 0, 0, dp(8))
+            })
+        }
 
         val saveBtn = Button(this).apply {
             text = "Save Settings"

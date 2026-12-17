@@ -242,6 +242,29 @@ pub async fn fetch_wan_hosts(signaling_url: &str, account_token: &str) -> Result
     }
 }
 
+/// Generates a stable, per-machine peer ID based on the OS computer hostname + UDP port.
+/// Prevents collisions when two PCs share the same display name under one account.
+pub fn machine_peer_id(port: u16) -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "rustsec-pc".into());
+    let slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    let id_part = if trimmed.is_empty() { "pc" } else { trimmed };
+    format!("host-{id_part}-{port}")
+}
+
 /// Runs a Host session bound to `port`, advertising on LAN (<1ms) and optionally registering on Signaling Server.
 /// Spawns dedicated OS threads for:
 /// 1) Zero-Copy D3D11 DXGI + GPU BGRA->NV12 + Hardware NVENC MFT
@@ -256,12 +279,30 @@ pub async fn run_host_service(
     mut stop_rx: mpsc::Receiver<()>,
 ) -> Result<()> {
     let gpu = probe_gpu_and_nvenc()?;
-    let sock = Arc::new(rustsec_net::bind_streaming_udp(&format!("0.0.0.0:{port}"))?);
+    let sock = {
+        let mut last_err = None;
+        let mut bound = None;
+        for attempt in 0..8 {
+            match rustsec_net::bind_streaming_udp(&format!("0.0.0.0:{port}")) {
+                Ok(s) => {
+                    bound = Some(Arc::new(s));
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 7 {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                    }
+                }
+            }
+        }
+        bound.ok_or_else(|| last_err.unwrap_or_else(|| anyhow!("failed to bind UDP :{port}")))?
+    };
     let actual_port = sock.local_addr()?.port();
     let lan_ip = detect_local_lan_ipv4();
     let stun = probe_nat(&sock).await;
     let my_candidates = build_candidates(lan_ip, actual_port, &stun);
-    let peer_id = format!("host-{}", actual_port);
+    let peer_id = machine_peer_id(actual_port);
 
     {
         let mut st = shared.lock().unwrap();
@@ -302,87 +343,94 @@ pub async fn run_host_service(
         let cands = my_candidates.clone();
         let nat = stun.nat_type;
         sig_task = Some(tokio::spawn(async move {
-            match SignalingClient::connect(&url).await {
-                Ok(mut client) => {
-                    let _ = client
-                        .send(&ClientToSignal::Authenticate {
-                            account_token: secret_sig,
-                            peer_id: pid_sig.clone(),
-                            display_name: name_sig.clone(),
-                            is_host: true,
-                        })
-                        .await;
-                    let mut relay_addr = None;
-                    if let Ok(SignalToClient::Authenticated {
-                        relay_addr: r, ..
-                    }) = client.recv().await
-                    {
-                        relay_addr = r;
-                    }
-                    let _ = client
-                        .send(&ClientToSignal::PublishHost {
-                            record: HostRecord {
-                                peer_id: pid_sig,
-                                display_name: name_sig,
-                                os: "Windows".into(),
-                                online: true,
-                                nat_type: nat,
-                                capabilities: caps,
-                                candidates: cands.clone(),
-                            },
-                        })
-                        .await;
-                    shared_sig
-                        .lock()
-                        .unwrap()
-                        .log(format!("Registered with WAN Signaling Server: {url}"));
+            let mut logged_offline = false;
+            loop {
+                match SignalingClient::connect(&url).await {
+                    Ok(mut client) => {
+                        logged_offline = false;
+                        let _ = client
+                            .send(&ClientToSignal::Authenticate {
+                                account_token: secret_sig.clone(),
+                                peer_id: pid_sig.clone(),
+                                display_name: name_sig.clone(),
+                                is_host: true,
+                            })
+                            .await;
+                        let mut relay_addr = None;
+                        if let Ok(SignalToClient::Authenticated {
+                            relay_addr: r, ..
+                        }) = client.recv().await
+                        {
+                            relay_addr = r;
+                        }
+                        let _ = client
+                            .send(&ClientToSignal::PublishHost {
+                                record: HostRecord {
+                                    peer_id: pid_sig.clone(),
+                                    display_name: name_sig.clone(),
+                                    os: "Windows".into(),
+                                    online: true,
+                                    nat_type: nat,
+                                    capabilities: caps.clone(),
+                                    candidates: cands.clone(),
+                                },
+                            })
+                            .await;
+                        shared_sig
+                            .lock()
+                            .unwrap()
+                            .log(format!("Registered with WAN Signaling Server: {url}"));
 
-                    let mut hb = tokio::time::interval(Duration::from_secs(25));
-                    loop {
-                        tokio::select! {
-                            _ = hb.tick() => {
-                                if client.send(&ClientToSignal::Heartbeat).await.is_err() {
-                                    shared_sig.lock().unwrap().log("Signaling heartbeat failed (disconnected).");
-                                    break;
+                        let mut hb = tokio::time::interval(Duration::from_secs(25));
+                        loop {
+                            tokio::select! {
+                                _ = hb.tick() => {
+                                    if client.send(&ClientToSignal::Heartbeat).await.is_err() {
+                                        shared_sig.lock().unwrap().log("Signaling heartbeat lost — reconnecting in 5s...");
+                                        break;
+                                    }
                                 }
-                            }
-                            res = client.recv() => {
-                                let Ok(msg) = res else {
-                                    shared_sig.lock().unwrap().log("Signaling websocket closed.");
-                                    break;
-                                };
-                                if let SignalToClient::IncomingSession {
-                                    session_id,
-                                    client_peer_id,
-                                    client_name,
-                                    client_candidates,
-                                    ..
-                                } = msg
-                                {
-                                    shared_sig.lock().unwrap().log(format!(
-                                        "Incoming WAN session #{session_id} from '{client_name}' ({client_peer_id}) — starting UDP hole-punch..."
-                                    ));
-                                    let _ = client
-                                        .send(&ClientToSignal::AcceptSession {
-                                            session_id,
-                                            target_client_id: client_peer_id,
-                                            host_nat: nat,
-                                            host_candidates: cands.clone(),
-                                        })
-                                        .await;
-                                    let _ = wan_punch_tx
-                                        .try_send((session_id, client_candidates, relay_addr));
+                                res = client.recv() => {
+                                    let Ok(msg) = res else {
+                                        shared_sig.lock().unwrap().log("Signaling websocket closed — reconnecting in 5s...");
+                                        break;
+                                    };
+                                    if let SignalToClient::IncomingSession {
+                                        session_id,
+                                        client_peer_id,
+                                        client_name,
+                                        client_candidates,
+                                        ..
+                                    } = msg
+                                    {
+                                        shared_sig.lock().unwrap().log(format!(
+                                            "Incoming WAN session #{session_id} from '{client_name}' ({client_peer_id}) — starting UDP hole-punch..."
+                                        ));
+                                        let _ = client
+                                            .send(&ClientToSignal::AcceptSession {
+                                                session_id,
+                                                target_client_id: client_peer_id,
+                                                host_nat: nat,
+                                                host_candidates: cands.clone(),
+                                            })
+                                            .await;
+                                        let _ = wan_punch_tx
+                                            .try_send((session_id, client_candidates, relay_addr));
+                                    }
                                 }
                             }
                         }
                     }
+                    Err(e) => {
+                        if !logged_offline {
+                            shared_sig.lock().unwrap().log(format!(
+                                "Signaling offline ({e}); LAN mode still active — retrying every 5s..."
+                            ));
+                            logged_offline = true;
+                        }
+                    }
                 }
-                Err(e) => {
-                    shared_sig
-                        .lock()
-                        .unwrap()
-                        .log(format!("Signaling offline ({e}); LAN mode still active."));
-                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         }));
     }

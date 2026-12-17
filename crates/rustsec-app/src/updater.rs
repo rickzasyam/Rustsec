@@ -2,13 +2,21 @@ use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 
-pub const CURRENT_VERSION_CODE: u32 = 10;
-pub const CURRENT_VERSION_NAME: &str = "0.2.10";
+pub const CURRENT_VERSION_CODE: u32 = 11;
+pub const CURRENT_VERSION_NAME: &str = "0.2.11";
 
 const VERSION_JSON_URL: &str =
     "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/version-win.json";
+const SIGNAL_JSON_URL: &str =
+    "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/signal.json";
 const DEFAULT_EXE_URL: &str =
     "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/rustsec.exe";
+
+#[derive(Debug, Clone, Deserialize)]
+struct AutoSignalConfig {
+    #[serde(rename = "signalingUrl")]
+    signaling_url: String,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WinUpdateInfo {
@@ -207,6 +215,11 @@ fn winhttp_get(_url: &str, _on_chunk: impl FnMut(&[u8], u64, u64)) -> Result<()>
     Err(anyhow!("Windows self-updater requires Windows"))
 }
 
+/// Strips optional UTF-8 BOM (`0xEF 0xBB 0xBF`) written by PowerShell 5.1 before JSON parsing.
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
 /// Checks GitHub Release `windows-latest/version-win.json` for a newer `rustsec.exe`.
 pub fn check_for_update() -> Result<Option<WinUpdateInfo>> {
     let ts = std::time::SystemTime::now()
@@ -218,12 +231,46 @@ pub fn check_for_update() -> Result<Option<WinUpdateInfo>> {
     winhttp_get(&url, |chunk, _, _| {
         body.extend_from_slice(chunk);
     })?;
-    let info: WinUpdateInfo = serde_json::from_slice(&body)?;
+    let clean = strip_utf8_bom(&body);
+    let info: WinUpdateInfo = serde_json::from_slice(clean)?;
     if info.version_code > CURRENT_VERSION_CODE {
         Ok(Some(info))
     } else {
         Ok(None)
     }
+}
+
+/// Automatically resolves the zero-config Rustsec Signaling URL (Parsec-style: no manual URL typing!).
+/// Prefers local `ws://127.0.0.1:8443` if `rustsec-signaling.exe` is running on this PC,
+/// otherwise fetches the active `wss://` endpoint from `signal.json`.
+pub fn resolve_auto_signaling_url() -> Option<String> {
+    // 1. Fast 80ms check: if local rustsec-signaling daemon runs on this PC, connect over 0.1ms localhost!
+    if let Ok(addr) = "127.0.0.1:8443".parse() {
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80)).is_ok()
+        {
+            return Some("ws://127.0.0.1:8443".to_string());
+        }
+    }
+    // 2. Otherwise auto-fetch live wss:// signaling URL from GitHub Release bootstrap config!
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let url = format!("{SIGNAL_JSON_URL}?t={ts}");
+    let mut body = Vec::new();
+    if winhttp_get(&url, |chunk, _, _| {
+        body.extend_from_slice(chunk);
+    })
+    .is_ok()
+    {
+        if let Ok(cfg) = serde_json::from_slice::<AutoSignalConfig>(strip_utf8_bom(&body)) {
+            let trimmed = cfg.signaling_url.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Downloads the latest `rustsec.exe` beside the running binary, atomically swaps it via rename

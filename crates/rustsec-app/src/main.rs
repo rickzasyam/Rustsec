@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod bench;
 mod diag;
 mod engine;
@@ -51,6 +53,16 @@ enum Commands {
 }
 
 fn main() -> Result<()> {
+    // Attach parent console ONLY when invoked with CLI subcommands (diag/bench/host/connect)
+    // so double-clicking rustsec.exe opens cleanly with ZERO ugly black CMD window!
+    #[cfg(windows)]
+    if std::env::args().len() > 1 {
+        unsafe {
+            let _ = windows::Win32::System::Console::AttachConsole(
+                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
     updater::cleanup_old_binary();
     tracing_subscriber::fmt()
         .with_env_filter(

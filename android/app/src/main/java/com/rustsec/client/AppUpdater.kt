@@ -31,6 +31,33 @@ object AppUpdater {
         "https://github.com/rickzasyam/Rustsec/releases/download/android-latest/version.json"
     private const val DEFAULT_APK_URL =
         "https://github.com/rickzasyam/Rustsec/releases/download/android-latest/rustsec-android.apk"
+    private const val SIGNAL_JSON_URL =
+        "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/signal.json"
+
+    /**
+     * Zero-config Parsec-style WAN Signaling bootstrap:
+     * Fetches the active Rustsec signaling server URL automatically so users never need
+     * to manually paste a `wss://...` URL on their phone.
+     */
+    fun fetchAutoSignalingUrl(): String? {
+        return try {
+            val url = "$SIGNAL_JSON_URL?t=${System.currentTimeMillis()}"
+            val conn = openWithRedirects(url, connectTimeoutMs = 6_000, readTimeoutMs = 8_000)
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                conn.disconnect()
+                return null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }.removePrefix("\uFEFF")
+            conn.disconnect()
+            val j = JSONObject(body)
+            val sig = j.optString("signalingUrl", "").trim()
+            if (sig.startsWith("ws://") || sig.startsWith("wss://")) sig else null
+        } catch (e: Exception) {
+            AppLog.warn("Auto signaling lookup failed: ${e.message}")
+            null
+        }
+    }
 
     private fun openWithRedirects(initialUrl: String, connectTimeoutMs: Int = 8_000, readTimeoutMs: Int = 15_000): HttpURLConnection {
         var current = initialUrl
@@ -72,7 +99,7 @@ object AppUpdater {
                     onResult(null, "HTTP $code")
                     return@Thread
                 }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }.removePrefix("\uFEFF")
                 conn.disconnect()
 
                 val j = JSONObject(body)
