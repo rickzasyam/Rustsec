@@ -4,7 +4,7 @@ use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
 use rustsec_net::lan::{detect_local_lan_ipv4, discover_lan_hosts};
 use rustsec_net::now_us_u32;
-use rustsec_net::punch::{establish_p2p_path, PunchOutcome};
+use rustsec_net::punch::{establish_p2p_path, establish_wss_relay_path, PathKind, WssRelayLink};
 use rustsec_net::signaling_client::SignalingClient;
 use rustsec_net::stun::{build_candidates, probe_nat};
 use rustsec_net::transport::{ReceivedEvent, RustsecTransport};
@@ -20,7 +20,6 @@ use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 enum AndroidOutgoing {
@@ -203,40 +202,22 @@ fn emit_disconnected(vm: &JavaVM, cb: &GlobalRef, reason: &str) {
 async fn run_android_client_loop(
     vm: Arc<JavaVM>,
     cb: GlobalRef,
-    sock: Arc<UdpSocket>,
-    outcome: PunchOutcome,
-    session_id: u32,
-    secret: String,
-    mode: StreamMode,
+    mut transport: RustsecTransport,
+    path_str: String,
+    remote_label: String,
+    initial_rtt_ms: f32,
     mut rx: mpsc::Receiver<AndroidOutgoing>,
 ) -> Result<()> {
-    let path_str = outcome.path_kind.to_string();
     emit_log(
         &vm,
         &cb,
         "INFO",
         &format!(
             "Connected via {} ({}) — initial RTT {:.2} ms",
-            path_str, outcome.remote_addr, outcome.rtt_ms
+            path_str, remote_label, initial_rtt_ms
         ),
     );
-    emit_connected(
-        &vm,
-        &cb,
-        &path_str,
-        &outcome.remote_addr.to_string(),
-        outcome.rtt_ms,
-    );
-
-    let mut transport = RustsecTransport::new(
-        sock,
-        outcome.remote_addr,
-        outcome.path_kind,
-        session_id,
-        &secret,
-        PeerRole::Client,
-        mode,
-    );
+    emit_connected(&vm, &cb, &path_str, &remote_label, initial_rtt_ms);
 
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
     let mut ack_ticks = 0u32;
@@ -244,7 +225,7 @@ async fn run_android_client_loop(
     let mut frames_in_window = 0u32;
     let mut fps_window = Instant::now();
     let mut current_fps = 0.0f32;
-    let mut last_rtt_ms = outcome.rtt_ms;
+    let mut last_rtt_ms = initial_rtt_ms;
     let mut logged_first_frame = false;
 
     loop {
@@ -290,48 +271,56 @@ async fn run_android_client_loop(
                     transport.reset_loss_window();
                 }
             }
-            Ok(Some(ev)) = transport.recv_event() => {
-                match ev {
-                    ReceivedEvent::VideoFrame { frame, sender_ts_us, is_keyframe } => {
-                        if !logged_first_frame {
-                            logged_first_frame = true;
-                            emit_log(
+            res = transport.recv_event() => {
+                match res {
+                    Ok(Some(ev)) => match ev {
+                        ReceivedEvent::VideoFrame { frame, sender_ts_us, is_keyframe } => {
+                            if !logged_first_frame {
+                                logged_first_frame = true;
+                                emit_log(
+                                    &vm,
+                                    &cb,
+                                    "INFO",
+                                    &format!(
+                                        "First video frame received: id={} codec={:?} {}x{} ({} bytes, key={})",
+                                        frame.frame_id, frame.codec, frame.width, frame.height, frame.data.len(), is_keyframe
+                                    ),
+                                );
+                            }
+                            last_sender_ts = sender_ts_us;
+                            frames_in_window += 1;
+                            if fps_window.elapsed() >= Duration::from_millis(500) {
+                                current_fps = frames_in_window as f32 / fps_window.elapsed().as_secs_f32();
+                                frames_in_window = 0;
+                                fps_window = Instant::now();
+                            }
+                            emit_video(
                                 &vm,
                                 &cb,
-                                "INFO",
-                                &format!(
-                                    "First video frame received: id={} codec={:?} {}x{} ({} bytes, key={})",
-                                    frame.frame_id, frame.codec, frame.width, frame.height, frame.data.len(), is_keyframe
-                                ),
+                                frame.frame_id,
+                                frame.codec as u8,
+                                frame.width,
+                                frame.height,
+                                is_keyframe,
+                                &frame.data,
                             );
                         }
-                        last_sender_ts = sender_ts_us;
-                        frames_in_window += 1;
-                        if fps_window.elapsed() >= Duration::from_millis(500) {
-                            current_fps = frames_in_window as f32 / fps_window.elapsed().as_secs_f32();
-                            frames_in_window = 0;
-                            fps_window = Instant::now();
+                        ReceivedEvent::AudioData(pkt) => {
+                            if let Some(pcm) = decode_stereo_adpcm(&pkt) {
+                                emit_audio_pcm(&vm, &cb, &pcm);
+                            }
                         }
-                        emit_video(
-                            &vm,
-                            &cb,
-                            frame.frame_id,
-                            frame.codec as u8,
-                            frame.width,
-                            frame.height,
-                            is_keyframe,
-                            &frame.data,
-                        );
-                    }
-                    ReceivedEvent::AudioData(pkt) => {
-                        if let Some(pcm) = decode_stereo_adpcm(&pkt) {
-                            emit_audio_pcm(&vm, &cb, &pcm);
+                        ReceivedEvent::GamepadRumble { large_motor, small_motor } => {
+                            emit_rumble(&vm, &cb, large_motor, small_motor);
                         }
+                        ReceivedEvent::Disconnect => break,
+                        _ => {}
+                    },
+                    Ok(None) => {}
+                    Err(e) => {
+                        emit_log(&vm, &cb, "WARN", &format!("Stream link closed: {e}"));
+                        break;
                     }
-                    ReceivedEvent::GamepadRumble { large_motor, small_motor } => {
-                        emit_rumble(&vm, &cb, large_motor, small_motor);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -530,14 +519,22 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionD
                 Duration::from_secs(5),
             )
             .await?;
+            let transport = RustsecTransport::new(
+                sock,
+                outcome.remote_addr,
+                outcome.path_kind,
+                1,
+                &secret_str,
+                PeerRole::Client,
+                stream_mode,
+            );
             run_android_client_loop(
                 Arc::clone(&vm),
                 cb_ref.clone(),
-                sock,
-                outcome,
-                1,
-                secret_str,
-                stream_mode,
+                transport,
+                outcome.path_kind.to_string(),
+                outcome.remote_addr.to_string(),
+                outcome.rtt_ms,
                 rx,
             )
             .await
@@ -640,25 +637,71 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionW
                 ),
             );
 
-            let outcome = establish_p2p_path(
+            let (transport, path_str, remote_label, initial_rtt) = match establish_p2p_path(
                 &sock,
                 session_id,
                 &secret_str,
                 PeerRole::Client,
                 &host_cands,
                 relay_addr,
-                Duration::from_secs(8),
+                Duration::from_millis(3500),
             )
-            .await?;
+            .await
+            {
+                Ok(outcome) => (
+                    RustsecTransport::new(
+                        sock,
+                        outcome.remote_addr,
+                        outcome.path_kind,
+                        session_id,
+                        &secret_str,
+                        PeerRole::Client,
+                        stream_mode,
+                    ),
+                    outcome.path_kind.to_string(),
+                    outcome.remote_addr.to_string(),
+                    outcome.rtt_ms,
+                ),
+                Err(e) if relay_addr.is_none() => {
+                    emit_log(
+                        &vm,
+                        &cb_ref,
+                        "WARN",
+                        &format!("Direct UDP blocked ({e}) — switching to Encrypted WSS Relay..."),
+                    );
+                    let (wtx, wrx) = sig.into_binary_relay_channels();
+                    let mut link = WssRelayLink { tx: wtx, rx: wrx };
+                    let rtt = establish_wss_relay_path(
+                        &mut link,
+                        session_id,
+                        &secret_str,
+                        PeerRole::Client,
+                        Duration::from_secs(6),
+                    )
+                    .await?;
+                    (
+                        RustsecTransport::new_wss_relay(
+                            link,
+                            session_id,
+                            &secret_str,
+                            PeerRole::Client,
+                            stream_mode,
+                        ),
+                        PathKind::WssRelay.to_string(),
+                        format!("WSS Relay #{session_id}"),
+                        rtt,
+                    )
+                }
+                Err(e) => return Err(e),
+            };
 
             run_android_client_loop(
                 Arc::clone(&vm),
                 cb_ref.clone(),
-                sock,
-                outcome,
-                session_id,
-                secret_str,
-                stream_mode,
+                transport,
+                path_str,
+                remote_label,
+                initial_rtt,
                 rx,
             )
             .await

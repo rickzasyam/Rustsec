@@ -1,6 +1,6 @@
-use crate::punch::{unwrap_relay_envelope, wrap_relay_envelope, PathKind};
 use crate::now_us_u32;
-use anyhow::Result;
+use crate::punch::{unwrap_relay_envelope, wrap_relay_envelope, PathKind, WssRelayLink};
+use anyhow::{anyhow, Result};
 use rustsec_protocol::congestion::{CongestionController, CongestionSnapshot};
 use rustsec_protocol::crypto::{PeerRole, SessionCipher};
 use rustsec_protocol::fec::{encode_frame_shards, FecFrameCollector, ReassembledFrame};
@@ -8,7 +8,7 @@ use rustsec_protocol::packet::{
     AckFeedback, InputGamepadEvent, InputKeyEvent, InputMouseEvent, PacketHeader, PacketType,
     StreamMode, VideoCodec, FLAG_CHROMA_444, FLAG_HDR_10BIT, FLAG_KEYFRAME,
 };
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 
@@ -42,10 +42,18 @@ pub struct TransportTelemetry {
     pub frames_dropped: u64,
 }
 
-/// High-performance single-socket encrypted P2P streaming transport.
+enum TransportLink {
+    Udp {
+        socket: Arc<UdpSocket>,
+        remote_addr: SocketAddr,
+    },
+    WssRelay(WssRelayLink),
+}
+
+/// High-performance single-socket encrypted P2P streaming transport (with optional WSS Relay fallback).
 /// Combines ChaCha20-Poly1305 AEAD, Adaptive Reed-Solomon FEC, and WAN Bufferbloat Pacing.
 pub struct RustsecTransport {
-    socket: Arc<UdpSocket>,
+    link: TransportLink,
     remote_addr: SocketAddr,
     path_kind: PathKind,
     session_id: u32,
@@ -71,9 +79,36 @@ impl RustsecTransport {
         mode: StreamMode,
     ) -> Self {
         Self {
-            socket,
+            link: TransportLink::Udp {
+                socket,
+                remote_addr,
+            },
             remote_addr,
             path_kind,
+            session_id,
+            role,
+            cipher: SessionCipher::from_shared_secret(shared_secret, session_id, role),
+            congestion: CongestionController::new(mode),
+            fec_collector: FecFrameCollector::default(),
+            tx_seq: 1000,
+            rx_packets: 0,
+            rx_highest_seq: 0,
+            rx_expected_base: None,
+            recv_buf: vec![0u8; 4096],
+        }
+    }
+
+    pub fn new_wss_relay(
+        link: WssRelayLink,
+        session_id: u32,
+        shared_secret: &str,
+        role: PeerRole,
+        mode: StreamMode,
+    ) -> Self {
+        Self {
+            link: TransportLink::WssRelay(link),
+            remote_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443),
+            path_kind: PathKind::WssRelay,
             session_id,
             role,
             cipher: SessionCipher::from_shared_secret(shared_secret, session_id, role),
@@ -92,7 +127,12 @@ impl RustsecTransport {
     }
 
     pub fn target_bitrate_kbps(&self) -> u32 {
-        self.congestion.snapshot().target_bitrate_kbps
+        let kbps = self.congestion.snapshot().target_bitrate_kbps;
+        if self.path_kind == PathKind::WssRelay {
+            kbps.min(10_000)
+        } else {
+            kbps
+        }
     }
 
     pub fn telemetry(&self) -> TransportTelemetry {
@@ -119,11 +159,25 @@ impl RustsecTransport {
             0,
         );
         let wire = self.cipher.seal_packet(hdr, payload)?;
-        if self.path_kind == PathKind::Relayed {
-            let wrapped = wrap_relay_envelope(self.session_id, self.role, &wire);
-            self.socket.send_to(&wrapped, self.remote_addr).await?;
-        } else {
-            self.socket.send_to(&wire, self.remote_addr).await?;
+        match &self.link {
+            TransportLink::Udp {
+                socket,
+                remote_addr,
+            } => {
+                if self.path_kind == PathKind::Relayed {
+                    let wrapped = wrap_relay_envelope(self.session_id, self.role, &wire);
+                    socket.send_to(&wrapped, *remote_addr).await?;
+                } else {
+                    socket.send_to(&wire, *remote_addr).await?;
+                }
+            }
+            TransportLink::WssRelay(link) => {
+                let wrapped = wrap_relay_envelope(self.session_id, self.role, &wire);
+                link.tx
+                    .send(wrapped)
+                    .await
+                    .map_err(|_| anyhow!("WSS relay closed"))?;
+            }
         }
         Ok(())
     }
@@ -139,14 +193,19 @@ impl RustsecTransport {
         is_keyframe: bool,
         frame_bytes: &[u8],
     ) -> Result<usize> {
-        // Always guard Keyframes (VPS/SPS/PPS IDR) with >=15% RS-FEC even on Wi-Fi LAN so
-        // a single lost Wi-Fi packet never blanks the decoder!
-        let mut fec_ratio = self.congestion.snapshot().fec_ratio;
-        if is_keyframe {
-            fec_ratio = fec_ratio.max(0.18);
-        } else if frame_bytes.len() > 16_000 {
-            fec_ratio = fec_ratio.max(0.08);
-        }
+        let is_wss = self.path_kind == PathKind::WssRelay;
+        // On reliable TLS/WSS relay, skip RS-FEC parity overhead completely; on UDP always guard keyframes.
+        let fec_ratio = if is_wss {
+            0.0
+        } else {
+            let mut r = self.congestion.snapshot().fec_ratio;
+            if is_keyframe {
+                r = r.max(0.18);
+            } else if frame_bytes.len() > 16_000 {
+                r = r.max(0.08);
+            }
+            r
+        };
 
         let shards = encode_frame_shards(frame_id, codec, width, height, frame_bytes, fec_ratio)?;
         let count = shards.len();
@@ -162,7 +221,7 @@ impl RustsecTransport {
             base_flags |= FLAG_HDR_10BIT;
         }
 
-        // Micro-burst pacing: yield briefly every 6 shards (~7 KB) so neither Windows NIC
+        // Micro-burst pacing on UDP: yield briefly every 6 shards (~7 KB) so neither Windows NIC
         // nor home Wi-Fi AP / Android SO_RCVBUF drops large IDR keyframes!
         for (idx, shard) in shards.iter().enumerate() {
             let ptype = if shard.is_parity {
@@ -171,7 +230,7 @@ impl RustsecTransport {
                 PacketType::VideoData
             };
             self.send_raw(ptype, base_flags, &shard.payload).await?;
-            if count > 8 && (idx + 1) % 6 == 0 && idx + 1 < count {
+            if !is_wss && count > 8 && (idx + 1) % 6 == 0 && idx + 1 < count {
                 // Fine-grained 120us spin-yield avoids Windows' 15ms sleep granularity while smoothing Wi-Fi bursts
                 let pace_until = std::time::Instant::now() + std::time::Duration::from_micros(120);
                 tokio::task::yield_now().await;
@@ -239,8 +298,21 @@ impl RustsecTransport {
 
     /// Receives and authenticates the next event from the peer.
     pub async fn recv_event(&mut self) -> Result<Option<ReceivedEvent>> {
-        let (n, _src) = self.socket.recv_from(&mut self.recv_buf).await?;
-        let raw = &self.recv_buf[..n];
+        let owned_wss: Vec<u8>;
+        let raw: &[u8] = match &mut self.link {
+            TransportLink::Udp { socket, .. } => {
+                let (n, _src) = socket.recv_from(&mut self.recv_buf).await?;
+                &self.recv_buf[..n]
+            }
+            TransportLink::WssRelay(link) => {
+                owned_wss = link
+                    .rx
+                    .recv()
+                    .await
+                    .ok_or_else(|| anyhow!("WSS relay stream closed"))?;
+                &owned_wss
+            }
+        };
 
         let inner = if let Some((sid, _role, payload)) = unwrap_relay_envelope(raw) {
             if sid != self.session_id {
@@ -302,6 +374,12 @@ impl RustsecTransport {
             PacketType::BridgePayload => Ok(Some(ReceivedEvent::BridgePayload(payload))),
             PacketType::KeepAlive => Ok(Some(ReceivedEvent::KeepAlive)),
             PacketType::Disconnect => Ok(Some(ReceivedEvent::Disconnect)),
+            PacketType::PunchProbe => {
+                // If the peer's final PunchProbe arrives right after we entered streaming mode,
+                // immediately reply with PunchAck so the peer completes handshake cleanly!
+                let _ = self.send_raw(PacketType::PunchAck, 0, &payload).await;
+                Ok(None)
+            }
             _ => Ok(None),
         }
     }

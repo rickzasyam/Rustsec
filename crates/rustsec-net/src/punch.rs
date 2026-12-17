@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, info};
 
@@ -16,6 +17,7 @@ pub enum PathKind {
     DirectP2pV6,
     DirectP2pV4,
     Relayed,
+    WssRelay,
 }
 
 impl std::fmt::Display for PathKind {
@@ -24,9 +26,15 @@ impl std::fmt::Display for PathKind {
             PathKind::DirectLan => write!(f, "Direct LAN"),
             PathKind::DirectP2pV6 => write!(f, "Direct P2P (IPv6)"),
             PathKind::DirectP2pV4 => write!(f, "Direct P2P (WAN)"),
-            PathKind::Relayed => write!(f, "Relay Fallback"),
+            PathKind::Relayed => write!(f, "UDP Relay"),
+            PathKind::WssRelay => write!(f, "WSS Relay"),
         }
     }
+}
+
+pub struct WssRelayLink {
+    pub tx: mpsc::Sender<Vec<u8>>,
+    pub rx: mpsc::Receiver<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +161,19 @@ pub async fn establish_p2p_path(
 
                 match hdr.packet_type {
                     PacketType::PunchProbe => {
-                        // Reply immediately with PunchAck echoing their probe timestamp
+                        // CRITICAL for HardSymmetric <-> EasyCone NAT traversal:
+                        // Learn the peer's TRUE observed external port `src`, reply with PunchAck,
+                        // AND immediately send a reverse PunchProbe to `src` so BOTH peers complete handshake!
+                        if !is_relayed && !sorted.iter().any(|c| c.addr == src) {
+                            sorted.insert(
+                                0,
+                                EndpointCandidate {
+                                    kind: CandidateKind::StunV4,
+                                    addr: src,
+                                    priority: 2000,
+                                },
+                            );
+                        }
                         seq += 1;
                         let ack_hdr = PacketHeader::new(
                             PacketType::PunchAck,
@@ -164,6 +184,25 @@ pub async fn establish_p2p_path(
                             0,
                         );
                         if let Ok(wire) = cipher.seal_packet(ack_hdr, &payload) {
+                            if is_relayed {
+                                let wrapped = wrap_relay_envelope(session_id, role, &wire);
+                                let _ = socket.send_to(&wrapped, src).await;
+                            } else {
+                                let _ = socket.send_to(&wire, src).await;
+                            }
+                        }
+                        // Also fire a reverse PunchProbe directly to `src` right now
+                        let rev_now = now_us_u32();
+                        seq += 1;
+                        let rev_hdr = PacketHeader::new(
+                            PacketType::PunchProbe,
+                            0,
+                            session_id,
+                            seq,
+                            rev_now,
+                            0,
+                        );
+                        if let Ok(wire) = cipher.seal_packet(rev_hdr, &rev_now.to_be_bytes()) {
                             if is_relayed {
                                 let wrapped = wrap_relay_envelope(session_id, role, &wire);
                                 let _ = socket.send_to(&wrapped, src).await;
@@ -184,6 +223,24 @@ pub async fn establish_p2p_path(
                         } else {
                             classify_addr(src, &sorted, relay_addr)
                         };
+                        // Send one extra PunchAck back to `src` in case peer hasn't received our ACK yet
+                        seq += 1;
+                        let ack_hdr = PacketHeader::new(
+                            PacketType::PunchAck,
+                            0,
+                            session_id,
+                            seq,
+                            now_us_u32(),
+                            0,
+                        );
+                        if let Ok(wire) = cipher.seal_packet(ack_hdr, &payload) {
+                            if is_relayed {
+                                let wrapped = wrap_relay_envelope(session_id, role, &wire);
+                                let _ = socket.send_to(&wrapped, src).await;
+                            } else {
+                                let _ = socket.send_to(&wire, src).await;
+                            }
+                        }
                         info!(
                             "Rustsec P2P handshake succeeded via {} ({}) in {:.2} ms RTT",
                             path_kind, src, rtt_ms
@@ -209,9 +266,132 @@ pub async fn establish_p2p_path(
     ))
 }
 
+/// Encrypted WebSocket Binary Relay handshake fallback (works through Cloudflare Tunnel & strict corporate firewalls).
+/// Every frame remains E2E encrypted with ChaCha20-Poly1305 — the signaling server never sees plaintext.
+pub async fn establish_wss_relay_path(
+    link: &mut WssRelayLink,
+    session_id: u32,
+    shared_secret: &str,
+    role: PeerRole,
+    total_timeout: Duration,
+) -> Result<f32> {
+    let mut cipher = SessionCipher::from_shared_secret(shared_secret, session_id, role);
+    let started = Instant::now();
+    let mut seq = 1u64;
+    let mut last_probe_sent = Instant::now() - Duration::from_secs(1);
+
+    while started.elapsed() < total_timeout {
+        if last_probe_sent.elapsed() >= Duration::from_millis(120) {
+            let now_us = now_us_u32();
+            seq += 1;
+            let hdr = PacketHeader::new(PacketType::PunchProbe, 0, session_id, seq, now_us, 0);
+            if let Ok(wire) = cipher.seal_packet(hdr, &now_us.to_be_bytes()) {
+                let wrapped = wrap_relay_envelope(session_id, role, &wire);
+                if link.tx.send(wrapped).await.is_err() {
+                    return Err(anyhow!("WSS relay send channel closed"));
+                }
+            }
+            last_probe_sent = Instant::now();
+        }
+
+        match timeout(Duration::from_millis(60), link.rx.recv()).await {
+            Ok(Some(raw)) => {
+                let Some((sid, _r, inner)) = unwrap_relay_envelope(&raw) else {
+                    continue;
+                };
+                if sid != session_id {
+                    continue;
+                }
+                let Ok((hdr, payload)) = cipher.open_packet(inner) else {
+                    continue;
+                };
+                if hdr.session_id != session_id {
+                    continue;
+                }
+                match hdr.packet_type {
+                    PacketType::PunchProbe => {
+                        seq += 1;
+                        let ack_hdr = PacketHeader::new(
+                            PacketType::PunchAck,
+                            0,
+                            session_id,
+                            seq,
+                            now_us_u32(),
+                            0,
+                        );
+                        if let Ok(wire) = cipher.seal_packet(ack_hdr, &payload) {
+                            let _ = link.tx.send(wrap_relay_envelope(session_id, role, &wire)).await;
+                        }
+                        let rev_now = now_us_u32();
+                        seq += 1;
+                        let rev_hdr = PacketHeader::new(
+                            PacketType::PunchProbe,
+                            0,
+                            session_id,
+                            seq,
+                            rev_now,
+                            0,
+                        );
+                        if let Ok(wire) = cipher.seal_packet(rev_hdr, &rev_now.to_be_bytes()) {
+                            let _ = link.tx.send(wrap_relay_envelope(session_id, role, &wire)).await;
+                        }
+                    }
+                    PacketType::PunchAck => {
+                        let echoed = if payload.len() >= 4 {
+                            u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        } else {
+                            hdr.timestamp_us
+                        };
+                        let rtt_ms = now_us_u32().wrapping_sub(echoed) as f32 / 1000.0;
+                        // Send one extra PunchAck so peer also finishes cleanly
+                        seq += 1;
+                        let ack_hdr = PacketHeader::new(
+                            PacketType::PunchAck,
+                            0,
+                            session_id,
+                            seq,
+                            now_us_u32(),
+                            0,
+                        );
+                        if let Ok(wire) = cipher.seal_packet(ack_hdr, &payload) {
+                            let _ = link.tx.send(wrap_relay_envelope(session_id, role, &wire)).await;
+                        }
+                        info!("Rustsec WSS Encrypted Relay handshake succeeded in {:.2} ms RTT", rtt_ms);
+                        return Ok(rtt_ms);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None) => return Err(anyhow!("WSS relay stream closed")),
+            Err(_) => {}
+        }
+    }
+
+    Err(anyhow!("WSS relay handshake timed out after {:?}", total_timeout))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wss_relay_handshake_succeeds_in_memory() {
+        let (h_tx, c_rx) = mpsc::channel(32);
+        let (c_tx, h_rx) = mpsc::channel(32);
+        let mut h_link = WssRelayLink { tx: h_tx, rx: h_rx };
+        let mut c_link = WssRelayLink { tx: c_tx, rx: c_rx };
+
+        let h_task = tokio::spawn(async move {
+            establish_wss_relay_path(&mut h_link, 777, "secret-key", PeerRole::Host, Duration::from_secs(2)).await
+        });
+        let c_task = tokio::spawn(async move {
+            establish_wss_relay_path(&mut c_link, 777, "secret-key", PeerRole::Client, Duration::from_secs(2)).await
+        });
+
+        let (h_res, c_res) = tokio::join!(h_task, c_task);
+        assert!(h_res.unwrap().is_ok());
+        assert!(c_res.unwrap().is_ok());
+    }
 
     #[tokio::test]
     async fn loopback_direct_p2p_handshake_succeeds() {

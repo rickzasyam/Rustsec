@@ -5,7 +5,7 @@ use rustsec_capture::nvenc::{probe_gpu_and_nvenc, GpuHardwareReport};
 use rustsec_capture::profile::StreamProfile;
 use rustsec_net::lan::{detect_local_lan_ipv4, run_lan_advertiser, LanBeacon};
 use rustsec_net::now_us_u32;
-use rustsec_net::punch::{establish_p2p_path, PathKind};
+use rustsec_net::punch::{establish_p2p_path, establish_wss_relay_path, PathKind, WssRelayLink};
 use rustsec_net::signaling_client::SignalingClient;
 use rustsec_net::stun::{build_candidates, probe_nat};
 use rustsec_net::transport::{ReceivedEvent, RustsecTransport};
@@ -21,7 +21,6 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::info;
 
@@ -206,8 +205,9 @@ pub async fn run_host_service(
     let (wan_punch_tx, mut wan_punch_rx) =
         mpsc::channel::<(u32, Vec<EndpointCandidate>, Option<SocketAddr>)>(4);
 
+    let active_sig_url = signaling_url.filter(|u| !u.trim().is_empty());
     let mut sig_task = None;
-    if let Some(url) = signaling_url.filter(|u| !u.trim().is_empty()) {
+    if let Some(url) = active_sig_url.clone() {
         let shared_sig = Arc::clone(&shared);
         let secret_sig = shared_secret.clone();
         let name_sig = display_name.clone();
@@ -301,10 +301,23 @@ pub async fn run_host_service(
         }));
     }
 
+    enum ActiveHostLink {
+        Udp {
+            addr: SocketAddr,
+            path: PathKind,
+            sid: u32,
+        },
+        Wss {
+            link: WssRelayLink,
+            sid: u32,
+            rtt_ms: f32,
+        },
+    }
+
     // Persistent Host Accept Loop: seamlessly handles repeated connects, disconnects & reconnects!
     'host_outer: loop {
         let mut probe_buf = [0u8; 2048];
-        let mut active_client: Option<(SocketAddr, PathKind, u32)> = None;
+        let mut active_client: Option<ActiveHostLink> = None;
         let mut nat_keepalive = tokio::time::interval(Duration::from_secs(25));
         nat_keepalive.tick().await; // consume immediate first tick
 
@@ -318,16 +331,67 @@ pub async fn run_host_service(
                     let _ = rustsec_net::stun::stun_query(&sock, "stun.l.google.com:19302", 800).await;
                 }
                 Some((sid, remote_cands, relay)) = wan_punch_rx.recv() => {
-                    if let Ok(outcome) = establish_p2p_path(
+                    match establish_p2p_path(
                         &sock,
                         sid,
                         &shared_secret,
                         PeerRole::Host,
                         &remote_cands,
                         relay,
-                        Duration::from_secs(6),
+                        Duration::from_millis(3500),
                     ).await {
-                        active_client = Some((outcome.remote_addr, outcome.path_kind, sid));
+                        Ok(outcome) => {
+                            active_client = Some(ActiveHostLink::Udp {
+                                addr: outcome.remote_addr,
+                                path: outcome.path_kind,
+                                sid,
+                            });
+                        }
+                        Err(e) => {
+                            if relay.is_none() {
+                                if let Some(sig_url) = active_sig_url.as_deref() {
+                                    shared.lock().unwrap().log(format!(
+                                        "Session #{sid}: Direct UDP blocked ({e}) — switching to Encrypted WSS Relay..."
+                                    ));
+                                    match SignalingClient::connect(sig_url).await {
+                                        Ok(mut rsig) => {
+                                            let _ = rsig.send(&ClientToSignal::Authenticate {
+                                                account_token: shared_secret.clone(),
+                                                peer_id: format!("relay-h-{sid}"),
+                                                display_name: display_name.clone(),
+                                                is_host: false,
+                                            }).await;
+                                            let _ = rsig.recv().await;
+                                            let (wtx, wrx) = rsig.into_binary_relay_channels();
+                                            let mut link = WssRelayLink { tx: wtx, rx: wrx };
+                                            match establish_wss_relay_path(
+                                                &mut link,
+                                                sid,
+                                                &shared_secret,
+                                                PeerRole::Host,
+                                                Duration::from_secs(6),
+                                            ).await {
+                                                Ok(rtt_ms) => {
+                                                    active_client = Some(ActiveHostLink::Wss { link, sid, rtt_ms });
+                                                }
+                                                Err(e2) => {
+                                                    shared.lock().unwrap().log(format!(
+                                                        "Session #{sid}: WSS Relay fallback failed ({e2})"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        Err(e2) => {
+                                            shared.lock().unwrap().log(format!(
+                                                "Session #{sid}: WSS Relay connect failed ({e2})"
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else {
+                                shared.lock().unwrap().log(format!("Session #{sid}: WAN P2P failed ({e})"));
+                            }
+                        }
                     }
                 }
                 Ok((n, src)) = sock.recv_from(&mut probe_buf) => {
@@ -356,7 +420,11 @@ pub async fn run_host_service(
                                     std::net::IpAddr::V6(_) => PathKind::DirectP2pV6,
                                     _ => PathKind::DirectP2pV4,
                                 };
-                                active_client = Some((src, path, hdr.session_id));
+                                active_client = Some(ActiveHostLink::Udp {
+                                    addr: src,
+                                    path,
+                                    sid: hdr.session_id,
+                                });
                             }
                         }
                     }
@@ -364,16 +432,26 @@ pub async fn run_host_service(
             }
         }
 
-        let (client_addr, path_kind, session_id) = active_client.unwrap();
-        let mut transport = RustsecTransport::new(
-            Arc::clone(&sock),
-            client_addr,
-            path_kind,
-            session_id,
-            &shared_secret,
-            PeerRole::Host,
-            mode,
-        );
+        let (mut transport, path_kind, remote_label) = match active_client.unwrap() {
+            ActiveHostLink::Udp { addr, path, sid } => (
+                RustsecTransport::new(
+                    Arc::clone(&sock),
+                    addr,
+                    path,
+                    sid,
+                    &shared_secret,
+                    PeerRole::Host,
+                    mode,
+                ),
+                path,
+                addr.to_string(),
+            ),
+            ActiveHostLink::Wss { link, sid, rtt_ms } => (
+                RustsecTransport::new_wss_relay(link, sid, &shared_secret, PeerRole::Host, mode),
+                PathKind::WssRelay,
+                format!("WSS Relay #{sid} ({rtt_ms:.1} ms)"),
+            ),
+        };
 
         let profile = StreamProfile::for_mode(mode);
         let mut injector = WindowsInputInjector::new();
@@ -382,12 +460,12 @@ pub async fn run_host_service(
         {
             let mut st = shared.lock().unwrap();
             st.log(format!(
-                "Client connected via {path_kind} ({client_addr}) | {}",
+                "Client connected via {path_kind} ({remote_label}) | {}",
                 injector.virtual_gamepad.status_message
             ));
             st.hud.connected = true;
             st.hud.path_label = path_kind.to_string();
-            st.hud.remote_addr = client_addr.to_string();
+            st.hud.remote_addr = remote_label;
         }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -590,24 +668,33 @@ pub async fn run_host_service(
                         let _ = transport.send_gamepad_rumble(cur_rumble.0, cur_rumble.1).await;
                     }
                 }
-                Ok(Some(ev)) = transport.recv_event() => {
-                    last_client_seen = Instant::now();
-                    match ev {
-                        ReceivedEvent::InputMouse(m) => injector.inject_mouse(&m),
-                        ReceivedEvent::InputKey(k) => injector.inject_key(&k),
-                        ReceivedEvent::InputGamepad(g) => injector.inject_gamepad(&g),
-                        ReceivedEvent::AckFeedback(ack) => {
-                            target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
-                            if ack.recv_fps_x10 == 0 || ack.loss_permille > 30 {
-                                force_keyframe_flag.store(true, Ordering::Relaxed);
+                res = transport.recv_event() => {
+                    match res {
+                        Ok(Some(ev)) => {
+                            last_client_seen = Instant::now();
+                            match ev {
+                                ReceivedEvent::InputMouse(m) => injector.inject_mouse(&m),
+                                ReceivedEvent::InputKey(k) => injector.inject_key(&k),
+                                ReceivedEvent::InputGamepad(g) => injector.inject_gamepad(&g),
+                                ReceivedEvent::AckFeedback(ack) => {
+                                    target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
+                                    if ack.recv_fps_x10 == 0 || ack.loss_permille > 30 {
+                                        force_keyframe_flag.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                ReceivedEvent::Disconnect => {
+                                    shared.lock().unwrap().log("Client disconnected cleanly — ready for next connection.");
+                                    break;
+                                }
+                                ReceivedEvent::KeepAlive => {}
+                                _ => {}
                             }
                         }
-                        ReceivedEvent::Disconnect => {
-                            shared.lock().unwrap().log("Client disconnected cleanly — ready for next connection.");
+                        Ok(None) => {}
+                        Err(e) => {
+                            shared.lock().unwrap().log(format!("Transport closed ({e}) — ready for next connection."));
                             break;
                         }
-                        ReceivedEvent::KeepAlive => {}
-                        _ => {}
                     }
                 }
             }
@@ -693,18 +780,62 @@ pub async fn run_client_session_wan(
         other => return Err(anyhow!("unexpected signaling message: {other:?}")),
     };
 
-    let outcome = establish_p2p_path(
+    let (transport, path_label, remote_label, initial_rtt) = match establish_p2p_path(
         &sock,
         session_id,
         &shared_secret,
         PeerRole::Client,
         &host_candidates,
         relay_addr,
-        Duration::from_secs(7),
+        Duration::from_millis(3500),
     )
-    .await?;
+    .await
+    {
+        Ok(outcome) => (
+            RustsecTransport::new(
+                sock,
+                outcome.remote_addr,
+                outcome.path_kind,
+                session_id,
+                &shared_secret,
+                PeerRole::Client,
+                mode,
+            ),
+            outcome.path_kind.to_string(),
+            outcome.remote_addr.to_string(),
+            outcome.rtt_ms,
+        ),
+        Err(e) if relay_addr.is_none() => {
+            shared.lock().unwrap().log(format!(
+                "Direct UDP blocked ({e}) — falling back to Encrypted WSS Relay..."
+            ));
+            let (wtx, wrx) = sig.into_binary_relay_channels();
+            let mut link = WssRelayLink { tx: wtx, rx: wrx };
+            let rtt = establish_wss_relay_path(
+                &mut link,
+                session_id,
+                &shared_secret,
+                PeerRole::Client,
+                Duration::from_secs(6),
+            )
+            .await?;
+            (
+                RustsecTransport::new_wss_relay(
+                    link,
+                    session_id,
+                    &shared_secret,
+                    PeerRole::Client,
+                    mode,
+                ),
+                PathKind::WssRelay.to_string(),
+                format!("WSS Relay #{session_id}"),
+                rtt,
+            )
+        }
+        Err(e) => return Err(e),
+    };
 
-    run_client_loop(sock, outcome, session_id, shared_secret, mode, shared, input_rx).await
+    run_client_loop(transport, path_label, remote_label, initial_rtt, shared, input_rx).await
 }
 
 /// Connects Client directly to a Host address (LAN or direct IP:Port) with zero VPN.
@@ -743,39 +874,45 @@ pub async fn run_client_session(
     )
     .await?;
 
-    run_client_loop(sock, outcome, 1, shared_secret, mode, shared, input_rx).await
+    let transport = RustsecTransport::new(
+        sock,
+        outcome.remote_addr,
+        outcome.path_kind,
+        1,
+        &shared_secret,
+        PeerRole::Client,
+        mode,
+    );
+    run_client_loop(
+        transport,
+        outcome.path_kind.to_string(),
+        outcome.remote_addr.to_string(),
+        outcome.rtt_ms,
+        shared,
+        input_rx,
+    )
+    .await
 }
 
 async fn run_client_loop(
-    sock: Arc<UdpSocket>,
-    outcome: rustsec_net::punch::PunchOutcome,
-    session_id: u32,
-    shared_secret: String,
-    mode: StreamMode,
+    mut transport: RustsecTransport,
+    path_label: String,
+    remote_label: String,
+    initial_rtt_ms: f32,
     shared: Arc<Mutex<SharedStreamState>>,
     mut input_rx: mpsc::Receiver<OutgoingInput>,
 ) -> Result<()> {
     {
         let mut st = shared.lock().unwrap();
         st.hud.connected = true;
-        st.hud.path_label = outcome.path_kind.to_string();
-        st.hud.remote_addr = outcome.remote_addr.to_string();
-        st.hud.rtt_ms = outcome.rtt_ms;
+        st.hud.path_label = path_label.clone();
+        st.hud.remote_addr = remote_label.clone();
+        st.hud.rtt_ms = initial_rtt_ms;
         st.log(format!(
             "Connected via {} ({}) — initial RTT {:.2} ms",
-            outcome.path_kind, outcome.remote_addr, outcome.rtt_ms
+            path_label, remote_label, initial_rtt_ms
         ));
     }
-
-    let mut transport = RustsecTransport::new(
-        sock,
-        outcome.remote_addr,
-        outcome.path_kind,
-        session_id,
-        &shared_secret,
-        PeerRole::Client,
-        mode,
-    );
 
     let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<IncomingEncodedFrame>(2);
     let (aud_tx, aud_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(12);
@@ -929,22 +1066,30 @@ async fn run_client_loop(
                 st.hud.loss_percent = transport.estimated_loss_permille() as f32 / 10.0;
                 st.hud.fec_recoveries = tel.fec_recoveries;
             }
-            Ok(Some(ev)) = transport.recv_event() => {
-                match ev {
-                    ReceivedEvent::VideoFrame { frame, sender_ts_us, .. } => {
-                        last_sender_ts = sender_ts_us;
-                        let _ = dec_tx.try_send(IncomingEncodedFrame {
-                            frame_id: frame.frame_id,
-                            codec: frame.codec,
-                            width: frame.width,
-                            height: frame.height,
-                            data: frame.data,
-                        });
+            res = transport.recv_event() => {
+                match res {
+                    Ok(Some(ev)) => match ev {
+                        ReceivedEvent::VideoFrame { frame, sender_ts_us, .. } => {
+                            last_sender_ts = sender_ts_us;
+                            let _ = dec_tx.try_send(IncomingEncodedFrame {
+                                frame_id: frame.frame_id,
+                                codec: frame.codec,
+                                width: frame.width,
+                                height: frame.height,
+                                data: frame.data,
+                            });
+                        }
+                        ReceivedEvent::AudioData(audio_pkt) => {
+                            let _ = aud_tx.try_send(audio_pkt);
+                        }
+                        ReceivedEvent::Disconnect => break,
+                        _ => {}
+                    },
+                    Ok(None) => {}
+                    Err(e) => {
+                        shared.lock().unwrap().log(format!("Stream disconnected: {e}"));
+                        break;
                     }
-                    ReceivedEvent::AudioData(audio_pkt) => {
-                        let _ = aud_tx.try_send(audio_pkt);
-                    }
-                    _ => {}
                 }
             }
         }

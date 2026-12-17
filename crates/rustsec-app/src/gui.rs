@@ -453,20 +453,21 @@ impl eframe::App for RustsecGuiApp {
                             .strong()
                             .color(egui::Color32::WHITE),
                     );
+                    if host_running {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("[HOSTING]")
+                                .small()
+                                .strong()
+                                .color(egui::Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                        );
+                    }
                     ui.separator();
                     ui.label(
                         egui::RichText::new(&gpu_summary)
                             .small()
                             .color(egui::Color32::from_rgb(0x94, 0xA3, 0xB8)),
                     );
-                    if host_running {
-                        ui.label(
-                            egui::RichText::new("● HOSTING")
-                                .small()
-                                .strong()
-                                .color(egui::Color32::from_rgb(0x4A, 0xDE, 0x80)),
-                        );
-                    }
                 });
             });
             ui.add_space(4.0);
@@ -626,12 +627,12 @@ impl eframe::App for RustsecGuiApp {
                 ui.horizontal(|ui| {
                     if !host_running {
                         if ui
-                            .button(egui::RichText::new("▶ Start Hosting This PC").strong())
+                            .button(egui::RichText::new("Start Hosting This PC").strong())
                             .clicked()
                         {
                             self.start_host();
                         }
-                    } else if ui.button("■ Stop Hosting").clicked() {
+                    } else if ui.button("Stop Hosting").clicked() {
                         self.stop_host();
                     }
                 });

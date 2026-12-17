@@ -61,7 +61,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AppLog.info("Rustsec Android v0.2.1 started (VPN=${isAndroidVpnActive()}, Gamepad=${GamepadHandler.hasConnectedGamepad()})")
+        AppLog.info("Rustsec Android v0.2.2 started (VPN=${isAndroidVpnActive()}, Gamepad=${GamepadHandler.hasConnectedGamepad()})")
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#111318"))
         }

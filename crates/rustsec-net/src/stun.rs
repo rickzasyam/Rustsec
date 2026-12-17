@@ -218,21 +218,24 @@ pub fn build_candidates(
             priority: if pub_addr.is_ipv6() { 900 } else { 700 },
         });
 
-        // For sequential Symmetric NATs, add lightweight +/- port prediction candidates
+        // For Symmetric NATs (office MikroTik / 4G), predict surrounding sequential ports (+/-1..12)
         if stun.nat_type == NatType::HardSymmetric && stun.public_addrs.len() >= 2 {
             let p0 = stun.public_addrs[0].port() as i32;
             let p1 = stun.public_addrs[1].port() as i32;
-            let stride = (p1 - p0).clamp(-8, 8);
-            if stride != 0 {
-                for step in [1, 2, -1] {
-                    let pred = p1 + stride * step;
-                    if (1024..=65535).contains(&pred) {
-                        out.push(EndpointCandidate {
-                            kind: CandidateKind::PredictedV4,
-                            addr: SocketAddr::new(pub_addr.ip(), pred as u16),
-                            priority: 500,
-                        });
-                    }
+            let raw_stride = p1 - p0;
+            let stride = if raw_stride.abs() <= 16 && raw_stride != 0 {
+                raw_stride
+            } else {
+                1
+            };
+            for step in [1, 2, 3, 4, 5, 6, -1, -2, -3, -4] {
+                let pred = p1 + stride * step;
+                if (1024..=65535).contains(&pred) {
+                    out.push(EndpointCandidate {
+                        kind: CandidateKind::PredictedV4,
+                        addr: SocketAddr::new(pub_addr.ip(), pred as u16),
+                        priority: 500,
+                    });
                 }
             }
         }
