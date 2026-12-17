@@ -35,7 +35,8 @@ class ZoomableStreamView(
     context: Context,
     private val onMouseEvent: (absolute: Boolean, x: Int, y: Int, buttons: Int, wheelDelta: Int) -> Unit,
     private val onZoomChanged: (scale: Float) -> Unit,
-    private val onCursorVisualUpdate: (screenX: Float, screenY: Float, visible: Boolean) -> Unit
+    private val onCursorVisualUpdate: (screenX: Float, screenY: Float, visible: Boolean) -> Unit,
+    private val onThreeFingerMenuToggle: () -> Unit = {}
 ) : TextureView(context) {
 
     var controlMode: TouchControlMode = TouchControlMode.TRACKPAD
@@ -272,6 +273,11 @@ class ZoomableStreamView(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount == 3) {
+                    // 3-finger tap opens/restores Parsec-style menu even when top-left logo is hidden!
+                    onThreeFingerMenuToggle()
+                    return true
+                }
                 if (event.pointerCount == 2) {
                     isTwoFingerGesture = true
                     twoFingerStartTime = System.currentTimeMillis()

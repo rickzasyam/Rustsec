@@ -584,6 +584,17 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionW
         };
         let res = rt.block_on(async {
             emit_log(&vm, &cb_ref, "INFO", &format!("Starting Zero-VPN WAN session to '{target_host}' via {url}"));
+            // Connect & Authenticate Signaling FIRST so STUN -> PunchProbe gap is <40ms (minimal Symmetric NAT port drift!)
+            let mut sig = SignalingClient::connect(&url).await?;
+            sig.send(&ClientToSignal::Authenticate {
+                account_token: secret_str.clone(),
+                peer_id: format!("android-{}", rand::random::<u32>()),
+                display_name: "Xiaomi-11T".into(),
+                is_host: false,
+            })
+            .await?;
+            let _ = sig.recv().await?;
+
             let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
             let local_port = sock.local_addr()?.port();
             let lan_ip = detect_local_lan_ipv4();
@@ -598,16 +609,6 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionW
                 ),
             );
             let my_cands = build_candidates(lan_ip, local_port, &stun);
-
-            let mut sig = SignalingClient::connect(&url).await?;
-            sig.send(&ClientToSignal::Authenticate {
-                account_token: secret_str.clone(),
-                peer_id: format!("android-{}", rand::random::<u32>()),
-                display_name: "Xiaomi-11T".into(),
-                is_host: false,
-            })
-            .await?;
-            let _ = sig.recv().await?;
 
             sig.send(&ClientToSignal::RequestSession {
                 target_host_id: target_host,

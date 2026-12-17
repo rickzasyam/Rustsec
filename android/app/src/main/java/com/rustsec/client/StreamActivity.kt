@@ -14,10 +14,10 @@ import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -26,19 +26,23 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 
 /**
- * Fullscreen 120Hz Streaming Activity tuned for Xiaomi 11T (Dimensity 1200-Ultra) + EasySMX M15:
- * - Forces highest display refresh rate (120Hz) on MIUI / HyperOS
- * - Combines Chrome Remote Desktop pinch-to-zoom/pan + trackpad mode with auto EasySMX M15 Game Mode
- * - Floating Telemetry HUD pill + collapsible Quick Hotkey Bar (Esc, Win, Tab, Ctrl, Alt, Keyboard)
+ * Fullscreen 120Hz Streaming Activity combining:
+ * - Parsec-style floating top-left Rustsec Logo button + clean collapsible dark overlay menu + Hide Button
+ * - Chrome Remote Desktop center-locked minimalist cursor (Cursor / Touch / Game 120Hz modes)
+ * - EasySMX M15 physical gamepad XInput + Rumble support
  */
 class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceTextureListener {
 
     private lateinit var streamView: ZoomableStreamView
     private lateinit var cursorOverlay: CursorOverlayView
-    private lateinit var hudPill: TextView
-    private lateinit var quickBarScroll: HorizontalScrollView
-    private lateinit var modeBtn: Button
-    private lateinit var audioBtn: Button
+    private lateinit var logoBtn: FrameLayout
+    private lateinit var menuScrim: FrameLayout
+    private lateinit var statsStrip: TextView
+    private lateinit var quickKeysPanel: LinearLayout
+    private lateinit var modeMenuText: TextView
+    private lateinit var audioMenuText: TextView
+    private lateinit var statsToggleText: TextView
+    private lateinit var hiddenToastBanner: TextView
 
     private var videoDecoder: HardwareVideoDecoder? = null
     private var audioPlayer: LowLatencyAudioPlayer? = null
@@ -47,8 +51,16 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     @Volatile
     private var sessionHandle: Long = 0L
     private var currentZoom = 1.0f
-    private var lastHudBase = "Connecting..."
-    private var quickBarVisible = false
+    private var currentResLabel = "1920x1080"
+    private var lastPath = "Connecting"
+    private var lastRtt = 0f
+    private var lastFps = 0f
+    private var lastLoss = 0f
+
+    private var menuOpen = false
+    private var buttonHidden = false
+    private var pinStatsBar = false
+    private var quickKeysOpen = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,7 +75,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             isFocusableInTouchMode = true
         }
 
-        // 1. Zoomable GPU Stream View + Chrome-RD Virtual Cursor Overlay
+        // 1. Zoomable GPU Stream View + Minimalist Desktop Cursor Overlay
         cursorOverlay = CursorOverlayView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -81,10 +93,19 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             },
             onZoomChanged = { scale ->
                 currentZoom = scale
-                refreshHudText()
+                refreshStatsText()
             },
             onCursorVisualUpdate = { sx, sy, visible ->
                 cursorOverlay.updateCursor(sx, sy, visible)
+            },
+            onThreeFingerMenuToggle = {
+                runOnUiThread {
+                    if (buttonHidden) {
+                        buttonHidden = false
+                        logoBtn.visibility = View.VISIBLE
+                    }
+                    setMenuOpen(!menuOpen)
+                }
             }
         ).apply {
             surfaceTextureListener = this@StreamActivity
@@ -96,94 +117,209 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         root.addView(streamView)
         root.addView(cursorOverlay)
 
-        // 2. Floating Telemetry HUD Pill (tap to toggle Quick Bar!)
-        hudPill = TextView(this).apply {
-            text = "Connecting... (tap for toolbar)"
-            textSize = 11f
+        // 2. Parsec-Style Top Telemetry Bar (hidden by default; shows when menu is open or pinned!)
+        statsStrip = TextView(this).apply {
+            text = "Connecting..."
+            textSize = 11.5f
             setTextColor(Color.parseColor("#E2E8F0"))
-            setPadding(dp(12), dp(5), dp(12), dp(5))
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setBackgroundColor(Color.argb(205, 16, 18, 24))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            )
+        }
+        root.addView(statsStrip)
+
+        // 3. Parsec-Style Translucent Overlay Menu Scrim (tap outside menu to dismiss cleanly!)
+        menuScrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.argb(115, 0, 0, 0))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { setMenuOpen(false) }
+        }
+
+        val menuHolder = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply {
+                topMargin = dp(56)
+                leftMargin = dp(12)
+                bottomMargin = dp(16)
+            }
+        }
+
+        // Left Parsec-style vertical menu list
+        val menuScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             background = GradientDrawable().apply {
-                setColor(Color.argb(175, 11, 17, 32))
-                cornerRadius = dp(20).toFloat()
+                setColor(Color.argb(238, 22, 25, 34))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.argb(90, 71, 85, 105))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(228), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        val menuList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+        }
+
+        menuList.addView(menuRow("Hide Button", "3-finger tap to restore") {
+            buttonHidden = true
+            logoBtn.visibility = View.GONE
+            setMenuOpen(false)
+            showHiddenHintBanner()
+        })
+
+        val (modeRow, modeLabel) = menuRowWithRef("Control: Cursor", "Tap to switch") {
+            streamView.controlMode = when (streamView.controlMode) {
+                TouchControlMode.TRACKPAD -> TouchControlMode.TOUCH_DIRECT
+                TouchControlMode.TOUCH_DIRECT -> TouchControlMode.GAME_LOCKED
+                TouchControlMode.GAME_LOCKED -> TouchControlMode.TRACKPAD
+            }
+            updateMenuLabels()
+        }
+        modeMenuText = modeLabel
+        menuList.addView(modeRow)
+
+        menuList.addView(menuRow("Reset Zoom (1.0x)") {
+            streamView.resetZoom()
+            setMenuOpen(false)
+        })
+
+        menuList.addView(menuRow("Show Keyboard") {
+            setMenuOpen(false)
+            toggleSoftKeyboard()
+        })
+
+        val (audioRow, audioLabel) = menuRowWithRef("Sound ON") {
+            val p = audioPlayer
+            if (p != null) {
+                p.enabled = !p.enabled
+                updateMenuLabels()
+            }
+        }
+        audioMenuText = audioLabel
+        menuList.addView(audioRow)
+
+        val (statsRow, statsLabel) = menuRowWithRef("Pin Stats Bar: OFF") {
+            pinStatsBar = !pinStatsBar
+            updateMenuLabels()
+            refreshStatsVisibility()
+        }
+        statsToggleText = statsLabel
+        menuList.addView(statsRow)
+
+        menuList.addView(menuRow("Quick Keys", "▸") {
+            quickKeysOpen = !quickKeysOpen
+            quickKeysPanel.visibility = if (quickKeysOpen) View.VISIBLE else View.GONE
+        })
+
+        // Subtle divider before Disconnect (just like Parsec!)
+        menuList.addView(View(this).apply {
+            setBackgroundColor(Color.argb(70, 148, 163, 184))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                topMargin = dp(4)
+                bottomMargin = dp(4)
+            }
+        })
+
+        menuList.addView(menuRow("Disconnect", "", textColor = "#F87171") {
+            finish()
+        })
+
+        menuScroll.addView(menuList)
+        menuHolder.addView(menuScroll)
+
+        // Sub-menu panel on the right for Quick Keys (Parsec expanding sub-menu style!)
+        quickKeysPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(6), 0, dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(238, 22, 25, 34))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.argb(90, 71, 85, 105))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(158), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                leftMargin = dp(6)
+            }
+            addView(menuRow("Esc") { tapVk(0x1B); setMenuOpen(false) })
+            addView(menuRow("Windows Key") { tapVk(0x5B, extended = true); setMenuOpen(false) })
+            addView(menuRow("Tab") { tapVk(0x09); setMenuOpen(false) })
+            addView(menuRow("Alt + Tab") { tapCombo(0x12, 0x09); setMenuOpen(false) })
+            addView(menuRow("Ctrl + C") { tapCombo(0x11, 0x43); setMenuOpen(false) })
+            addView(menuRow("Ctrl + V") { tapCombo(0x11, 0x56); setMenuOpen(false) })
+            addView(menuRow("Task Manager", "Ctrl+Shift+Esc") {
+                tapTriple(0x11, 0x10, 0x1B)
+                setMenuOpen(false)
+            })
+        }
+        menuHolder.addView(quickKeysPanel)
+        menuScrim.addView(menuHolder)
+        root.addView(menuScrim)
+
+        // 4. Parsec-Style Floating Top-Left Rustsec Logo Button (unobtrusive, hideable!)
+        logoBtn = FrameLayout(this).apply {
+            alpha = 0.78f
+            background = GradientDrawable().apply {
+                setColor(Color.argb(215, 20, 24, 34))
+                cornerRadius = dp(8).toFloat()
                 setStroke(dp(1), Color.argb(120, 96, 165, 250))
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP or Gravity.START).apply {
+                topMargin = dp(10)
+                leftMargin = dp(12)
+            }
+            val icon = ImageView(this@StreamActivity).apply {
+                setImageResource(R.mipmap.ic_launcher)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(5), dp(5), dp(5), dp(5))
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+            addView(icon)
+            setOnClickListener {
+                setMenuOpen(!menuOpen)
+            }
+        }
+        root.addView(logoBtn)
+
+        // 5. Brief Parsec-style blue info toast when hiding the top-left button
+        hiddenToastBanner = TextView(this).apply {
+            text = "Overlay button hidden for this session.\nTap 3 jari atau tombol Back untuk membuka menu lagi."
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.argb(235, 29, 78, 216))
+                cornerRadius = dp(8).toFloat()
             }
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = dp(8)
-            }
-            setOnClickListener {
-                quickBarVisible = !quickBarVisible
-                quickBarScroll.visibility = if (quickBarVisible) View.VISIBLE else View.GONE
+                topMargin = dp(14)
             }
         }
-        root.addView(hudPill)
-
-        // 3. Collapsible Chrome-RD Quick Action Bar (bottom edge)
-        val barRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-        }
-
-        modeBtn = quickBtn("Mode: Cursor") {
-            streamView.controlMode = when (streamView.controlMode) {
-                TouchControlMode.TRACKPAD -> TouchControlMode.TOUCH_DIRECT
-                TouchControlMode.TOUCH_DIRECT -> TouchControlMode.GAME_LOCKED
-                TouchControlMode.GAME_LOCKED -> TouchControlMode.TRACKPAD
-            }
-            updateModeButtonLabel()
-            val hint = when (streamView.controlMode) {
-                TouchControlMode.TRACKPAD -> "Cursor Mode: geser=kursor, tap=klik, 2-jari=klik kanan/scroll, cubit=zoom"
-                TouchControlMode.TOUCH_DIRECT -> "Touch Mode: tap langsung layar, tahan=klik kanan, cubit=zoom"
-                TouchControlMode.GAME_LOCKED -> "Game Mode 120Hz: layar terkunci untuk EasySMX M15"
-            }
-            Toast.makeText(this, hint, Toast.LENGTH_SHORT).show()
-        }
-        barRow.addView(modeBtn)
-
-        barRow.addView(quickBtn("Zoom 1x") { streamView.resetZoom() })
-        barRow.addView(quickBtn("⌨ Keys") { toggleSoftKeyboard() })
-        barRow.addView(quickBtn("Esc") { tapVk(0x1B) })
-        barRow.addView(quickBtn("Win") { tapVk(0x5B, extended = true) })
-        barRow.addView(quickBtn("Tab") { tapVk(0x09) })
-        barRow.addView(quickBtn("Alt+Tab") { tapCombo(0x12, 0x09) })
-        barRow.addView(quickBtn("Ctrl+C") { tapCombo(0x11, 0x43) })
-        barRow.addView(quickBtn("Ctrl+V") { tapCombo(0x11, 0x56) })
-
-        audioBtn = quickBtn("Audio: ON") {
-            val p = audioPlayer
-            if (p != null) {
-                p.enabled = !p.enabled
-                audioBtn.text = if (p.enabled) "Audio: ON" else "Audio: OFF"
-            }
-        }
-        barRow.addView(audioBtn)
-
-        barRow.addView(quickBtn("Disconnect", "#B91C1C") { finish() })
-
-        quickBarScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            visibility = View.GONE
-            background = GradientDrawable().apply {
-                setColor(Color.argb(200, 11, 17, 32))
-                cornerRadius = dp(12).toFloat()
-            }
-            addView(barRow)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply {
-                bottomMargin = dp(10)
-            }
-        }
-        root.addView(quickBarScroll)
+        root.addView(hiddenToastBanner)
 
         setContentView(root)
 
-        // 4. EasySMX M15 Controller Handler + Auto Game Mode Switch!
+        // 6. Physical EasySMX M15 Gamepad Handler (only auto-switches when a real gamepad button is pressed!)
         gamepadHandler = GamepadHandler(
             context = this,
             onStateChanged = { buttons, lt, rt, lx, ly, rx, ry ->
@@ -196,10 +332,10 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
                 runOnUiThread {
                     if (streamView.controlMode != TouchControlMode.GAME_LOCKED) {
                         streamView.controlMode = TouchControlMode.GAME_LOCKED
-                        updateModeButtonLabel()
+                        updateMenuLabels()
                         Toast.makeText(
                             this,
-                            "EasySMX / Gamepad detected — 120Hz Game Mode ON",
+                            "Gamepad detected — 120Hz Game Mode ON",
                             Toast.LENGTH_SHORT
                         ).show()
                     }
@@ -207,12 +343,51 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             }
         )
 
-        // Always start in Chrome-RD Cursor (Trackpad) Mode so touch & mouse ALWAYS work immediately;
-        // Game Mode auto-activates only when you press a button/stick on a real physical gamepad (EasySMX M15)!
         streamView.controlMode = TouchControlMode.TRACKPAD
-        updateModeButtonLabel()
-
+        updateMenuLabels()
         audioPlayer = LowLatencyAudioPlayer()
+    }
+
+    private fun setMenuOpen(open: Boolean) {
+        menuOpen = open
+        if (!open) {
+            quickKeysOpen = false
+            quickKeysPanel.visibility = View.GONE
+        }
+        menuScrim.visibility = if (open) View.VISIBLE else View.GONE
+        logoBtn.alpha = if (open) 1.0f else 0.78f
+        if (open && buttonHidden) {
+            logoBtn.visibility = View.VISIBLE
+        }
+        refreshStatsVisibility()
+    }
+
+    private fun refreshStatsVisibility() {
+        statsStrip.visibility = if (menuOpen || pinStatsBar) View.VISIBLE else View.GONE
+    }
+
+    private fun showHiddenHintBanner() {
+        hiddenToastBanner.visibility = View.VISIBLE
+        hiddenToastBanner.removeCallbacks(hideBannerRunnable)
+        hiddenToastBanner.postDelayed(hideBannerRunnable, 3200)
+    }
+
+    private val hideBannerRunnable = Runnable {
+        hiddenToastBanner.visibility = View.GONE
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (menuOpen) {
+            setMenuOpen(false)
+        } else {
+            // Back opens the Parsec menu cleanly (restoring hidden button too!) instead of abruptly disconnecting!
+            if (buttonHidden) {
+                buttonHidden = false
+                logoBtn.visibility = View.VISIBLE
+            }
+            setMenuOpen(true)
+        }
     }
 
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
@@ -251,8 +426,9 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     }
 
     override fun onConnected(pathLabel: String, remoteAddr: String, rttMs: Float) {
-        lastHudBase = "$pathLabel · ${"%.1f".format(rttMs)} ms"
-        runOnUiThread { refreshHudText() }
+        lastPath = pathLabel
+        lastRtt = rttMs
+        runOnUiThread { refreshStatsText() }
     }
 
     override fun onVideoFrame(
@@ -263,6 +439,9 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         isKeyframe: Boolean,
         data: ByteArray
     ) {
+        if (width > 0 && height > 0) {
+            currentResLabel = "${width}x${height}"
+        }
         streamView.setVideoSize(width, height)
         videoDecoder?.feedFrame(codec, width, height, isKeyframe, data)
     }
@@ -282,8 +461,11 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         fecRecoveries: Long,
         pathLabel: String
     ) {
-        lastHudBase = "$pathLabel · ${"%.1f".format(rttMs)} ms · ${"%.0f".format(fps)} fps · Loss ${"%.1f".format(lossPct)}%"
-        runOnUiThread { refreshHudText() }
+        lastPath = pathLabel
+        lastRtt = rttMs
+        lastFps = fps
+        lastLoss = lossPct
+        runOnUiThread { refreshStatsText() }
     }
 
     override fun onDisconnected(reason: String) {
@@ -343,7 +525,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         audioPlayer = null
     }
 
-    // --- Helpers: Xiaomi 11T 120Hz Lock, Hotkeys, Soft Keyboard, HUD ---
+    // --- Helpers: Xiaomi 11T 120Hz Lock, Hotkeys, Parsec Menu Builders ---
 
     private fun lockHighestRefreshRate120Hz() {
         try {
@@ -369,22 +551,63 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     }
 
-    private fun updateModeButtonLabel() {
-        modeBtn.text = when (streamView.controlMode) {
-            TouchControlMode.TRACKPAD -> "Mode: Cursor"
-            TouchControlMode.TOUCH_DIRECT -> "Mode: Touch"
-            TouchControlMode.GAME_LOCKED -> "Mode: Game 120Hz"
+    private fun updateMenuLabels() {
+        modeMenuText.text = when (streamView.controlMode) {
+            TouchControlMode.TRACKPAD -> "Control: Cursor"
+            TouchControlMode.TOUCH_DIRECT -> "Control: Touch"
+            TouchControlMode.GAME_LOCKED -> "Control: Game 120Hz"
         }
-        refreshHudText()
+        audioMenuText.text = if (audioPlayer?.enabled != false) "Sound ON" else "Sound OFF"
+        statsToggleText.text = if (pinStatsBar) "Pin Stats Bar: ON" else "Pin Stats Bar: OFF"
+        refreshStatsText()
     }
 
-    private fun refreshHudText() {
+    private fun refreshStatsText() {
         val modeTag = when (streamView.controlMode) {
             TouchControlMode.TRACKPAD -> "Cursor ${"%.1f".format(currentZoom)}x"
             TouchControlMode.TOUCH_DIRECT -> "Touch ${"%.1f".format(currentZoom)}x"
             TouchControlMode.GAME_LOCKED -> "Game 120Hz"
         }
-        hudPill.text = "$lastHudBase · $modeTag"
+        statsStrip.text = "Path $lastPath   ·   Network ${"%.1f".format(lastRtt)} ms   ·   FPS ${"%.0f".format(lastFps)}   ·   Loss ${"%.1f".format(lastLoss)}%   ·   HEVC $currentResLabel   ·   $modeTag"
+    }
+
+    private fun menuRow(
+        label: String,
+        hint: String = "",
+        textColor: String = "#F1F5F9",
+        onClick: () -> Unit
+    ): LinearLayout = menuRowWithRef(label, hint, textColor, onClick).first
+
+    private fun menuRowWithRef(
+        label: String,
+        hint: String = "",
+        textColor: String = "#F1F5F9",
+        onClick: () -> Unit
+    ): Pair<LinearLayout, TextView> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onClick() }
+        }
+        val tv = TextView(this).apply {
+            text = label
+            textSize = 13.5f
+            setTextColor(Color.parseColor(textColor))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        row.addView(tv)
+        if (hint.isNotEmpty()) {
+            row.addView(TextView(this).apply {
+                text = hint
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(dp(8), 0, 0, 0)
+            })
+        }
+        return row to tv
     }
 
     private fun toggleSoftKeyboard() {
@@ -398,7 +621,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         val h = sessionHandle
         if (h == 0L) return
         RustsecNative.nativeSendKey(h, vk, true, extended)
-        hudPill.postDelayed({ RustsecNative.nativeSendKey(h, vk, false, extended) }, 30)
+        logoBtn.postDelayed({ RustsecNative.nativeSendKey(h, vk, false, extended) }, 30)
     }
 
     private fun tapCombo(modVk: Int, keyVk: Int) {
@@ -406,35 +629,24 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         if (h == 0L) return
         RustsecNative.nativeSendKey(h, modVk, true, false)
         RustsecNative.nativeSendKey(h, keyVk, true, false)
-        hudPill.postDelayed({
+        logoBtn.postDelayed({
             RustsecNative.nativeSendKey(h, keyVk, false, false)
             RustsecNative.nativeSendKey(h, modVk, false, false)
         }, 40)
     }
 
-    private fun quickBtn(label: String, bgHex: String = "#1E293B", onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            textSize = 11f
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = dp(32)
-            minimumHeight = dp(32)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(bgHex))
-                cornerRadius = dp(8).toFloat()
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener { onClick() }
-        }
+    private fun tapTriple(mod1: Int, mod2: Int, keyVk: Int) {
+        val h = sessionHandle
+        if (h == 0L) return
+        RustsecNative.nativeSendKey(h, mod1, true, false)
+        RustsecNative.nativeSendKey(h, mod2, true, false)
+        RustsecNative.nativeSendKey(h, keyVk, true, false)
+        logoBtn.postDelayed({
+            RustsecNative.nativeSendKey(h, keyVk, false, false)
+            RustsecNative.nativeSendKey(h, mod2, false, false)
+            RustsecNative.nativeSendKey(h, mod1, false, false)
+        }, 45)
+    }
 
     private fun androidKeyToVk(keyCode: Int): Pair<Int, Boolean>? = when (keyCode) {
         in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> (0x41 + (keyCode - KeyEvent.KEYCODE_A)) to false

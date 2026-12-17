@@ -8,8 +8,8 @@ import android.graphics.Path
 import android.view.View
 
 /**
- * Clean, normal-sized Windows-style cursor overlay for Chrome Remote Desktop Trackpad mode.
- * Zero distracting click ripples or glow effects — just a sharp, unobtrusive pointer arrow.
+ * Ultra-clean minimalist modern desktop cursor overlay (matte dark fill + crisp thin white outline).
+ * Compact ~10dp silhouette with zero distracting click ripples or animations.
  */
 class CursorOverlayView(context: Context) : View(context) {
 
@@ -22,14 +22,15 @@ class CursorOverlayView(context: Context) : View(context) {
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.WHITE
+        color = Color.parseColor("#111318")
     }
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.BLACK
-        strokeWidth = 1.25f * density
+        color = Color.WHITE
+        strokeWidth = 1.1f * density
         strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
     }
 
     init {
@@ -48,16 +49,13 @@ class CursorOverlayView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (!cursorVisible) return
 
-        // Crisp standard desktop arrow (~13dp tall), hotspot anchored exactly at tip (cursorX, cursorY)
-        val s = 0.62f * density
+        // Sleek minimalist modern pointer (~10dp tall, compact geometric triangle-arrow)
+        val s = 0.50f * density
         arrowPath.reset()
         arrowPath.moveTo(cursorX, cursorY)
-        arrowPath.lineTo(cursorX, cursorY + 20f * s)
-        arrowPath.lineTo(cursorX + 4.8f * s, cursorY + 15.6f * s)
-        arrowPath.lineTo(cursorX + 8.4f * s, cursorY + 22.8f * s)
-        arrowPath.lineTo(cursorX + 11.2f * s, cursorY + 21.4f * s)
-        arrowPath.lineTo(cursorX + 7.6f * s, cursorY + 14.2f * s)
-        arrowPath.lineTo(cursorX + 14.2f * s, cursorY + 14.2f * s)
+        arrowPath.lineTo(cursorX, cursorY + 19.0f * s)
+        arrowPath.lineTo(cursorX + 4.8f * s, cursorY + 14.8f * s)
+        arrowPath.lineTo(cursorX + 11.8f * s, cursorY + 14.8f * s)
         arrowPath.close()
 
         canvas.drawPath(arrowPath, strokePaint)

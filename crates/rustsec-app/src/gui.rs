@@ -84,12 +84,15 @@ pub struct RustsecGuiApp {
     // Runtime channels
     host_stop_tx: Option<mpsc::Sender<()>>,
     client_input_tx: Option<mpsc::Sender<OutgoingInput>>,
-    // Viewport rendering + Chrome Remote Desktop-style zoom & pan
+    // Viewport rendering + Parsec-style floating overlay menu
     remote_texture: Option<egui::TextureHandle>,
+    logo_texture: Option<egui::TextureHandle>,
     last_frame_id: u32,
     zoom_level: f32,
     pan_offset: egui::Vec2,
     show_hud: bool,
+    overlay_menu_open: bool,
+    overlay_btn_hidden: bool,
     input_forwarding_enabled: bool,
     audio_enabled: bool,
 }
@@ -144,11 +147,14 @@ impl RustsecGuiApp {
             host_stop_tx: None,
             client_input_tx: None,
             remote_texture: None,
+            logo_texture: None,
             last_frame_id: 0,
             zoom_level: 1.0,
             pan_offset: egui::Vec2::ZERO,
-            show_hud: true,
-            input_forwarding_enabled: false,
+            show_hud: false,
+            overlay_menu_open: false,
+            overlay_btn_hidden: false,
+            input_forwarding_enabled: true,
             audio_enabled: true,
         };
         if app.signed_in {
@@ -430,48 +436,51 @@ impl eframe::App for RustsecGuiApp {
             ctx.request_repaint();
         }
 
-        // Top Navigation Bar (Parsec-inspired dark sleek UI)
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading(
-                    egui::RichText::new("RUSTSEC")
-                        .color(egui::Color32::from_rgb(0x60, 0xA5, 0xFA))
-                        .strong(),
-                );
-                ui.separator();
-                ui.selectable_value(&mut self.tab, ActiveTab::Computers, "Computers");
-                ui.selectable_value(&mut self.tab, ActiveTab::HostPc, "Host This PC");
-                ui.selectable_value(&mut self.tab, ActiveTab::StreamView, "Live Stream");
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Sign Out").clicked() {
-                        self.perform_sign_out();
-                    }
-                    ui.label(
-                        egui::RichText::new(&self.account_username)
-                            .strong()
-                            .color(egui::Color32::WHITE),
+        // Top Navigation Bar (hidden during active Live Stream for unobstructed Parsec-style fullscreen!)
+        let in_live_stream = self.tab == ActiveTab::StreamView && client_running;
+        if !in_live_stream {
+            egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.heading(
+                        egui::RichText::new("RUSTSEC")
+                            .color(egui::Color32::from_rgb(0x60, 0xA5, 0xFA))
+                            .strong(),
                     );
-                    if host_running {
+                    ui.separator();
+                    ui.selectable_value(&mut self.tab, ActiveTab::Computers, "Computers");
+                    ui.selectable_value(&mut self.tab, ActiveTab::HostPc, "Host This PC");
+                    ui.selectable_value(&mut self.tab, ActiveTab::StreamView, "Live Stream");
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Sign Out").clicked() {
+                            self.perform_sign_out();
+                        }
+                        ui.label(
+                            egui::RichText::new(&self.account_username)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        if host_running {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new("[HOSTING]")
+                                    .small()
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                            );
+                        }
                         ui.separator();
                         ui.label(
-                            egui::RichText::new("[HOSTING]")
+                            egui::RichText::new(&gpu_summary)
                                 .small()
-                                .strong()
-                                .color(egui::Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                                .color(egui::Color32::from_rgb(0x94, 0xA3, 0xB8)),
                         );
-                    }
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(&gpu_summary)
-                            .small()
-                            .color(egui::Color32::from_rgb(0x94, 0xA3, 0xB8)),
-                    );
+                    });
                 });
+                ui.add_space(4.0);
             });
-            ui.add_space(4.0);
-        });
+        }
 
         // Bottom Status Log Strip
         egui::TopBottomPanel::bottom("log_bar").show(ctx, |ui| {
@@ -657,68 +666,141 @@ impl eframe::App for RustsecGuiApp {
             }
 
             ActiveTab::StreamView => {
-                ui.horizontal(|ui| {
-                    if client_running {
-                        if ui.button("Disconnect").clicked() {
-                            self.disconnect_client();
-                        }
-                    }
-                    ui.checkbox(&mut self.show_hud, "HUD");
-                    ui.checkbox(
-                        &mut self.input_forwarding_enabled,
-                        "Send Input (Mouse + Keyboard)",
-                    );
-                    if ui.checkbox(&mut self.audio_enabled, "Audio 48kHz").changed() {
-                        if let Some(tx) = &self.client_input_tx {
-                            let _ = tx.try_send(OutgoingInput::SetAudioEnabled(self.audio_enabled));
-                        }
-                    }
-                    ui.separator();
-                    ui.label(format!("Zoom: {:.0}%", self.zoom_level * 100.0));
-                    if ui.button("−").clicked() {
-                        self.zoom_level = (self.zoom_level - 0.25).max(1.0);
-                    }
-                    if ui.button("+").clicked() {
-                        self.zoom_level = (self.zoom_level + 0.25).min(4.0);
-                    }
-                    if ui.button("Reset View").clicked() {
-                        self.zoom_level = 1.0;
-                        self.pan_offset = egui::Vec2::ZERO;
-                    }
-                });
+                // Ctrl+Shift+M toggles/restores Parsec-style floating overlay menu anytime
+                if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::M)) {
+                    self.overlay_btn_hidden = false;
+                    self.overlay_menu_open = !self.overlay_menu_open;
+                }
 
-                if self.show_hud {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("Path: {}", hud.path_label))
-                                    .strong()
-                                    .color(egui::Color32::from_rgb(0x4A, 0xDE, 0x80)),
-                            );
-                            ui.separator();
-                            ui.label(format!("Codec: {}", hud.codec_label));
-                            ui.separator();
-                            ui.label(format!("RTT: {:.1} ms", hud.rtt_ms));
-                            ui.separator();
-                            ui.label(format!("FPS: {:.1}", hud.fps));
-                            ui.separator();
-                            ui.label(format!(
-                                "Bitrate: {:.1} Mbps",
-                                hud.bitrate_kbps as f32 / 1000.0
-                            ));
-                            ui.separator();
-                            ui.label(format!("Enc/Dec: {:.2} ms", hud.capture_or_decode_ms));
-                            ui.separator();
-                            ui.label(format!(
-                                "Audio: {}",
-                                if hud.audio_active { "48kHz" } else { "Off" }
-                            ));
-                            ui.separator();
-                            ui.label(format!("Loss: {:.1}%", hud.loss_percent));
-                            ui.separator();
-                            ui.label(format!("FEC Recov: {}", hud.fec_recoveries));
+                // Lazy-load embedded 64x64 Rustsec logo texture for the top-left Parsec overlay button
+                if self.logo_texture.is_none() {
+                    let rgba = include_bytes!("../../../assets/icon_64.rgba");
+                    if rgba.len() == 64 * 64 * 4 {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], rgba);
+                        self.logo_texture = Some(ctx.load_texture(
+                            "rustsec_logo_btn",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                }
+
+                if self.show_hud || self.overlay_menu_open {
+                    egui::Area::new(egui::Id::new("rustsec_stats_bar"))
+                        .fixed_pos(egui::pos2(60.0, 10.0))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgba_unmultiplied(16, 18, 24, 215))
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(12, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("Path: {}", hud.path_label))
+                                                .strong()
+                                                .color(egui::Color32::from_rgb(0x4A, 0xDE, 0x80)),
+                                        );
+                                        ui.separator();
+                                        ui.label(format!("Network: {:.1} ms", hud.rtt_ms));
+                                        ui.separator();
+                                        ui.label(format!("FPS: {:.0}", hud.fps));
+                                        ui.separator();
+                                        ui.label(format!("Bitrate: {:.1} Mbps", hud.bitrate_kbps as f32 / 1000.0));
+                                        ui.separator();
+                                        ui.label(format!("Dec: {:.1} ms", hud.capture_or_decode_ms));
+                                        ui.separator();
+                                        ui.label(format!("Loss: {:.1}%", hud.loss_percent));
+                                    });
+                                });
                         });
-                    });
+                }
+
+                // Parsec-style floating top-left Rustsec Logo button (hideable!)
+                if !self.overlay_btn_hidden || self.overlay_menu_open {
+                    egui::Area::new(egui::Id::new("rustsec_parsec_btn"))
+                        .fixed_pos(egui::pos2(12.0, 10.0))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            let btn = if let Some(logo) = &self.logo_texture {
+                                egui::Button::image(egui::load::SizedTexture::new(
+                                    logo.id(),
+                                    egui::vec2(26.0, 26.0),
+                                ))
+                            } else {
+                                egui::Button::new(egui::RichText::new("R").strong())
+                            };
+                            if ui
+                                .add(
+                                    btn.fill(egui::Color32::from_rgba_unmultiplied(20, 24, 34, 215))
+                                        .corner_radius(6.0),
+                                )
+                                .on_hover_text("Rustsec Menu (Ctrl+Shift+M)")
+                                .clicked()
+                            {
+                                self.overlay_menu_open = !self.overlay_menu_open;
+                            }
+                        });
+                }
+
+                if self.overlay_menu_open {
+                    egui::Area::new(egui::Id::new("rustsec_parsec_menu"))
+                        .fixed_pos(egui::pos2(12.0, 50.0))
+                        .order(egui::Order::Foreground)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(egui::Color32::from_rgba_unmultiplied(22, 25, 34, 242))
+                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85)))
+                                .corner_radius(8.0)
+                                .inner_margin(10.0)
+                                .show(ui, |ui| {
+                                    ui.set_min_width(210.0);
+                                    if ui.button("Hide Button (Ctrl+Shift+M)").clicked() {
+                                        self.overlay_btn_hidden = true;
+                                        self.overlay_menu_open = false;
+                                    }
+                                    ui.checkbox(&mut self.show_hud, "Pin Stats Bar");
+                                    ui.checkbox(&mut self.input_forwarding_enabled, "Mouse & Keyboard Input");
+                                    if ui.checkbox(&mut self.audio_enabled, "Sound ON").changed() {
+                                        if let Some(tx) = &self.client_input_tx {
+                                            let _ = tx.try_send(OutgoingInput::SetAudioEnabled(self.audio_enabled));
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("Zoom: {:.0}%", self.zoom_level * 100.0));
+                                        if ui.small_button("-").clicked() {
+                                            self.zoom_level = (self.zoom_level - 0.25).max(1.0);
+                                        }
+                                        if ui.small_button("+").clicked() {
+                                            self.zoom_level = (self.zoom_level + 0.25).min(4.0);
+                                        }
+                                        if ui.small_button("1x").clicked() {
+                                            self.zoom_level = 1.0;
+                                            self.pan_offset = egui::Vec2::ZERO;
+                                        }
+                                    });
+                                    ui.separator();
+                                    if ui.button("Back to Computers").clicked() {
+                                        self.overlay_menu_open = false;
+                                        self.tab = ActiveTab::Computers;
+                                    }
+                                    if client_running {
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("Disconnect")
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(0xF8, 0x71, 0x71)),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.overlay_menu_open = false;
+                                            self.disconnect_client();
+                                            self.tab = ActiveTab::Computers;
+                                        }
+                                    }
+                                });
+                        });
                 }
 
                 let latest = self.shared.lock().unwrap().latest_frame.clone();

@@ -546,6 +546,10 @@ pub async fn run_host_service(
 
                         let frame_period = Duration::from_micros(1_000_000 / target_fps as u64);
                         let mut frame_id = 0u32;
+                        // Tail-frame flusher: after any real pixel change (e.g. clicking Minimize),
+                        // emit 5 tiny repeat frames (~80ms) to flush NVENC MFT + MediaTek MediaCodec's
+                        // internal 1-2 frame pipeline immediately so clicks NEVER stall for seconds!
+                        let mut flush_tail_frames = 5u8;
 
                         while !stop_t.load(Ordering::Relaxed) {
                             // CRITICAL: Pre-encode backpressure! Never encode a frame if the send queue is full,
@@ -560,11 +564,19 @@ pub async fn run_host_service(
                             enc.set_bitrate_kbps(br_t.load(Ordering::Relaxed));
 
                             let need_kf = kf_t.swap(false, Ordering::Relaxed);
+                            if need_kf {
+                                flush_tail_frames = flush_tail_frames.max(4);
+                            }
                             let tex_opt = match cap.capture_gpu_texture(8) {
-                                Ok(Some((tex, _))) => Some(tex),
-                                Ok(None) if need_kf || frame_id < 10 => cap
-                                    .last_gpu_texture()
-                                    .or_else(|| cap.create_test_bgra_texture().ok()),
+                                Ok(Some((tex, _))) => {
+                                    flush_tail_frames = 5;
+                                    Some(tex)
+                                }
+                                Ok(None) if need_kf || frame_id < 6 || flush_tail_frames > 0 => {
+                                    flush_tail_frames = flush_tail_frames.saturating_sub(1);
+                                    cap.last_gpu_texture()
+                                        .or_else(|| cap.create_test_bgra_texture().ok())
+                                }
                                 Ok(None) => None,
                                 Err(_) => {
                                     // Auto-recover from DXGI_ERROR_ACCESS_LOST (UAC / Admin window / fullscreen game switch)
@@ -807,6 +819,18 @@ pub async fn run_client_session_wan(
     shared: Arc<Mutex<SharedStreamState>>,
     input_rx: mpsc::Receiver<OutgoingInput>,
 ) -> Result<()> {
+    let mut sig = SignalingClient::connect(&signaling_url).await?;
+    let my_id = format!("client-{}", rand::random::<u32>());
+    sig.send(&ClientToSignal::Authenticate {
+        account_token: shared_secret.clone(),
+        peer_id: my_id,
+        display_name: "Rustsec-Desktop".into(),
+        is_host: false,
+    })
+    .await?;
+    let _ = sig.recv().await?;
+
+    // Run STUN probe RIGHT AFTER signaling TLS connect so Symmetric NAT port drift is <40ms!
     let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
     let local_port = sock.local_addr()?.port();
     let lan_ip = detect_local_lan_ipv4();
@@ -822,17 +846,6 @@ pub async fn run_client_session_wan(
             "Negotiating Zero-VPN P2P session with '{target_host_id}' via {signaling_url}..."
         ));
     }
-
-    let mut sig = SignalingClient::connect(&signaling_url).await?;
-    let my_id = format!("client-{}", rand::random::<u32>());
-    sig.send(&ClientToSignal::Authenticate {
-        account_token: shared_secret.clone(),
-        peer_id: my_id,
-        display_name: "Rustsec-Desktop".into(),
-        is_host: false,
-    })
-    .await?;
-    let _ = sig.recv().await?;
 
     sig.send(&ClientToSignal::RequestSession {
         target_host_id: target_host_id.clone(),
