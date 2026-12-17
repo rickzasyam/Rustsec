@@ -56,28 +56,56 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Assemble signed installable APK
+      - name: Assemble consistently-signed Release APK
         working-directory: android
+        env:
+          RUSTSEC_KEYSTORE_B64: ${{ secrets.RUSTSEC_KEYSTORE_B64 }}
+          RUSTSEC_KEYSTORE_PASS: ${{ secrets.RUSTSEC_KEYSTORE_PASS }}
+          RUSTSEC_KEY_ALIAS: ${{ secrets.RUSTSEC_KEY_ALIAS }}
+          RUSTSEC_KEY_PASS: ${{ secrets.RUSTSEC_KEY_PASS }}
         run: |
-          gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk ../rustsec-android.apk
+          if [ -n "$RUSTSEC_KEYSTORE_B64" ]; then
+            echo "$RUSTSEC_KEYSTORE_B64" | base64 -d > /tmp/rustsec-release.p12
+            export RUSTSEC_KEYSTORE_PATH="/tmp/rustsec-release.p12"
+            echo "Persistent release keystore decoded successfully."
+          fi
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../rustsec-android.apk
+          rm -f /tmp/rustsec-release.p12
           ls -lh ../rustsec-android.apk
+
+      - name: Generate OTA version.json metadata
+        run: |
+          VER_CODE=$(grep -E 'versionCode\s*=' android/app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]//g')
+          VER_NAME=$(grep -E 'versionName\s*=' android/app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          NOTES=$(git log -1 --pretty=%s | sed 's/"/\\"/g')
+          cat > version.json <<EOF
+          {
+            "versionCode": ${VER_CODE},
+            "versionName": "${VER_NAME}",
+            "apkUrl": "https://github.com/rickzasyam/Rustsec/releases/download/android-latest/rustsec-android.apk",
+            "notes": "${NOTES}"
+          }
+          EOF
+          cat version.json
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: rustsec-android-arm64-apk
-          path: rustsec-android.apk
+          path: |
+            rustsec-android.apk
+            version.json
 
-      - name: Publish APK to GitHub Release (android-latest)
+      - name: Publish APK & version.json to GitHub Release (android-latest)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view android-latest >/dev/null 2>&1; then
-            gh release upload android-latest rustsec-android.apk --clobber
+            gh release upload android-latest rustsec-android.apk version.json --clobber
           else
-            gh release create android-latest rustsec-android.apk \
+            gh release create android-latest rustsec-android.apk version.json \
               --title "Rustsec Android Client (ARM64 — Latest)" \
-              --notes "Native Android ARM64 APK (Xiaomi 11T 120Hz / MediaTek low-latency, EasySMX M15 XInput + Rumble, Chrome Remote Desktop pinch-to-zoom & trackpad, Zero-VPN LAN/WAN P2P)." \
+              --notes "Native Android ARM64 APK signed with persistent release key + 1-tap in-app OTA updater (no more uninstall!)." \
               --prerelease
           fi

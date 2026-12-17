@@ -11,8 +11,8 @@ android {
         applicationId = "com.rustsec.client"
         minSdk = 28
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.2.3"
+        versionCode = 8
+        versionName = "0.2.4"
 
         ndk {
             // ARM64 (Xiaomi 11T Dimensity 1200-Ultra & all modern Android devices)
@@ -20,9 +20,32 @@ android {
         }
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("RUSTSEC_KEYSTORE_PATH")
+            if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                storeFile = file(ksPath)
+                storeType = "PKCS12"
+                storePassword = System.getenv("RUSTSEC_KEYSTORE_PASS") ?: ""
+                keyAlias = System.getenv("RUSTSEC_KEY_ALIAS") ?: "rustsec"
+                keyPassword = System.getenv("RUSTSEC_KEY_PASS") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            val ksPath = System.getenv("RUSTSEC_KEYSTORE_PATH")
+            signingConfig = if (!ksPath.isNullOrBlank() && file(ksPath).exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

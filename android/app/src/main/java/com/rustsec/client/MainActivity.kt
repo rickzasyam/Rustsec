@@ -58,15 +58,74 @@ class MainActivity : AppCompatActivity() {
     private var computerListView: LinearLayout? = null
     private var statusHintView: TextView? = null
     private var logConsoleView: TextView? = null
+    private var availableUpdate: AppUpdateInfo? = null
+    private var isDownloadingUpdate: Boolean = false
+    private var updateBannerBox: LinearLayout? = null
+    private var updateStatusLabel: TextView? = null
+    private var updateActionBtn: Button? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AppLog.info("Rustsec Android v0.2.3 started (VPN=${isAndroidVpnActive()}, Gamepad=${GamepadHandler.hasConnectedGamepad()})")
+        AppLog.info("Rustsec Android v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) started (VPN=${isAndroidVpnActive()}, Gamepad=${GamepadHandler.hasConnectedGamepad()})")
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#111318"))
         }
         setContentView(rootContainer)
         renderCurrentScreen()
+        checkUpdatesSilently()
+    }
+
+    private fun checkUpdatesSilently() {
+        AppUpdater.checkForUpdate { info, _ ->
+            if (info != null) {
+                runOnUiThread {
+                    availableUpdate = info
+                    refreshUpdateUi()
+                }
+            }
+        }
+    }
+
+    private fun refreshUpdateUi() {
+        val upd = availableUpdate
+        val banner = updateBannerBox
+        if (banner != null) {
+            banner.visibility = if (upd != null) View.VISIBLE else View.GONE
+        }
+        if (upd != null) {
+            updateStatusLabel?.text = "Update baru tersedia: v${upd.versionName} (build ${upd.versionCode}) — tap untuk update langsung tanpa uninstall!"
+            if (!isDownloadingUpdate) {
+                updateActionBtn?.text = "Update ke v${upd.versionName}"
+                updateActionBtn?.isEnabled = true
+            }
+        }
+    }
+
+    private fun startInAppUpdate(upd: AppUpdateInfo) {
+        if (isDownloadingUpdate) return
+        isDownloadingUpdate = true
+        updateActionBtn?.isEnabled = false
+        updateActionBtn?.text = "Downloading..."
+        AppUpdater.downloadAndInstall(
+            activity = this,
+            info = upd,
+            onProgress = { pct, text ->
+                updateStatusLabel?.text = text
+                updateActionBtn?.text = "Downloading $pct%"
+            },
+            onDone = { err ->
+                isDownloadingUpdate = false
+                if (err != null) {
+                    updateStatusLabel?.text = "Update status: $err"
+                    updateActionBtn?.text = "Coba Update Lagi"
+                    updateActionBtn?.isEnabled = true
+                } else {
+                    updateStatusLabel?.text = "Installer terbuka — tap Update untuk pasang v${upd.versionName}!"
+                    updateActionBtn?.text = "Install v${upd.versionName}"
+                    updateActionBtn?.isEnabled = true
+                }
+            }
+        )
     }
 
     override fun onDestroy() {
@@ -349,6 +408,43 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
+        // 1-Tap In-App Update Banner (only shown when a newer GitHub Release is available!)
+        val updBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = roundedBg("#0F2438", "#0284C7", 10)
+            visibility = if (availableUpdate != null) View.VISIBLE else View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        }
+        val updLbl = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#E0F2FE"))
+        }
+        val updBtn = Button(this).apply {
+            text = "Update Now"
+            isAllCaps = false
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            background = roundedBg("#0284C7", "#38BDF8", 8)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(40)
+            ).apply { topMargin = dp(8) }
+            setOnClickListener {
+                availableUpdate?.let { startInAppUpdate(it) }
+            }
+        }
+        updBox.addView(updLbl)
+        updBox.addView(updBtn)
+        updateBannerBox = updBox
+        updateStatusLabel = updLbl
+        updateActionBtn = updBtn
+        refreshUpdateUi()
+        col.addView(updBox)
+
         // Computer Cards Container
         val listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -616,6 +712,69 @@ class MainActivity : AppCompatActivity() {
         }
         netCard.addView(saveBtn)
         col.addView(netCard)
+
+        // ==================== APP VERSION & IN-APP OTA UPDATER ====================
+        val updateCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = roundedBg("#1F232B", "#323846", 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+        }
+        updateCard.addView(fieldLabel("App Version & In-App Auto-Update"))
+        val verStatus = TextView(this).apply {
+            text = availableUpdate?.let {
+                "Versi sekarang: v${BuildConfig.VERSION_NAME} · Tersedia v${it.versionName}!"
+            } ?: "Versi sekarang: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, 0, 0, dp(10))
+        }
+        updateStatusLabel = verStatus
+        updateCard.addView(verStatus)
+
+        val checkUpdBtn = Button(this).apply {
+            text = availableUpdate?.let { "Update ke v${it.versionName}" } ?: "Check for Updates"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            background = roundedBg("#0284C7", "#38BDF8", 8)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(44)
+            )
+            setOnClickListener {
+                val existing = availableUpdate
+                if (existing != null) {
+                    startInAppUpdate(existing)
+                } else {
+                    isEnabled = false
+                    text = "Checking GitHub Releases..."
+                    AppUpdater.checkForUpdate { info, err ->
+                        runOnUiThread {
+                            isEnabled = true
+                            if (info != null) {
+                                availableUpdate = info
+                                verStatus.text = "Update baru ditemukan: v${info.versionName} (build ${info.versionCode})!"
+                                text = "Update ke v${info.versionName}"
+                                Toast.makeText(this@MainActivity, "Rustsec v${info.versionName} siap diupdate!", Toast.LENGTH_SHORT).show()
+                            } else if (err != null) {
+                                verStatus.text = "Gagal cek update: $err"
+                                text = "Check for Updates"
+                            } else {
+                                verStatus.text = "Sudah versi paling baru (v${BuildConfig.VERSION_NAME}, build ${BuildConfig.VERSION_CODE})."
+                                text = "Check for Updates"
+                                Toast.makeText(this@MainActivity, "Rustsec sudah versi terbaru!", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        updateActionBtn = checkUpdBtn
+        updateCard.addView(checkUpdBtn)
+        col.addView(updateCard)
 
         // ==================== ACTIVITY & ERROR LOGS PANEL ====================
         val logCard = LinearLayout(this).apply {
