@@ -249,6 +249,8 @@ pub struct RustsecGuiApp {
     last_mouse_sent: (i32, i32, u8),
     input_forwarding_enabled: bool,
     audio_enabled: bool,
+    clipboard_sync_enabled: bool,
+    hide_local_cursor: bool,
     update_state: Arc<Mutex<UpdateUiState>>,
 }
 
@@ -360,6 +362,8 @@ impl RustsecGuiApp {
             last_mouse_sent: (-1, -1, 0),
             input_forwarding_enabled: true,
             audio_enabled: true,
+            clipboard_sync_enabled: true,
+            hide_local_cursor: false,
             update_state: Arc::new(Mutex::new(UpdateUiState::default())),
         };
 
@@ -833,12 +837,16 @@ impl eframe::App for RustsecGuiApp {
         }
 
         if in_live_stream {
-            let (tog_w, tog_m, tog_i) = ctx.input(|i| {
+            let (tog_w, tog_m, tog_i, tog_d, tog_disc, tog_detach) = ctx.input(|i| {
                 let cs = i.modifiers.ctrl && i.modifiers.shift;
+                let ca = i.modifiers.ctrl && i.modifiers.alt;
                 (
                     cs && i.key_pressed(egui::Key::W),
                     cs && i.key_pressed(egui::Key::M),
                     cs && i.key_pressed(egui::Key::I),
+                    cs && i.key_pressed(egui::Key::D),
+                    ca && i.key_pressed(egui::Key::Backtick),
+                    ca && i.key_pressed(egui::Key::Z),
                 )
             });
             if tog_w {
@@ -850,6 +858,30 @@ impl eframe::App for RustsecGuiApp {
             }
             if tog_i {
                 self.toggle_immersive();
+            }
+            if tog_d {
+                if let Some(tx) = &self.client_input_tx {
+                    let _ = tx.try_send(OutgoingInput::SwitchMonitor);
+                    self.show_toast("Switching Host Monitor (Ctrl+Shift+D)...");
+                }
+            }
+            if tog_detach {
+                self.input_forwarding_enabled = !self.input_forwarding_enabled;
+                self.show_toast(if self.input_forwarding_enabled {
+                    "Input Re-attached to Remote PC (Ctrl+Alt+Z)"
+                } else {
+                    "Input Detached — mouse & keyboard control local laptop (Ctrl+Alt+Z to re-attach)"
+                });
+            }
+            if tog_disc {
+                self.overlay_menu_open = false;
+                if self.is_fullscreen {
+                    self.is_fullscreen = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                self.disconnect_client();
+                self.remote_texture = None;
+                self.tab = ActiveTab::Computers;
             }
         }
 
@@ -1815,14 +1847,58 @@ impl eframe::App for RustsecGuiApp {
                                         if ui.button(imm_label).clicked() {
                                             self.toggle_immersive();
                                         }
+                                        if ui.button("Switch Monitor        Ctrl+Shift+D").clicked() {
+                                            self.overlay_menu_open = false;
+                                            if let Some(tx) = &self.client_input_tx {
+                                                let _ = tx.try_send(OutgoingInput::SwitchMonitor);
+                                                self.show_toast("Switching Host Monitor...");
+                                            }
+                                        }
+                                        if ui.button("Send Task Manager     Ctrl+Shift+Esc").clicked() {
+                                            self.overlay_menu_open = false;
+                                            if let Some(tx) = &self.client_input_tx {
+                                                for &(vk, p) in &[
+                                                    (0x11u16, true),
+                                                    (0x10, true),
+                                                    (0x1B, true),
+                                                    (0x1B, false),
+                                                    (0x10, false),
+                                                    (0x11, false),
+                                                ] {
+                                                    let _ = tx.try_send(OutgoingInput::Key(InputKeyEvent {
+                                                        vk_code: vk,
+                                                        scan_code: 0,
+                                                        pressed: p,
+                                                        extended: false,
+                                                    }));
+                                                }
+                                            }
+                                        }
                                         ui.separator();
                                         ui.checkbox(&mut self.show_hud, "Pin Stats Bar");
-                                        ui.checkbox(&mut self.input_forwarding_enabled, "Mouse & Keyboard Input");
+                                        ui.checkbox(&mut self.input_forwarding_enabled, "Mouse & Keyboard (Ctrl+Alt+Z)");
                                         if ui.checkbox(&mut self.audio_enabled, "Sound ON").changed() {
                                             if let Some(tx) = &self.client_input_tx {
                                                 let _ = tx.try_send(OutgoingInput::SetAudioEnabled(self.audio_enabled));
                                             }
                                         }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.clipboard_sync_enabled,
+                                                "Clipboard Sync (Ctrl+C / Ctrl+V)",
+                                            )
+                                            .changed()
+                                        {
+                                            if let Some(tx) = &self.client_input_tx {
+                                                let _ = tx.try_send(OutgoingInput::SetClipboardSync(
+                                                    self.clipboard_sync_enabled,
+                                                ));
+                                            }
+                                        }
+                                        ui.checkbox(
+                                            &mut self.hide_local_cursor,
+                                            "Hide Local Cursor (Game Mode)",
+                                        );
                                         ui.separator();
                                         ui.horizontal(|ui| {
                                             ui.label(format!("Zoom: {:.0}%", self.zoom_level * 100.0));
@@ -1923,6 +1999,14 @@ impl eframe::App for RustsecGuiApp {
                         );
 
                         if self.input_forwarding_enabled && !self.overlay_menu_open {
+                            // Parsec single-cursor polish:
+                            // Hide local laptop cursor while dragging a window/tab (when Windows DWM composites
+                            // the remote cursor into DXGI) OR when Hide Local Cursor (Game Mode) is enabled!
+                            let is_dragging = ui.input(|i| i.pointer.primary_down());
+                            if response.hovered() && (self.hide_local_cursor || is_dragging) {
+                                ctx.set_cursor_icon(egui::CursorIcon::None);
+                            }
+
                             if let Some(tx) = self.client_input_tx.as_ref() {
                                 if let Some(pos) = response.hover_pos() {
                                     let rect = response.rect;
@@ -1992,36 +2076,144 @@ impl eframe::App for RustsecGuiApp {
                                     }));
                                 }
 
-                                let key_events: Vec<InputKeyEvent> = ui.input(|i| {
+                                // Collect keyboard + clipboard events!
+                                // CRITICAL: egui intercepts Ctrl+C/X/V into Event::Copy/Cut/Paste instead of Event::Key!
+                                // Handling them explicitly + syncing clipboard text BEFORE injecting Ctrl+V gives
+                                // instant, zero-race Parsec-style copy/paste across Laptop <-> Home PC!
+                                let mut pending_clipboard_paste: Option<String> = None;
+                                let mut key_events: Vec<InputKeyEvent> = Vec::new();
+                                ui.input(|i| {
                                     let cs = i.modifiers.ctrl && i.modifiers.shift;
-                                    i.events
-                                        .iter()
-                                        .filter_map(|ev| match ev {
+                                    let ca = i.modifiers.ctrl && i.modifiers.alt;
+                                    for ev in &i.events {
+                                        match ev {
+                                            egui::Event::Copy => {
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x11,
+                                                    scan_code: 0,
+                                                    pressed: true,
+                                                    extended: false,
+                                                });
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x43, // C
+                                                    scan_code: 0,
+                                                    pressed: true,
+                                                    extended: false,
+                                                });
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x43,
+                                                    scan_code: 0,
+                                                    pressed: false,
+                                                    extended: false,
+                                                });
+                                                if !i.modifiers.ctrl {
+                                                    key_events.push(InputKeyEvent {
+                                                        vk_code: 0x11,
+                                                        scan_code: 0,
+                                                        pressed: false,
+                                                        extended: false,
+                                                    });
+                                                }
+                                            }
+                                            egui::Event::Cut => {
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x11,
+                                                    scan_code: 0,
+                                                    pressed: true,
+                                                    extended: false,
+                                                });
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x58, // X
+                                                    scan_code: 0,
+                                                    pressed: true,
+                                                    extended: false,
+                                                });
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x58,
+                                                    scan_code: 0,
+                                                    pressed: false,
+                                                    extended: false,
+                                                });
+                                                if !i.modifiers.ctrl {
+                                                    key_events.push(InputKeyEvent {
+                                                        vk_code: 0x11,
+                                                        scan_code: 0,
+                                                        pressed: false,
+                                                        extended: false,
+                                                    });
+                                                }
+                                            }
+                                            egui::Event::Paste(text) => {
+                                                if !text.is_empty() {
+                                                    pending_clipboard_paste = Some(text.clone());
+                                                }
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x11,
+                                                    scan_code: 0,
+                                                    pressed: true,
+                                                    extended: false,
+                                                });
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x56, // V
+                                                    scan_code: 0,
+                                                    pressed: true,
+                                                    extended: false,
+                                                });
+                                                key_events.push(InputKeyEvent {
+                                                    vk_code: 0x56,
+                                                    scan_code: 0,
+                                                    pressed: false,
+                                                    extended: false,
+                                                });
+                                                if !i.modifiers.ctrl {
+                                                    key_events.push(InputKeyEvent {
+                                                        vk_code: 0x11,
+                                                        scan_code: 0,
+                                                        pressed: false,
+                                                        extended: false,
+                                                    });
+                                                }
+                                            }
                                             egui::Event::Key {
                                                 key,
                                                 pressed,
-                                                repeat: false,
                                                 ..
                                             } => {
                                                 if cs
                                                     && matches!(
                                                         key,
-                                                        egui::Key::W | egui::Key::M | egui::Key::I
+                                                        egui::Key::W
+                                                            | egui::Key::M
+                                                            | egui::Key::I
+                                                            | egui::Key::D
                                                     )
                                                 {
-                                                    return None;
+                                                    continue;
                                                 }
-                                                egui_key_to_vk(*key).map(|(vk, ext)| InputKeyEvent {
-                                                    vk_code: vk,
-                                                    scan_code: 0,
-                                                    pressed: *pressed,
-                                                    extended: ext,
-                                                })
+                                                if ca
+                                                    && matches!(
+                                                        key,
+                                                        egui::Key::Backtick | egui::Key::Z
+                                                    )
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some((vk, ext)) = egui_key_to_vk(*key) {
+                                                    key_events.push(InputKeyEvent {
+                                                        vk_code: vk,
+                                                        scan_code: 0,
+                                                        pressed: *pressed,
+                                                        extended: ext,
+                                                    });
+                                                }
                                             }
-                                            _ => None,
-                                        })
-                                        .collect()
+                                            _ => {}
+                                        }
+                                    }
                                 });
+                                if let Some(paste_text) = pending_clipboard_paste {
+                                    let _ = tx.try_send(OutgoingInput::SendClipboard(paste_text));
+                                }
                                 for kev in key_events {
                                     let _ = tx.try_send(OutgoingInput::Key(kev));
                                 }
@@ -2109,14 +2301,15 @@ fn egui_key_to_vk(key: egui::Key) -> Option<(u16, bool)> {
         Key::PageUp => (0x21, true),
         Key::PageDown => (0x22, true),
         Key::Minus => (0xBD, false),
-        Key::Plus => (0xBB, false),
+        Key::Plus | Key::Equals => (0xBB, false),
         Key::Comma => (0xBC, false),
         Key::Period => (0xBE, false),
-        Key::Slash => (0xBF, false),
-        Key::Semicolon => (0xBA, false),
+        Key::Slash | Key::Questionmark => (0xBF, false),
+        Key::Semicolon | Key::Colon => (0xBA, false),
+        Key::Quote => (0xDE, false),
         Key::OpenBracket => (0xDB, false),
         Key::CloseBracket => (0xDD, false),
-        Key::Backslash => (0xDC, false),
+        Key::Backslash | Key::Pipe => (0xDC, false),
         Key::Backtick => (0xC0, false),
         _ => return None,
     })

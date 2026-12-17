@@ -132,7 +132,7 @@ impl RustsecTransport {
     pub fn target_bitrate_kbps(&self) -> u32 {
         let kbps = self.congestion.snapshot().target_bitrate_kbps;
         if self.path_kind == PathKind::WssRelay {
-            kbps.clamp(1_500, 5_500)
+            kbps.clamp(3_500, 10_000)
         } else {
             kbps
         }

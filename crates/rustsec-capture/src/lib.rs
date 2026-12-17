@@ -1,4 +1,5 @@
 pub mod audio_wasapi;
+pub mod clipboard;
 pub mod codec;
 pub mod dxgi;
 pub mod gpu_convert;

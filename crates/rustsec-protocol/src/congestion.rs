@@ -86,14 +86,13 @@ impl CongestionController {
         }
     }
 
-    /// Dedicated anti-bufferbloat profile for WSS TCP/TLS Relay tunnels (e.g. Cloudflare):
-    /// Allows bitrate to smoothly scale down to 1.5 Mbps whenever TCP queuing grows > 14 ms
-    /// so RTT stays pinned near baseline (~50ms) instead of spiking to 600ms!
+    /// Dedicated WSS Relay profile tuned for Indonesia <-> Cloudflare Singapore:
+    /// Keeps sharp 1080p text (3.5-10 Mbps) without panicking on normal 15-35ms internet jitter!
     pub fn new_wss_relay() -> Self {
         let cfg = CongestionConfig {
-            min_bitrate_kbps: 1_500,
-            max_bitrate_kbps: 5_500,
-            initial_bitrate_kbps: 3_200,
+            min_bitrate_kbps: 3_500,
+            max_bitrate_kbps: 10_000,
+            initial_bitrate_kbps: 6_500,
             target_fps: 60,
             max_fec_ratio: 0.0,
         };
@@ -157,21 +156,21 @@ impl CongestionController {
                 .min(self.cfg.max_bitrate_kbps as f32);
             self.stable_ticks += 1;
         } else {
-            // WAN path: aggressive bufferbloat protection!
-            let high_queue = queuing_delay_us > 14_000.0; // >14ms queue growth
-            let high_loss = self.loss_rate > 0.015; // >1.5% loss
+            // WAN path: tolerate normal 15-40ms internet/Cloudflare jitter so bitrate stays sharp!
+            // Only cut bitrate when real queuing bloat exceeds 55ms or packet loss > 1.5%.
+            let high_queue = queuing_delay_us > 55_000.0;
+            let high_loss = self.loss_rate > 0.015;
 
             if high_queue || high_loss {
                 self.stable_ticks = 0;
-                // Multiplicative decrease before input lag spikes
-                let cut_factor = if self.loss_rate > 0.05 || queuing_delay_us > 35_000.0 {
-                    0.72
+                let cut_factor = if self.loss_rate > 0.05 || queuing_delay_us > 120_000.0 {
+                    0.82
                 } else {
-                    0.85
+                    0.91
                 };
-                // On WAN (min_rtt > 15ms), always allow dropping down to 1.5 Mbps even if user picked GameLan!
+                // Keep crisp minimum quality (3.5 Mbps floor on WAN) unless severe packet loss occurs
                 let effective_min = if self.min_rtt_us > 15_000.0 {
-                    self.cfg.min_bitrate_kbps.min(1_500) as f32
+                    self.cfg.min_bitrate_kbps.min(3_500) as f32
                 } else {
                     self.cfg.min_bitrate_kbps as f32
                 };
@@ -180,11 +179,11 @@ impl CongestionController {
                 // Scale FEC dynamically above observed loss rate
                 let desired_fec = (self.loss_rate * 2.5 + 0.08).min(self.cfg.max_fec_ratio);
                 self.fec_ratio = self.fec_ratio.max(desired_fec);
-            } else if queuing_delay_us < 6_000.0 && self.loss_rate < 0.004 {
+            } else if queuing_delay_us < 28_000.0 && self.loss_rate < 0.005 {
                 self.stable_ticks += 1;
-                if self.stable_ticks >= 3 {
-                    // Gentle additive + small multiplicative probe upward
-                    self.target_bitrate_kbps = (self.target_bitrate_kbps * 1.04 + 350.0)
+                if self.stable_ticks >= 2 {
+                    // Smooth ramp back up toward crisp peak bitrate
+                    self.target_bitrate_kbps = (self.target_bitrate_kbps * 1.07 + 450.0)
                         .min(self.cfg.max_bitrate_kbps as f32);
                     self.fec_ratio = (self.fec_ratio * 0.92).max(0.04);
                 }

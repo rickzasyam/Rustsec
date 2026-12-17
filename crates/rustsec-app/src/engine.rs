@@ -263,6 +263,9 @@ pub enum OutgoingInput {
     Mouse(InputMouseEvent),
     Key(InputKeyEvent),
     SetAudioEnabled(bool),
+    SetClipboardSync(bool),
+    SendClipboard(String),
+    SwitchMonitor,
     Disconnect,
 }
 
@@ -673,6 +676,8 @@ pub async fn run_host_service(
         let transport_congested = Arc::new(AtomicBool::new(false));
         // Live codec negotiation from client: 0 = default, 1 = H.264, 2 = HEVC
         let requested_codec = Arc::new(AtomicU8::new(0));
+        // Parsec-style Ctrl+Shift+D multi-monitor switcher
+        let switch_monitor_flag = Arc::new(AtomicBool::new(false));
         let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(2);
         let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(32);
 
@@ -683,6 +688,7 @@ pub async fn run_host_service(
             let br_t = Arc::clone(&target_bitrate_atomic);
             let congested_t = Arc::clone(&transport_congested);
             let req_codec_t = Arc::clone(&requested_codec);
+            let switch_mon_t = Arc::clone(&switch_monitor_flag);
             let shared_t = Arc::clone(&shared);
             // Smooth 60fps pacing over WSS Relay avoids TCP burst jitter; full 120fps on Direct LAN/WAN!
             let is_wss_relay = path_kind == PathKind::WssRelay;
@@ -756,8 +762,56 @@ pub async fn run_host_service(
                         let mut flush_tail_frames = 3u8;
 
                         let mut active_prefer_hevc = true;
+                        let mut monitor_idx = 0u32;
 
                         while !stop_t.load(Ordering::Relaxed) {
+                            // Parsec Ctrl+Shift+D: live cycle through connected Host monitors!
+                            if switch_mon_t.swap(false, Ordering::Relaxed) {
+                                let next_idx = monitor_idx + 1;
+                                let picked = rustsec_capture::dxgi::DxgiCapturer::new(next_idx)
+                                    .map(|c| (next_idx, c))
+                                    .or_else(|_| {
+                                        rustsec_capture::dxgi::DxgiCapturer::new(0).map(|c| (0, c))
+                                    });
+                                if let Ok((new_idx, new_cap)) = picked {
+                                    monitor_idx = new_idx;
+                                    cap = new_cap;
+                                    let (nw, nh) = calc_out_size(cap.width, cap.height);
+                                    if let Ok(new_conv) =
+                                        rustsec_capture::gpu_convert::GpuBgraToNv12::new(
+                                            cap.device(),
+                                            cap.context(),
+                                            cap.width,
+                                            cap.height,
+                                            nw,
+                                            nh,
+                                        )
+                                    {
+                                        conv = new_conv;
+                                        if let Ok(new_enc) =
+                                            rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                                                cap.device(),
+                                                conv.out_width,
+                                                conv.out_height,
+                                                target_fps,
+                                                br_t.load(Ordering::Relaxed),
+                                                active_prefer_hevc,
+                                            )
+                                        {
+                                            enc = new_enc;
+                                            enc.force_keyframe();
+                                            flush_tail_frames = 4;
+                                            shared_t.lock().unwrap().log(format!(
+                                                "Switched capture display to Monitor #{} ({}x{})",
+                                                monitor_idx + 1,
+                                                cap.width,
+                                                cap.height
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+
                             // Live codec switch when Client reports its hardware decoder capability (e.g. Intel UHD -> H.264!)
                             let req_c = req_codec_t.swap(0, Ordering::Relaxed);
                             if req_c == 1 || req_c == 2 {
@@ -813,7 +867,9 @@ pub async fn run_host_service(
                                 Err(_) => {
                                     // Auto-recover from DXGI_ERROR_ACCESS_LOST (UAC / Admin window / fullscreen game switch)
                                     std::thread::sleep(Duration::from_millis(40));
-                                    if let Ok(new_cap) = rustsec_capture::dxgi::DxgiCapturer::new(0) {
+                                    if let Ok(new_cap) = rustsec_capture::dxgi::DxgiCapturer::new(monitor_idx)
+                                        .or_else(|_| rustsec_capture::dxgi::DxgiCapturer::new(0))
+                                    {
                                         cap = new_cap;
                                         let (nw, nh) = calc_out_size(cap.width, cap.height);
                                         if let Ok(new_conv) =
@@ -932,6 +988,9 @@ pub async fn run_host_service(
         };
 
         let mut rumble_ticker = tokio::time::interval(Duration::from_millis(25));
+        let mut clip_ticker = tokio::time::interval(Duration::from_millis(250));
+        let mut last_host_clip_seq = rustsec_capture::clipboard::clipboard_sequence_number();
+        let mut last_host_clip_text = String::new();
         let mut watchdog = tokio::time::interval(Duration::from_secs(1));
         let mut last_client_seen = Instant::now();
         let mut fps_counter = 0u32;
@@ -994,6 +1053,18 @@ pub async fn run_host_service(
                                                     )
                                                 };
                                                 append_live_perf_log(&format!("{host_snap} | CLIENT: {text}"));
+                                            } else if tag == 3 {
+                                                // Parsec Bi-Directional Clipboard Sync: Client -> Host
+                                                if text != last_host_clip_text {
+                                                    last_host_clip_text = text.to_string();
+                                                    if rustsec_capture::clipboard::set_clipboard_text(text) {
+                                                        last_host_clip_seq =
+                                                            rustsec_capture::clipboard::clipboard_sequence_number();
+                                                    }
+                                                }
+                                            } else if tag == 4 {
+                                                // Parsec Ctrl+Shift+D: Switch Host Monitor
+                                                switch_monitor_flag.store(true, Ordering::Relaxed);
                                             }
                                         }
                                     }
@@ -1015,6 +1086,21 @@ pub async fn run_host_service(
                 }
                 Some(audio_pkt) = audio_rx.recv() => {
                     let _ = transport.send_audio_packet(&audio_pkt).await;
+                }
+                _ = clip_ticker.tick() => {
+                    let seq = rustsec_capture::clipboard::clipboard_sequence_number();
+                    if seq != last_host_clip_seq {
+                        last_host_clip_seq = seq;
+                        if let Some(txt) = rustsec_capture::clipboard::get_clipboard_text(48_000) {
+                            if txt != last_host_clip_text {
+                                last_host_clip_text = txt.clone();
+                                let mut pkt = Vec::with_capacity(1 + txt.len());
+                                pkt.push(3u8);
+                                pkt.extend_from_slice(txt.as_bytes());
+                                let _ = transport.send_bridge_payload(&pkt).await;
+                            }
+                        }
+                    }
                 }
                 _ = rumble_ticker.tick() => {
                     transport_congested.store(transport.is_send_congested(), Ordering::Relaxed);
@@ -1347,17 +1433,18 @@ async fn run_client_loop(
                 let mut fps_window = Instant::now();
 
                 while let Ok(first_frame) = dec_rx.recv() {
-                    // Drain any queued burst frames immediately: decode intermediate P-frames purely in DXVA VRAM
-                    // (~0.5ms, DPB 100% intact) and ONLY run the 10ms GPU->CPU RGBA readback on the LATEST live frame!
+                    // Drain queued frames; display EVERY frame smoothly during normal Cloudflare bursts (<=10 frames)
+                    // so output stays 50-60 FPS! Only skip GPU->CPU readback on oldest frames if an extreme
+                    // emergency backlog (>10 frames) builds up (keeps DPB 100% intact with 0 drops!).
                     let mut batch = Vec::with_capacity(4);
                     batch.push(first_frame);
                     while let Ok(more) = dec_rx.try_recv() {
                         batch.push(more);
                     }
-                    let last_idx = batch.len() - 1;
+                    let batch_len = batch.len();
 
                     for (idx, frame) in batch.into_iter().enumerate() {
-                        let skip_readback = idx < last_idx;
+                        let skip_readback = batch_len > 10 && idx + 4 < batch_len;
                         let decoded_rgba: Option<(usize, usize, Vec<u8>, u32)> = match frame.codec {
                             VideoCodec::RawBgraScaledLz4 | VideoCodec::LosslessTileLz4 => {
                                 if skip_readback {
@@ -1474,7 +1561,11 @@ async fn run_client_loop(
     }
 
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
+    let mut clip_interval = tokio::time::interval(Duration::from_millis(250));
     let mut telemetry_interval = tokio::time::interval(Duration::from_secs(2));
+    let mut clipboard_sync_enabled = true;
+    let mut last_client_clip_seq = rustsec_capture::clipboard::clipboard_sequence_number();
+    let mut last_client_clip_text = String::new();
     let mut ack_ticks = 0u32;
     let mut pending_echo_ts: Option<(u32, Instant)> = None;
     let mut rx_frames_in_window = 0u32;
@@ -1493,9 +1584,43 @@ async fn run_client_loop(
                     OutgoingInput::SetAudioEnabled(en) => {
                         audio_enabled.store(en, Ordering::Relaxed);
                     }
+                    OutgoingInput::SetClipboardSync(en) => {
+                        clipboard_sync_enabled = en;
+                    }
+                    OutgoingInput::SendClipboard(txt) => {
+                        if clipboard_sync_enabled && !txt.is_empty() && txt.len() <= 48_000 {
+                            last_client_clip_text = txt.clone();
+                            last_client_clip_seq =
+                                rustsec_capture::clipboard::clipboard_sequence_number();
+                            let mut pkt = Vec::with_capacity(1 + txt.len());
+                            pkt.push(3u8);
+                            pkt.extend_from_slice(txt.as_bytes());
+                            let _ = transport.send_bridge_payload(&pkt).await;
+                        }
+                    }
+                    OutgoingInput::SwitchMonitor => {
+                        let _ = transport.send_bridge_payload(&[4u8]).await;
+                    }
                     OutgoingInput::Disconnect => {
                         let _ = transport.send_disconnect().await;
                         break;
+                    }
+                }
+            }
+            _ = clip_interval.tick() => {
+                if clipboard_sync_enabled {
+                    let seq = rustsec_capture::clipboard::clipboard_sequence_number();
+                    if seq != last_client_clip_seq {
+                        last_client_clip_seq = seq;
+                        if let Some(txt) = rustsec_capture::clipboard::get_clipboard_text(48_000) {
+                            if txt != last_client_clip_text {
+                                last_client_clip_text = txt.clone();
+                                let mut pkt = Vec::with_capacity(1 + txt.len());
+                                pkt.push(3u8);
+                                pkt.extend_from_slice(txt.as_bytes());
+                                let _ = transport.send_bridge_payload(&pkt).await;
+                            }
+                        }
                     }
                 }
             }
@@ -1596,6 +1721,21 @@ async fn run_client_loop(
                         }
                         ReceivedEvent::AudioData(audio_pkt) => {
                             let _ = aud_tx.try_send(audio_pkt);
+                        }
+                        ReceivedEvent::BridgePayload(payload) => {
+                            if clipboard_sync_enabled {
+                                if let Some((&3, body)) = payload.split_first() {
+                                    if let Ok(text) = std::str::from_utf8(body) {
+                                        if text != last_client_clip_text {
+                                            last_client_clip_text = text.to_string();
+                                            if rustsec_capture::clipboard::set_clipboard_text(text) {
+                                                last_client_clip_seq =
+                                                    rustsec_capture::clipboard::clipboard_sequence_number();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         ReceivedEvent::Disconnect => break,
                         _ => {}
