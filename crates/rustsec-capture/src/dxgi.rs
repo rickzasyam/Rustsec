@@ -167,6 +167,13 @@ impl DxgiCapturer {
             return Err(err.into());
         }
 
+        // CRITICAL: Skip pointer-only updates (AccumulatedFrames == 0) once we have our initial frame!
+        // Otherwise moving the mouse on a static desktop blasts 60 redundant full frames/sec and chokes WAN/WSS!
+        if frame_info.AccumulatedFrames == 0 && self.gpu_copy_tex.is_some() {
+            let _ = unsafe { self.duplication.ReleaseFrame() };
+            return Ok(None);
+        }
+
         let res = (|| -> Result<(ID3D11Texture2D, u32)> {
             let desktop_resource =
                 resource.ok_or_else(|| anyhow!("DXGI returned empty desktop resource"))?;
@@ -309,6 +316,13 @@ impl DxgiCapturer {
                 return Err(anyhow!("DXGI_ERROR_ACCESS_LOST (desktop switched/UAC)"));
             }
             return Err(err.into());
+        }
+
+        // CRITICAL: Skip pointer-only updates (AccumulatedFrames == 0) once we have our initial frame!
+        // Otherwise moving the mouse on a static desktop blasts 60 redundant full frames/sec and chokes WAN/WSS!
+        if frame_info.AccumulatedFrames == 0 && self.gpu_copy_tex.is_some() {
+            let _ = unsafe { self.duplication.ReleaseFrame() };
+            return Ok(None);
         }
 
         let res = (|| -> Result<CapturedFrame> {

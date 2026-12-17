@@ -11,29 +11,31 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 enum class TouchControlMode {
-    /** Chrome Remote Desktop Trackpad: visible floating cursor, slide=move cursor, tap=LMB at cursor, 2-finger tap=RMB, pinch=zoom */
+    /** Chrome Remote Desktop Trackpad: crisp small cursor stays centered when zoomed while desktop glides beneath it! */
     TRACKPAD,
-    /** Chrome Remote Desktop Direct Touch: no cursor overlay, tap directly where you want to click, long-press=RMB, pinch=zoom */
+    /** Chrome Remote Desktop Direct Touch: hidden cursor, tap directly on any pixel, long-press=RMB, pinch=zoom */
     TOUCH_DIRECT,
-    /** Gamepad Mode (EasySMX M15): 1.0x fullscreen locked, no cursor, ignores accidental palm touches */
+    /** Gamepad Mode (EasySMX M15): 1.0x fullscreen locked, hidden cursor, ignores palm touches */
     GAME_LOCKED
 }
 
 /**
- * Custom GPU-accelerated TextureView implementing Chrome Remote Desktop-style navigation:
- * - Cursor (Trackpad) Mode: visible crisp cursor, smooth relative trackpad motion, auto-pan when zoomed,
- *   0ms-delay tap = Left Click at cursor, double-tap = Double Click, long-press+drag = Left Drag,
- *   2-finger tap = Right Click, 2-finger pinch = Zoom (1x-5x), 2-finger swipe = Pan (when zoomed) or Scroll (at 1x).
- * - Direct Touch Mode: hidden cursor, tap directly on any pixel (even zoomed 5x!), long-press = Right Click,
- *   1-finger drag = Left Drag, 2-finger pinch/pan/scroll.
- * - Game 120Hz Mode: 1.0x locked for EasySMX M15.
+ * Custom GPU-accelerated TextureView implementing authentic Chrome Remote Desktop navigation:
+ * - Cursor (Trackpad) Mode:
+ *   - Clean small desktop cursor with zero distracting click effects.
+ *   - When zoomed in (1.2x - 5.0x), the cursor stays anchored at the center of the phone screen
+ *     while the zoomed PC desktop pans smoothly underneath it (and glides smoothly to edges/corners!).
+ *   - 1-finger tap = Left Click at cursor (0ms lag, native double-click!), 2-finger tap = Right Click,
+ *     long-press + slide = Left Drag, 2-finger swipe = Mouse Wheel Scroll, 2-finger pinch = Zoom (1x-5x).
+ * - Direct Touch Mode: hidden cursor, tap directly where you want to click, long-press = Right Click,
+ *   1-finger drag = Left Drag, 2-finger pinch = Zoom, 2-finger swipe = Pan (when zoomed) or Scroll (at 1x).
+ * - Game 120Hz Mode: 1.0x locked fullscreen for EasySMX M15.
  */
 class ZoomableStreamView(
     context: Context,
     private val onMouseEvent: (absolute: Boolean, x: Int, y: Int, buttons: Int, wheelDelta: Int) -> Unit,
     private val onZoomChanged: (scale: Float) -> Unit,
-    private val onCursorVisualUpdate: (screenX: Float, screenY: Float, visible: Boolean, dragging: Boolean) -> Unit,
-    private val onClickFeedback: (isRightClick: Boolean) -> Unit
+    private val onCursorVisualUpdate: (screenX: Float, screenY: Float, visible: Boolean) -> Unit
 ) : TextureView(context) {
 
     var controlMode: TouchControlMode = TouchControlMode.TRACKPAD
@@ -43,6 +45,8 @@ class ZoomableStreamView(
             isDraggingDirect = false
             if (value == TouchControlMode.GAME_LOCKED) {
                 resetZoom()
+            } else if (value == TouchControlMode.TRACKPAD && zoomScale > 1.02f) {
+                centerViewportOnCursor()
             }
             emitCursorVisual()
         }
@@ -52,6 +56,8 @@ class ZoomableStreamView(
     private var zoomScale = 1.0f
     private var panX = 0f
     private var panY = 0f
+    private var baseScaleX = 1.0f
+    private var baseScaleY = 1.0f
 
     // Normalized Windows desktop cursor position (0..65535)
     private var cursorNormX = 32768f
@@ -80,12 +86,18 @@ class ZoomableStreamView(
                 if (controlMode == TouchControlMode.GAME_LOCKED) return false
                 val oldScale = zoomScale
                 zoomScale = (zoomScale * detector.scaleFactor).coerceIn(1.0f, 5.0f)
-                val factor = zoomScale / oldScale
-                val fx = detector.focusX
-                val fy = detector.focusY
-                panX = fx - (fx - panX) * factor
-                panY = fy - (fy - panY) * factor
-                clampPanAndApply()
+
+                if (controlMode == TouchControlMode.TRACKPAD) {
+                    // In Cursor Mode, zoom cleanly around the centered cursor just like Chrome Remote Desktop!
+                    centerViewportOnCursor()
+                } else {
+                    val factor = zoomScale / oldScale
+                    val fx = detector.focusX
+                    val fy = detector.focusY
+                    panX = fx - (fx - panX) * factor
+                    panY = fy - (fy - panY) * factor
+                    clampPanAndApply()
+                }
                 onZoomChanged(zoomScale)
                 return true
             }
@@ -95,7 +107,6 @@ class ZoomableStreamView(
     private val gestureDetector = GestureDetector(
         context,
         object : GestureDetector.SimpleOnGestureListener() {
-            // 0ms instant click (no 300ms onSingleTapConfirmed delay -> snappy single & native double-clicks!)
             override fun onSingleTapUp(e: MotionEvent): Boolean {
                 if (controlMode == TouchControlMode.GAME_LOCKED || isTwoFingerGesture || isDraggingDirect) return false
                 val (nx, ny) = if (controlMode == TouchControlMode.TRACKPAD) {
@@ -103,29 +114,22 @@ class ZoomableStreamView(
                 } else {
                     mapViewPointToDesktop(e.x, e.y)
                 }
-                // Move -> Press -> Release cleanly so Windows registers click on exact target even on first tap
-                onMouseEvent(true, nx, ny, 0x00, 0)
                 onMouseEvent(true, nx, ny, 0x01, 0)
                 postDelayed({ onMouseEvent(true, nx, ny, 0x00, 0) }, 35)
-                if (controlMode == TouchControlMode.TRACKPAD) {
-                    onClickFeedback(false)
-                }
                 return true
             }
 
             override fun onLongPress(e: MotionEvent) {
                 if (controlMode == TouchControlMode.GAME_LOCKED || isTwoFingerGesture) return
                 if (controlMode == TouchControlMode.TRACKPAD) {
-                    // Trackpad Long-Press = Grab & Drag (move windows, scrub timeline, highlight text!)
+                    // Trackpad Long-Press = Left-Button Grab & Drag
                     val nx = cursorNormX.roundToInt().coerceIn(0, 65535)
                     val ny = cursorNormY.roundToInt().coerceIn(0, 65535)
                     isTrackpadDragging = true
                     onMouseEvent(true, nx, ny, 0x01, 0)
-                    emitCursorVisual()
                 } else {
-                    // Direct Touch Long-Press = Right Click at exact touched pixel!
+                    // Direct Touch Long-Press = Right Click
                     val (nx, ny) = mapViewPointToDesktop(e.x, e.y)
-                    onMouseEvent(true, nx, ny, 0x00, 0)
                     onMouseEvent(true, nx, ny, 0x02, 0)
                     postDelayed({ onMouseEvent(true, nx, ny, 0x00, 0) }, 45)
                 }
@@ -137,7 +141,13 @@ class ZoomableStreamView(
         if (w > 0 && h > 0 && (w != videoWidth || h != videoHeight)) {
             videoWidth = w
             videoHeight = h
-            post { clampPanAndApply() }
+            post {
+                if (controlMode == TouchControlMode.TRACKPAD && zoomScale > 1.02f) {
+                    centerViewportOnCursor()
+                } else {
+                    clampPanAndApply()
+                }
+            }
         }
     }
 
@@ -153,18 +163,16 @@ class ZoomableStreamView(
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        clampPanAndApply()
+        if (controlMode == TouchControlMode.TRACKPAD && zoomScale > 1.02f) {
+            centerViewportOnCursor()
+        } else {
+            clampPanAndApply()
+        }
     }
 
-    private fun clampPanAndApply() {
-        val vw = width.toFloat()
-        val vh = height.toFloat()
-        if (vw <= 0f || vh <= 0f) return
-
+    private fun computeBaseScale(vw: Float, vh: Float) {
         val videoAspect = videoWidth.toFloat() / videoHeight.toFloat()
         val viewAspect = vw / vh
-        val baseScaleX: Float
-        val baseScaleY: Float
         if (videoAspect > viewAspect) {
             baseScaleX = 1.0f
             baseScaleY = viewAspect / videoAspect
@@ -172,6 +180,31 @@ class ZoomableStreamView(
             baseScaleX = videoAspect / viewAspect
             baseScaleY = 1.0f
         }
+    }
+
+    /**
+     * Chrome Remote Desktop camera behavior:
+     * Places the zoomed PC desktop so the cursor stays locked right at the center of the phone screen,
+     * clamping neatly at desktop edges so you can still slide the cursor into every corner/taskbar!
+     */
+    private fun centerViewportOnCursor() {
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        computeBaseScale(vw, vh)
+
+        val cursorScaledX = (cursorNormX / 65535f) * vw * baseScaleX * zoomScale
+        val cursorScaledY = (cursorNormY / 65535f) * vh * baseScaleY * zoomScale
+        panX = vw * 0.5f - cursorScaledX
+        panY = vh * 0.5f - cursorScaledY
+        clampPanAndApply()
+    }
+
+    private fun clampPanAndApply() {
+        val vw = width.toFloat()
+        val vh = height.toFloat()
+        if (vw <= 0f || vh <= 0f) return
+        computeBaseScale(vw, vh)
 
         val scaledW = vw * baseScaleX * zoomScale
         val scaledH = vh * baseScaleY * zoomScale
@@ -217,27 +250,7 @@ class ZoomableStreamView(
         if (width <= 0 || height <= 0) return
         val visible = controlMode == TouchControlMode.TRACKPAD
         val (sx, sy) = mapDesktopToScreen(cursorNormX, cursorNormY)
-        onCursorVisualUpdate(sx, sy, visible, isTrackpadDragging)
-    }
-
-    /** When zoomed in during Trackpad mode, smoothly pan camera if cursor approaches the screen edge! */
-    private fun autoPanForZoomedCursor() {
-        if (zoomScale <= 1.03f || width <= 0 || height <= 0) return
-        val (sx, sy) = mapDesktopToScreen(cursorNormX, cursorNormY)
-        val marginX = width * 0.14f
-        val marginY = height * 0.16f
-        var adjustX = 0f
-        var adjustY = 0f
-        if (sx < marginX) adjustX = marginX - sx
-        else if (sx > width - marginX) adjustX = (width - marginX) - sx
-        if (sy < marginY) adjustY = marginY - sy
-        else if (sy > height - marginY) adjustY = (height - marginY) - sy
-
-        if (abs(adjustX) > 0.5f || abs(adjustY) > 0.5f) {
-            panX += adjustX
-            panY += adjustY
-            clampPanAndApply()
-        }
+        onCursorVisualUpdate(sx, sy, visible)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -273,7 +286,6 @@ class ZoomableStreamView(
                     if (isTrackpadDragging) {
                         isTrackpadDragging = false
                         onMouseEvent(true, cursorNormX.roundToInt(), cursorNormY.roundToInt(), 0x00, 0)
-                        emitCursorVisual()
                     }
                 }
             }
@@ -289,13 +301,13 @@ class ZoomableStreamView(
                     lastMidY = midY
 
                     if (!scaleDetector.isInProgress) {
-                        if (zoomScale > 1.03f) {
-                            // 2-finger pan across zoomed desktop!
+                        if (controlMode == TouchControlMode.TOUCH_DIRECT && zoomScale > 1.03f) {
+                            // Direct Touch: 2-finger pan across zoomed desktop
                             panX += dx
                             panY += dy
                             clampPanAndApply()
                         } else if (abs(dy) > 3f) {
-                            // 2-finger vertical scroll wheel!
+                            // Trackpad (always!) & Direct Touch at 1x: smooth 2-finger mouse wheel scroll!
                             val wheel = (dy * 3.5f).roundToInt().coerceIn(-360, 360)
                             val nx = cursorNormX.roundToInt().coerceIn(0, 65535)
                             val ny = cursorNormY.roundToInt().coerceIn(0, 65535)
@@ -309,18 +321,25 @@ class ZoomableStreamView(
                     lastTouchY = event.y
 
                     if (controlMode == TouchControlMode.TRACKPAD) {
-                        // Chrome Remote Desktop smooth trackpad cursor glide + edge auto-pan when zoomed!
-                        val sensX = (65535f / width.coerceAtLeast(1)) * 1.25f / zoomScale
-                        val sensY = (65535f / height.coerceAtLeast(1)) * 1.25f / zoomScale
+                        // Scale sensitivity directly to visible screen pixels so 1x..5x feels buttery & exact!
+                        val scaledW = (width.coerceAtLeast(1) * baseScaleX * zoomScale).coerceAtLeast(1f)
+                        val scaledH = (height.coerceAtLeast(1) * baseScaleY * zoomScale).coerceAtLeast(1f)
+                        val sensX = (65535f / scaledW) * 1.15f
+                        val sensY = (65535f / scaledH) * 1.15f
                         cursorNormX = (cursorNormX + dx * sensX).coerceIn(0f, 65535f)
                         cursorNormY = (cursorNormY + dy * sensY).coerceIn(0f, 65535f)
+
                         val btns = if (isTrackpadDragging) 0x01 else 0x00
                         onMouseEvent(true, cursorNormX.roundToInt(), cursorNormY.roundToInt(), btns, 0)
-                        autoPanForZoomedCursor()
-                        emitCursorVisual()
+
+                        if (zoomScale > 1.02f) {
+                            // Keep cursor locked at center while PC desktop glides underneath!
+                            centerViewportOnCursor()
+                        } else {
+                            emitCursorVisual()
+                        }
                     } else {
-                        // Direct Touch mode: only start 1-finger Left-Drag once moved past system touchSlop
-                        // so normal thumb taps never accidentally double-click!
+                        // Direct Touch mode: start 1-finger Left-Drag only once moved past system touchSlop
                         val totalDist = abs(event.x - downTouchX) + abs(event.y - downTouchY)
                         if (isDraggingDirect || totalDist > touchSlop) {
                             isDraggingDirect = true
@@ -332,19 +351,15 @@ class ZoomableStreamView(
             }
 
             MotionEvent.ACTION_POINTER_UP -> {
-                // Quick 2-finger tap = Right Click at cursor!
+                // Quick 2-finger tap = Right Click (clean, no visual wave)
                 if (isTwoFingerGesture && event.pointerCount == 2 &&
                     System.currentTimeMillis() - twoFingerStartTime < 280 &&
                     twoFingerMoved < 35f
                 ) {
                     val nx = cursorNormX.roundToInt().coerceIn(0, 65535)
                     val ny = cursorNormY.roundToInt().coerceIn(0, 65535)
-                    onMouseEvent(true, nx, ny, 0x00, 0)
                     onMouseEvent(true, nx, ny, 0x02, 0)
                     postDelayed({ onMouseEvent(true, nx, ny, 0x00, 0) }, 40)
-                    if (controlMode == TouchControlMode.TRACKPAD) {
-                        onClickFeedback(true)
-                    }
                 }
             }
 
@@ -357,7 +372,6 @@ class ZoomableStreamView(
                 if (isTrackpadDragging) {
                     isTrackpadDragging = false
                     onMouseEvent(true, cursorNormX.roundToInt(), cursorNormY.roundToInt(), 0x00, 0)
-                    emitCursorVisual()
                 }
                 isTwoFingerGesture = false
             }

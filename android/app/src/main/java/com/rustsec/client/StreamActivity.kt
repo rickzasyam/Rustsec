@@ -83,11 +83,8 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
                 currentZoom = scale
                 refreshHudText()
             },
-            onCursorVisualUpdate = { sx, sy, visible, dragging ->
-                cursorOverlay.updateCursor(sx, sy, visible, dragging)
-            },
-            onClickFeedback = { isRight ->
-                cursorOverlay.triggerClickRipple(isRight)
+            onCursorVisualUpdate = { sx, sy, visible ->
+                cursorOverlay.updateCursor(sx, sy, visible)
             }
         ).apply {
             surfaceTextureListener = this@StreamActivity

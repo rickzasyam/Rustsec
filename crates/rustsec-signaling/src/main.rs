@@ -99,7 +99,7 @@ async fn handle_ws_client(
     let ws = accept_async(stream).await?;
     let (mut ws_tx, mut ws_rx) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<SignalToClient>();
-    let (bin_tx, mut bin_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (bin_tx, mut bin_rx) = mpsc::channel::<Vec<u8>>(1024);
 
     let writer = tokio::spawn(async move {
         loop {
@@ -157,9 +157,9 @@ async fn handle_ws_client(
                         }
                     };
                     if let Some(dest) = peer_tx_opt {
-                        // Propagate real TCP backpressure instead of randomly dropping HEVC shards mid-frame!
+                        // NEVER drop HEVC shards over WSS Relay while peer is alive — propagate clean backpressure!
                         let _ = tokio::time::timeout(
-                            std::time::Duration::from_millis(250),
+                            std::time::Duration::from_secs(5),
                             dest.send(bytes.to_vec()),
                         )
                         .await;

@@ -481,7 +481,8 @@ pub async fn run_host_service(
             let br_t = Arc::clone(&target_bitrate_atomic);
             let shared_t = Arc::clone(&shared);
             // Smooth 60fps pacing over WSS Relay avoids TCP burst jitter; full 120fps on Direct LAN/WAN!
-            let target_fps = if path_kind == PathKind::WssRelay {
+            let is_wss_relay = path_kind == PathKind::WssRelay;
+            let target_fps = if is_wss_relay {
                 profile.target_fps.clamp(30, 60)
             } else {
                 profile.target_fps.clamp(30, 120)
@@ -496,13 +497,24 @@ pub async fn run_host_service(
                             shared_t.lock().unwrap().log("DXGI capture init failed.");
                             return;
                         };
+                        // On WSS Relay, scale >1080p monitors (e.g. 2560x1440) down to 1080p in RTX 3070 VRAM
+                        // (0.15ms, zero CPU) to match mobile screens & cut WAN bandwidth by 45%!
+                        let calc_out_size = |w: u32, h: u32| -> (u32, u32) {
+                            if is_wss_relay && h > 1080 {
+                                let scaled_w = ((w as u64 * 1080) / h.max(1) as u64) as u32;
+                                ((scaled_w & !1).max(2), 1080)
+                            } else {
+                                (w, h)
+                            }
+                        };
+                        let (out_w, out_h) = calc_out_size(cap.width, cap.height);
                         let Ok(mut conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                             cap.device(),
                             cap.context(),
                             cap.width,
                             cap.height,
-                            cap.width,
-                            cap.height,
+                            out_w,
+                            out_h,
                         ) else {
                             shared_t.lock().unwrap().log("GPU BGRA->NV12 init failed.");
                             return;
@@ -559,14 +571,15 @@ pub async fn run_host_service(
                                     std::thread::sleep(Duration::from_millis(40));
                                     if let Ok(new_cap) = rustsec_capture::dxgi::DxgiCapturer::new(0) {
                                         cap = new_cap;
+                                        let (nw, nh) = calc_out_size(cap.width, cap.height);
                                         if let Ok(new_conv) =
                                             rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                                                 cap.device(),
                                                 cap.context(),
                                                 cap.width,
                                                 cap.height,
-                                                cap.width,
-                                                cap.height,
+                                                nw,
+                                                nh,
                                             )
                                         {
                                             conv = new_conv;
@@ -693,6 +706,8 @@ pub async fn run_host_service(
                                 ReceivedEvent::InputGamepad(g) => injector.inject_gamepad(&g),
                                 ReceivedEvent::AckFeedback(ack) => {
                                     target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
+                                    // Request IDR only on actual packet loss or before client receives its first frame
+                                    // (when desktop is idle & static, AccumulatedFrames==0 intentionally sends 0 fps!)
                                     if ack.recv_fps_x10 == 0 || ack.loss_permille > 30 {
                                         force_keyframe_flag.store(true, Ordering::Relaxed);
                                     }

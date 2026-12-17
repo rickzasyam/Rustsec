@@ -8,18 +8,14 @@ import android.graphics.Path
 import android.view.View
 
 /**
- * Crisp Chrome Remote Desktop-style Virtual Pointer Cursor Overlay for Trackpad (Work) mode.
- * - Zero latency local rendering directly over the zoomed video surface
- * - Shows a subtle cyan grab halo during drag-and-drop and a brief click ripple on tap!
+ * Clean, normal-sized Windows-style cursor overlay for Chrome Remote Desktop Trackpad mode.
+ * Zero distracting click ripples or glow effects — just a sharp, unobtrusive pointer arrow.
  */
 class CursorOverlayView(context: Context) : View(context) {
 
     private var cursorX: Float = 0f
     private var cursorY: Float = 0f
     private var cursorVisible: Boolean = true
-    private var isDragging: Boolean = false
-    private var clickRippleAlpha: Int = 0
-    private var clickRippleRadius: Float = 0f
 
     private val density = resources.displayMetrics.density
     private val arrowPath = Path()
@@ -31,20 +27,9 @@ class CursorOverlayView(context: Context) : View(context) {
 
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.parseColor("#0B1120")
-        strokeWidth = 2.0f * density
+        color = Color.BLACK
+        strokeWidth = 1.25f * density
         strokeJoin = Paint.Join.ROUND
-    }
-
-    private val dragHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.argb(210, 56, 189, 248)
-        strokeWidth = 2.5f * density
-    }
-
-    private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2.2f * density
     }
 
     init {
@@ -52,49 +37,27 @@ class CursorOverlayView(context: Context) : View(context) {
         isFocusable = false
     }
 
-    fun updateCursor(screenX: Float, screenY: Float, visible: Boolean, dragging: Boolean) {
+    fun updateCursor(screenX: Float, screenY: Float, visible: Boolean) {
         cursorX = screenX
         cursorY = screenY
         cursorVisible = visible
-        isDragging = dragging
         invalidate()
-    }
-
-    fun triggerClickRipple(isRightClick: Boolean = false) {
-        ripplePaint.color = if (isRightClick) Color.parseColor("#F59E0B") else Color.parseColor("#38BDF8")
-        clickRippleAlpha = 220
-        clickRippleRadius = 4f * density
-        postInvalidateOnAnimation()
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (!cursorVisible) return
 
-        if (clickRippleAlpha > 0) {
-            ripplePaint.alpha = clickRippleAlpha
-            canvas.drawCircle(cursorX, cursorY, clickRippleRadius, ripplePaint)
-            clickRippleRadius += 2.6f * density
-            clickRippleAlpha = (clickRippleAlpha - 24).coerceAtLeast(0)
-            if (clickRippleAlpha > 0) {
-                postInvalidateOnAnimation()
-            }
-        }
-
-        if (isDragging) {
-            canvas.drawCircle(cursorX, cursorY, 10f * density, dragHaloPaint)
-        }
-
-        // Crisp classic desktop pointer arrow anchored at exact hotspot (cursorX, cursorY)
-        val s = 1.0f * density
+        // Crisp standard desktop arrow (~13dp tall), hotspot anchored exactly at tip (cursorX, cursorY)
+        val s = 0.62f * density
         arrowPath.reset()
         arrowPath.moveTo(cursorX, cursorY)
-        arrowPath.lineTo(cursorX, cursorY + 21f * s)
-        arrowPath.lineTo(cursorX + 5.2f * s, cursorY + 16.2f * s)
-        arrowPath.lineTo(cursorX + 9.2f * s, cursorY + 24f * s)
-        arrowPath.lineTo(cursorX + 12.2f * s, cursorY + 22.4f * s)
-        arrowPath.lineTo(cursorX + 8.3f * s, cursorY + 14.8f * s)
-        arrowPath.lineTo(cursorX + 15.2f * s, cursorY + 14.8f * s)
+        arrowPath.lineTo(cursorX, cursorY + 20f * s)
+        arrowPath.lineTo(cursorX + 4.8f * s, cursorY + 15.6f * s)
+        arrowPath.lineTo(cursorX + 8.4f * s, cursorY + 22.8f * s)
+        arrowPath.lineTo(cursorX + 11.2f * s, cursorY + 21.4f * s)
+        arrowPath.lineTo(cursorX + 7.6f * s, cursorY + 14.2f * s)
+        arrowPath.lineTo(cursorX + 14.2f * s, cursorY + 14.2f * s)
         arrowPath.close()
 
         canvas.drawPath(arrowPath, strokePaint)

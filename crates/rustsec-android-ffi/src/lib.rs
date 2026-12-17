@@ -244,6 +244,12 @@ async fn run_android_client_loop(
             _ = ack_interval.tick() => {
                 ack_ticks += 1;
                 let loss_pm = transport.estimated_loss_permille();
+                // Once we've decoded our first frame, report >= 1 so an idle static desktop doesn't spam IDR keyframes
+                let reported_fps_x10 = if logged_first_frame {
+                    ((current_fps * 10.0) as u16).max(1)
+                } else {
+                    0
+                };
                 let ack = AckFeedback {
                     highest_seq: 0,
                     echoed_send_ts_us: last_sender_ts,
@@ -251,7 +257,7 @@ async fn run_android_client_loop(
                     loss_permille: loss_pm,
                     jitter_us: 0,
                     decode_us: 0,
-                    recv_fps_x10: (current_fps * 10.0) as u16,
+                    recv_fps_x10: reported_fps_x10,
                 };
                 let _ = transport.send_ack_feedback(&ack).await;
                 let tel = transport.telemetry();

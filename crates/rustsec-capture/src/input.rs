@@ -33,32 +33,52 @@ impl WindowsInputInjector {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
             MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-            MOUSEEVENTF_WHEEL, MOUSEINPUT,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+            MOUSE_EVENT_FLAGS,
         };
 
-        let mut flags = MOUSEEVENTF_MOVE;
-        if ev.absolute {
-            flags |= MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+        let mut inputs = Vec::with_capacity(2);
+
+        // 1. Move cursor first (exact 1:1 with Primary Monitor 0 captured by DxgiCapturer::new(0))
+        if ev.absolute || ev.x != 0 || ev.y != 0 {
+            let mut move_flags = MOUSEEVENTF_MOVE;
+            if ev.absolute {
+                move_flags |= MOUSEEVENTF_ABSOLUTE;
+            }
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: ev.x,
+                        dy: ev.y,
+                        mouseData: 0,
+                        dwFlags: move_flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
         }
 
+        // 2. Emit button transitions & wheel in a separate INPUT struct (much more reliable on Win11 Explorer/Terminal!)
+        let mut btn_flags = MOUSE_EVENT_FLAGS(0);
         let diff = self.prev_mouse_buttons ^ ev.buttons;
         if (diff & 0x01) != 0 {
-            flags |= if (ev.buttons & 0x01) != 0 {
+            btn_flags |= if (ev.buttons & 0x01) != 0 {
                 MOUSEEVENTF_LEFTDOWN
             } else {
                 MOUSEEVENTF_LEFTUP
             };
         }
         if (diff & 0x02) != 0 {
-            flags |= if (ev.buttons & 0x02) != 0 {
+            btn_flags |= if (ev.buttons & 0x02) != 0 {
                 MOUSEEVENTF_RIGHTDOWN
             } else {
                 MOUSEEVENTF_RIGHTUP
             };
         }
         if (diff & 0x04) != 0 {
-            flags |= if (ev.buttons & 0x04) != 0 {
+            btn_flags |= if (ev.buttons & 0x04) != 0 {
                 MOUSEEVENTF_MIDDLEDOWN
             } else {
                 MOUSEEVENTF_MIDDLEUP
@@ -67,28 +87,32 @@ impl WindowsInputInjector {
 
         let mut mouse_data = 0u32;
         if ev.wheel_delta != 0 {
-            flags |= MOUSEEVENTF_WHEEL;
+            btn_flags |= MOUSEEVENTF_WHEEL;
             mouse_data = (ev.wheel_delta as i32) as u32;
         }
 
         self.prev_mouse_buttons = ev.buttons;
 
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: ev.x,
-                    dy: ev.y,
-                    mouseData: mouse_data,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
+        if btn_flags.0 != 0 {
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: mouse_data,
+                        dwFlags: btn_flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
                 },
-            },
-        };
+            });
+        }
 
-        unsafe {
-            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if !inputs.is_empty() {
+            unsafe {
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
         }
     }
 
