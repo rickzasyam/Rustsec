@@ -295,6 +295,17 @@ impl HwVideoDecoder {
         annex_b_bytes: &[u8],
         skip_readback: bool,
     ) -> Result<Vec<DecodedVideoFrame>> {
+        let mut none_buf = None;
+        self.decode_frame_all_reusing(annex_b_bytes, skip_readback, &mut none_buf)
+    }
+
+    /// Low-latency decode that reuses a recycled `Vec<u8>` buffer to eliminate per-frame 8.3 MB heap allocs!
+    pub fn decode_frame_all_reusing(
+        &mut self,
+        annex_b_bytes: &[u8],
+        skip_readback: bool,
+        spare_buf: &mut Option<Vec<u8>>,
+    ) -> Result<Vec<DecodedVideoFrame>> {
         use windows::Win32::Media::MediaFoundation::{
             MFCreateMemoryBuffer, MFCreateSample, MF_E_NOTACCEPTING,
         };
@@ -333,8 +344,11 @@ impl HwVideoDecoder {
 
             let mut out = Vec::with_capacity(samples.len());
             for sample in &samples {
-                if let Some(df) = self.readback_sample(sample, start)? {
+                let mut recycled = spare_buf.take().unwrap_or_default();
+                if let Some(df) = self.readback_sample(sample, start, &mut recycled)? {
                     out.push(df);
+                } else {
+                    *spare_buf = Some(recycled);
                 }
             }
             Ok(out)
@@ -427,6 +441,7 @@ impl HwVideoDecoder {
         &self,
         out_sample: &windows::Win32::Media::MediaFoundation::IMFSample,
         start: Instant,
+        buf: &mut Vec<u8>,
     ) -> Result<Option<DecodedVideoFrame>> {
         use windows::core::Interface;
         use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -444,11 +459,11 @@ impl HwVideoDecoder {
                     let tex = ID3D11Texture2D::from_raw(raw_tex);
                     let slice = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
                     if let Some(conv) = &self.gpu_nv12_conv {
-                        if let Ok(rgba) = conv.convert_to_rgba(&tex, slice) {
+                        if conv.convert_into_rgba(&tex, slice, buf).is_ok() {
                             return Ok(Some(DecodedVideoFrame {
                                 width: self.display_width,
                                 height: self.display_height,
-                                rgba,
+                                rgba: std::mem::take(buf),
                                 decode_us: start.elapsed().as_micros() as u32,
                             }));
                         }

@@ -127,7 +127,7 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
 }
 
 #[cfg(windows)]
-unsafe fn apply_rate_control(
+unsafe fn apply_initial_rate_control(
     api: &windows::Win32::Media::MediaFoundation::ICodecAPI,
     kbps: u32,
 ) {
@@ -138,13 +138,31 @@ unsafe fn apply_rate_control(
     };
     let clamped = kbps.clamp(1_000, 200_000);
     let mean_bps = clamped.saturating_mul(1_000);
-    // Tight 1.15x peak cap + 125ms VBV buffer eliminates 200-275 KB NVENC spikes during window dragging!
+    // Tight 1.15x peak cap + 160ms VBV buffer set ONCE at encoder init -> zero 250KB drag spikes!
     let max_bps = mean_bps.saturating_add(mean_bps / 7);
-    let vbv_bytes = (mean_bps / 8 / 8).clamp(65_536, 4_000_000);
+    let vbv_bytes = (mean_bps / 8 / 6).clamp(96_000, 4_000_000);
     let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(0u32));
     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps));
     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
     let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
+}
+
+#[cfg(windows)]
+unsafe fn update_live_bitrate(
+    api: &windows::Win32::Media::MediaFoundation::ICodecAPI,
+    kbps: u32,
+) {
+    use windows::core::VARIANT;
+    use windows::Win32::Media::MediaFoundation::{
+        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    };
+    // CRITICAL: NEVER touch RateControlMode or BufferSize mid-stream — NVENC MFT re-inits RC state,
+    // spiking encode time to 9ms and causing visible QP brightness flickering ("kedap-kedip")!
+    let clamped = kbps.clamp(1_000, 200_000);
+    let mean_bps = clamped.saturating_mul(1_000);
+    let max_bps = mean_bps.saturating_add(mean_bps / 7);
+    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps));
+    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
 }
 
 /// Zero-Copy D3D11 -> Hardware NVENC Video Encoder via Windows Media Foundation MFT.
@@ -292,10 +310,10 @@ impl HwVideoEncoder {
                         if let Some(api) = &codec_api {
                             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                             let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &VARIANT::from(true));
-                            // Crisp single-pass NVENC P4 (48/100) + CABAC entropy coding (+15-20% sharper text at same bitrate!)
+                            // Ultra-low-latency NVENC P3 (30/100) + CABAC entropy coding: ~1.8ms encode + crisp desktop text!
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncCommonQualityVsSpeed,
-                                &VARIANT::from(48u32),
+                                &VARIANT::from(30u32),
                             );
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncH264CABACEnable,
@@ -306,7 +324,7 @@ impl HwVideoEncoder {
                                 &VARIANT::from(0u32),
                             );
                             // 0 = CBR (eAVEncCommonRateControlMode_CBR) + tight MaxBitRate & VBV buffer
-                            apply_rate_control(api, initial_bitrate_kbps);
+                            apply_initial_rate_control(api, initial_bitrate_kbps);
                         }
 
                         // Set Output Media Type (HEVC or H.264) FIRST with explicit BT.709 Studio VUI metadata
@@ -342,9 +360,9 @@ impl HwVideoEncoder {
                         let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                         mft.SetInputType(0, &in_mt, 0)?;
 
-                        // Re-apply CBR + tight VBV buffer AFTER media type negotiation (NVENC MFT can reset defaults on SetOutputType!)
+                        // Re-apply CBR + tight VBV buffer ONCE after media type negotiation (NVENC MFT can reset defaults on SetOutputType!)
                         if let Some(api) = &codec_api {
-                            apply_rate_control(api, initial_bitrate_kbps);
+                            apply_initial_rate_control(api, initial_bitrate_kbps);
                         }
 
                         let out_stream_info = mft.GetOutputStreamInfo(0)?;
@@ -392,16 +410,19 @@ impl HwVideoEncoder {
         Err(last_err)
     }
 
-    /// **LIVE BITRATE RECONFIGURE:** Dynamically adjusts NVENC mean bitrate, peak MaxBitRate,
-    /// AND VBV buffer size mid-stream without dropping frames or restarting the session!
+    /// **LIVE BITRATE RECONFIGURE:** Dynamically adjusts NVENC mean & peak bitrate mid-stream
+    /// WITHOUT resetting RateControlMode/VBV buffer (prevents QP flickering & encode stalls!).
     pub fn set_bitrate_kbps(&mut self, kbps: u32) {
         let clamped = kbps.clamp(1_000, 200_000);
-        if clamped == self.current_bitrate_kbps {
+        // 8% hysteresis avoids unnecessary NVENC RC churn on minor fluctuations
+        let diff = clamped.abs_diff(self.current_bitrate_kbps);
+        let threshold = (self.current_bitrate_kbps / 12).max(250);
+        if diff < threshold {
             return;
         }
         if let Some(api) = &self.codec_api {
             unsafe {
-                apply_rate_control(api, clamped);
+                update_live_bitrate(api, clamped);
             }
         }
         self.current_bitrate_kbps = clamped;

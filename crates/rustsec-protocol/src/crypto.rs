@@ -213,6 +213,41 @@ impl SessionCipher {
         }
         Ok((header, plaintext))
     }
+
+    /// Verifies full ChaCha20-Poly1305 AEAD tag without advancing the replay window.
+    /// Used ONLY during multi-socket Birthday-Paradox NAT hole-punching where 256 sockets
+    /// carry independent sequence ranges concurrently before a single winning socket is chosen.
+    pub fn open_packet_stateless(
+        &self,
+        datagram: &[u8],
+    ) -> Result<(PacketHeader, Vec<u8>), CryptoError> {
+        let header = PacketHeader::decode(datagram)?;
+        let expected_len = PACKET_HEADER_SIZE + header.payload_len as usize;
+        if datagram.len() < expected_len {
+            return Err(CryptoError::Packet(PacketError::LengthMismatch {
+                header: header.payload_len as usize,
+                actual: datagram.len().saturating_sub(PACKET_HEADER_SIZE),
+            }));
+        }
+        let hdr_bytes = &datagram[..PACKET_HEADER_SIZE];
+        let body = &datagram[PACKET_HEADER_SIZE..expected_len];
+        if (header.flags & FLAG_ENCRYPTED) == 0 {
+            return Ok((header, body.to_vec()));
+        }
+        let nonce_bytes = Self::build_nonce(self.rx_dir_byte, header.seq);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let plaintext = self
+            .rx_cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: body,
+                    aad: hdr_bytes,
+                },
+            )
+            .map_err(|_| CryptoError::DecryptFailed)?;
+        Ok((header, plaintext))
+    }
 }
 
 #[cfg(test)]

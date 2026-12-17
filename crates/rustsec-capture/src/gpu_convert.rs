@@ -417,6 +417,19 @@ impl GpuNv12ToRgba {
         nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
         array_slice: u32,
     ) -> Result<Vec<u8>> {
+        let mut rgba = Vec::new();
+        self.convert_into_rgba(nv12_tex, array_slice, &mut rgba)?;
+        Ok(rgba)
+    }
+
+    /// Zero-allocation GPU NV12 -> RGBA8 readback into a recycled `Vec<u8>` buffer
+    /// (eliminates 500 MB/s per-frame VirtualAlloc/page-fault churn on Intel UHD iGPU laptops!).
+    pub fn convert_into_rgba(
+        &self,
+        nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        array_slice: u32,
+        rgba: &mut Vec<u8>,
+    ) -> Result<()> {
         use windows::core::Interface;
         use windows::Win32::Foundation::TRUE;
         use windows::Win32::Graphics::Direct3D11::{
@@ -480,9 +493,10 @@ impl GpuNv12ToRgba {
             let h = self.height as usize;
             let row_bytes = w * 4;
             let pitch = mapped.RowPitch as usize;
-            // Skip redundant 8.3 MB zero-fill before immediate memcpy overwrite!
             let total_bytes = row_bytes * h;
-            let mut rgba: Vec<u8> = Vec::with_capacity(total_bytes);
+            if rgba.capacity() < total_bytes {
+                rgba.reserve(total_bytes - rgba.len());
+            }
             rgba.set_len(total_bytes);
             let src_base = mapped.pData as *const u8;
 
@@ -499,7 +513,7 @@ impl GpuNv12ToRgba {
             }
 
             self.context.Unmap(&self.rgba_staging, 0);
-            Ok(rgba)
+            Ok(())
         }
     }
 }

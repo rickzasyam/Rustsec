@@ -95,7 +95,9 @@ impl RustsecTransport {
             congestion: CongestionController::new(mode),
             user_max_bitrate_kbps: None,
             fec_collector: FecFrameCollector::default(),
-            tx_seq: 1000,
+            // Start streaming seq at 1_000_000 (> any multi-socket Birthday-Paradox punch seq < 100_000)
+            // so late duplicate PunchAcks can NEVER advance ReplayWindow past streaming packets!
+            tx_seq: 1_000_000,
             rx_packets: 0,
             rx_highest_seq: 0,
             rx_expected_base: None,
@@ -120,7 +122,9 @@ impl RustsecTransport {
             congestion: CongestionController::new_wss_relay(),
             user_max_bitrate_kbps: None,
             fec_collector: FecFrameCollector::default(),
-            tx_seq: 1000,
+            // Start streaming seq at 1_000_000 (> any multi-socket Birthday-Paradox punch seq < 100_000)
+            // so late duplicate PunchAcks can NEVER advance ReplayWindow past streaming packets!
+            tx_seq: 1_000_000,
             rx_packets: 0,
             rx_highest_seq: 0,
             rx_expected_base: None,
@@ -172,7 +176,7 @@ impl RustsecTransport {
             path_kind: self.path_kind,
             remote_addr: self.remote_addr,
             congestion: self.congestion.snapshot(),
-            packets_sent: self.tx_seq.saturating_sub(1000),
+            packets_sent: self.tx_seq.saturating_sub(1_000_000),
             packets_received: self.rx_packets,
             frames_ok: self.fec_collector.total_frames_ok,
             fec_recoveries: self.fec_collector.total_fec_recoveries,

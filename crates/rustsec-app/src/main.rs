@@ -64,6 +64,8 @@ fn main() -> Result<()> {
         }
     }
     updater::cleanup_old_binary();
+    // Upgrade Windows timer resolution from 15.6ms -> 1.0ms (Parsec/Moonlight standard!)
+    rustsec_capture::enable_high_res_timer();
     // Safety net: ensure Windows system cursors are always restored on startup
     rustsec_capture::input::restore_system_cursors();
     tracing_subscriber::fmt()

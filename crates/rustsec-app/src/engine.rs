@@ -5,7 +5,10 @@ use rustsec_capture::nvenc::{probe_gpu_and_nvenc, GpuHardwareReport};
 use rustsec_capture::profile::StreamProfile;
 use rustsec_net::lan::{detect_local_lan_ipv4, run_lan_advertiser, LanBeacon};
 use rustsec_net::now_us_u32;
-use rustsec_net::punch::{establish_p2p_path, establish_wss_relay_path, PathKind, WssRelayLink};
+use rustsec_net::punch::{
+    establish_p2p_birthday_client, establish_p2p_path, establish_p2p_path_for_nat,
+    establish_wss_relay_path, PathKind, WssRelayLink,
+};
 use rustsec_net::signaling_client::SignalingClient;
 use rustsec_net::stun::{build_candidates, probe_nat};
 use rustsec_net::transport::{ReceivedEvent, RustsecTransport};
@@ -354,10 +357,13 @@ impl Default for LiveHudStats {
 
 pub struct SharedStreamState {
     pub latest_frame: Option<DecodedRemoteFrame>,
+    pub spare_rgba_buf: Option<Vec<u8>>,
     pub hud: LiveHudStats,
     pub status_log: Vec<String>,
     pub host_running: bool,
     pub client_running: bool,
+    pub reconnecting: bool,
+    pub reconnect_status: String,
     pub nat_type: NatType,
     pub public_addr: Option<SocketAddr>,
     pub lan_ip: Option<String>,
@@ -368,6 +374,7 @@ impl Default for SharedStreamState {
     fn default() -> Self {
         Self {
             latest_frame: None,
+            spare_rgba_buf: None,
             hud: LiveHudStats::default(),
             status_log: vec![
                 "Rustsec ready (Zero-Copy NVENC + DXVA GPU Decode + WASAPI 10ms Audio + ViGEmBus)."
@@ -375,6 +382,8 @@ impl Default for SharedStreamState {
             ],
             host_running: false,
             client_running: false,
+            reconnecting: false,
+            reconnect_status: String::new(),
             nat_type: NatType::Unknown,
             public_addr: None,
             lan_ip: detect_local_lan_ipv4().map(|ip| ip.to_string()),
@@ -599,9 +608,9 @@ pub async fn run_host_service(
         let _ = run_lan_advertiser(beacon).await;
     });
 
-    // Incoming WAN signaling trigger channel -> initiates concurrent UDP hole-punching back to remote client!
+    // Incoming WAN signaling trigger channel -> initiates Birthday-Paradox / concurrent UDP hole-punching!
     let (wan_punch_tx, mut wan_punch_rx) =
-        mpsc::channel::<(u32, Vec<EndpointCandidate>, Option<SocketAddr>)>(4);
+        mpsc::channel::<(u32, Vec<EndpointCandidate>, NatType, Option<SocketAddr>)>(4);
 
     let active_sig_url = signaling_url.filter(|u| !u.trim().is_empty());
     let mut sig_task = None;
@@ -670,12 +679,13 @@ pub async fn run_host_service(
                                         session_id,
                                         client_peer_id,
                                         client_name,
+                                        client_nat,
                                         client_candidates,
                                         ..
                                     } = msg
                                     {
                                         shared_sig.lock().unwrap().log(format!(
-                                            "Incoming WAN session #{session_id} from '{client_name}' ({client_peer_id}) — starting UDP hole-punch..."
+                                            "Incoming WAN session #{session_id} from '{client_name}' ({client_peer_id}, {client_nat:?}) — starting Direct UDP hole-punch..."
                                         ));
                                         let _ = client
                                             .send(&ClientToSignal::AcceptSession {
@@ -685,8 +695,12 @@ pub async fn run_host_service(
                                                 host_candidates: cands.clone(),
                                             })
                                             .await;
-                                        let _ = wan_punch_tx
-                                            .try_send((session_id, client_candidates, relay_addr));
+                                        let _ = wan_punch_tx.try_send((
+                                            session_id,
+                                            client_candidates,
+                                            client_nat,
+                                            relay_addr,
+                                        ));
                                     }
                                 }
                             }
@@ -719,7 +733,9 @@ pub async fn run_host_service(
         },
     }
 
-    // Persistent Host Accept Loop: seamlessly handles repeated connects, disconnects & reconnects!
+    // Persistent Host Accept Loop: seamlessly handles repeated connects, Wi-Fi roaming & instant preemption!
+    let mut pending_next_session: Option<(u32, Vec<EndpointCandidate>, NatType, Option<SocketAddr>)> =
+        None;
     'host_outer: loop {
         let mut probe_buf = [0u8; 2048];
         let mut active_client: Option<ActiveHostLink> = None;
@@ -727,110 +743,134 @@ pub async fn run_host_service(
         nat_keepalive.tick().await; // consume immediate first tick
 
         while active_client.is_none() {
-            tokio::select! {
-                _ = stop_rx.recv() => {
-                    break 'host_outer;
-                }
-                _ = nat_keepalive.tick() => {
-                    // Keep home router's EasyCone NAT pinhole for this UDP socket warm 24/7!
-                    let _ = rustsec_net::stun::stun_query(&sock, "stun.l.google.com:19302", 800).await;
-                }
-                Some((sid, remote_cands, relay)) = wan_punch_rx.recv() => {
-                    match establish_p2p_path(
-                        &sock,
-                        sid,
-                        &shared_secret,
-                        PeerRole::Host,
-                        &remote_cands,
-                        relay,
-                        Duration::from_millis(3500),
-                    ).await {
-                        Ok(outcome) => {
-                            active_client = Some(ActiveHostLink::Udp {
-                                addr: outcome.remote_addr,
-                                path: outcome.path_kind,
-                                sid,
-                            });
+            let incoming_wan = if let Some(preempted) = pending_next_session.take() {
+                Some(preempted)
+            } else {
+                tokio::select! {
+                    _ = stop_rx.recv() => {
+                        break 'host_outer;
+                    }
+                    _ = nat_keepalive.tick() => {
+                        // Keep home router's EasyCone NAT pinhole for this UDP socket warm 24/7!
+                        let _ = rustsec_net::stun::stun_query(&sock, "stun.l.google.com:19302", 800).await;
+                        None
+                    }
+                    Some(req) = wan_punch_rx.recv() => {
+                        Some(req)
+                    }
+                    Ok((n, src)) = sock.recv_from(&mut probe_buf) => {
+                        // Use fresh cipher per handshake check so reconnecting clients with fresh seq are always accepted!
+                        if let Ok(raw_hdr) = rustsec_protocol::packet::PacketHeader::decode(&probe_buf[..n]) {
+                            let temp_cipher = rustsec_protocol::crypto::SessionCipher::from_shared_secret(
+                                &shared_secret,
+                                raw_hdr.session_id,
+                                PeerRole::Host,
+                            );
+                            if let Ok((hdr, payload)) = temp_cipher.open_packet_stateless(&probe_buf[..n]) {
+                                if hdr.packet_type == rustsec_protocol::packet::PacketType::PunchProbe {
+                                    let ack_hdr = rustsec_protocol::packet::PacketHeader::new(
+                                        rustsec_protocol::packet::PacketType::PunchAck,
+                                        0,
+                                        hdr.session_id,
+                                        hdr.seq + 1,
+                                        now_us_u32(),
+                                        0,
+                                    );
+                                    if let Ok(wire) = temp_cipher.seal_packet(ack_hdr, &payload) {
+                                        let _ = sock.send_to(&wire, src).await;
+                                    }
+                                    let path = match src.ip() {
+                                        std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() => PathKind::DirectLan,
+                                        std::net::IpAddr::V6(_) => PathKind::DirectP2pV6,
+                                        _ => PathKind::DirectP2pV4,
+                                    };
+                                    active_client = Some(ActiveHostLink::Udp {
+                                        addr: src,
+                                        path,
+                                        sid: hdr.session_id,
+                                    });
+                                }
+                            }
                         }
-                        Err(e) => {
-                            if relay.is_none() {
-                                if let Some(sig_url) = active_sig_url.as_deref() {
-                                    shared.lock().unwrap().log(format!(
-                                        "Session #{sid}: Direct UDP blocked ({e}) — switching to Encrypted WSS Relay..."
-                                    ));
-                                    match SignalingClient::connect(sig_url).await {
-                                        Ok(mut rsig) => {
-                                            let _ = rsig.send(&ClientToSignal::Authenticate {
+                        None
+                    }
+                }
+            };
+
+            if let Some((sid, remote_cands, client_nat, relay)) = incoming_wan {
+                match establish_p2p_path_for_nat(
+                    &sock,
+                    sid,
+                    &shared_secret,
+                    PeerRole::Host,
+                    &remote_cands,
+                    client_nat,
+                    relay,
+                    Duration::from_millis(2800),
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        active_client = Some(ActiveHostLink::Udp {
+                            addr: outcome.remote_addr,
+                            path: outcome.path_kind,
+                            sid,
+                        });
+                    }
+                    Err(e) => {
+                        if relay.is_none() {
+                            if let Some(sig_url) = active_sig_url.as_deref() {
+                                shared.lock().unwrap().log(format!(
+                                    "Session #{sid}: Direct UDP blocked ({e}) — switching to Encrypted WSS Relay..."
+                                ));
+                                match SignalingClient::connect(sig_url).await {
+                                    Ok(mut rsig) => {
+                                        let _ = rsig
+                                            .send(&ClientToSignal::Authenticate {
                                                 account_token: shared_secret.clone(),
                                                 peer_id: format!("relay-h-{sid}"),
                                                 display_name: display_name.clone(),
                                                 is_host: false,
-                                            }).await;
-                                            let _ = rsig.recv().await;
-                                            let (wtx, wrx) = rsig.into_binary_relay_channels();
-                                            let mut link = WssRelayLink { tx: wtx, rx: wrx };
-                                            match establish_wss_relay_path(
-                                                &mut link,
-                                                sid,
-                                                &shared_secret,
-                                                PeerRole::Host,
-                                                Duration::from_secs(6),
-                                            ).await {
-                                                Ok(rtt_ms) => {
-                                                    active_client = Some(ActiveHostLink::Wss { link, sid, rtt_ms });
-                                                }
-                                                Err(e2) => {
-                                                    shared.lock().unwrap().log(format!(
-                                                        "Session #{sid}: WSS Relay fallback failed ({e2})"
-                                                    ));
-                                                }
+                                            })
+                                            .await;
+                                        let _ = rsig.recv().await;
+                                        let (wtx, wrx) = rsig.into_binary_relay_channels();
+                                        let mut link = WssRelayLink { tx: wtx, rx: wrx };
+                                        match establish_wss_relay_path(
+                                            &mut link,
+                                            sid,
+                                            &shared_secret,
+                                            PeerRole::Host,
+                                            Duration::from_secs(6),
+                                        )
+                                        .await
+                                        {
+                                            Ok(rtt_ms) => {
+                                                active_client = Some(ActiveHostLink::Wss {
+                                                    link,
+                                                    sid,
+                                                    rtt_ms,
+                                                });
+                                            }
+                                            Err(e2) => {
+                                                shared.lock().unwrap().log(format!(
+                                                    "Session #{sid}: WSS Relay fallback failed ({e2})"
+                                                ));
                                             }
                                         }
-                                        Err(e2) => {
-                                            shared.lock().unwrap().log(format!(
-                                                "Session #{sid}: WSS Relay connect failed ({e2})"
-                                            ));
-                                        }
+                                    }
+                                    Err(e2) => {
+                                        shared.lock().unwrap().log(format!(
+                                            "Session #{sid}: WSS Relay connect failed ({e2})"
+                                        ));
                                     }
                                 }
-                            } else {
-                                shared.lock().unwrap().log(format!("Session #{sid}: WAN P2P failed ({e})"));
                             }
-                        }
-                    }
-                }
-                Ok((n, src)) = sock.recv_from(&mut probe_buf) => {
-                    // Use fresh cipher per handshake check so reconnecting clients with fresh seq=2 are always accepted!
-                    if let Ok(raw_hdr) = rustsec_protocol::packet::PacketHeader::decode(&probe_buf[..n]) {
-                        let mut temp_cipher = rustsec_protocol::crypto::SessionCipher::from_shared_secret(
-                            &shared_secret,
-                            raw_hdr.session_id,
-                            PeerRole::Host,
-                        );
-                        if let Ok((hdr, payload)) = temp_cipher.open_packet(&probe_buf[..n]) {
-                            if hdr.packet_type == rustsec_protocol::packet::PacketType::PunchProbe {
-                                let ack_hdr = rustsec_protocol::packet::PacketHeader::new(
-                                    rustsec_protocol::packet::PacketType::PunchAck,
-                                    0,
-                                    hdr.session_id,
-                                    hdr.seq + 1,
-                                    now_us_u32(),
-                                    0,
-                                );
-                                if let Ok(wire) = temp_cipher.seal_packet(ack_hdr, &payload) {
-                                    let _ = sock.send_to(&wire, src).await;
-                                }
-                                let path = match src.ip() {
-                                    std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() => PathKind::DirectLan,
-                                    std::net::IpAddr::V6(_) => PathKind::DirectP2pV6,
-                                    _ => PathKind::DirectP2pV4,
-                                };
-                                active_client = Some(ActiveHostLink::Udp {
-                                    addr: src,
-                                    path,
-                                    sid: hdr.session_id,
-                                });
-                            }
+                        } else {
+                            shared
+                                .lock()
+                                .unwrap()
+                                .log(format!("Session #{sid}: WAN P2P failed ({e})"));
                         }
                     }
                 }
@@ -1084,7 +1124,7 @@ pub async fn run_host_service(
                             // CRITICAL: Pre-encode backpressure! Never encode a frame if the send queue OR WSS relay
                             // buffer is busy — dropping an already-encoded P-frame breaks DPB and freezes/corrupts video!
                             if frame_tx.capacity() == 0 || congested_t.load(Ordering::Relaxed) {
-                                std::thread::sleep(Duration::from_millis(3));
+                                std::thread::sleep(Duration::from_millis(2));
                                 continue;
                             }
 
@@ -1095,7 +1135,9 @@ pub async fn run_host_service(
                             if need_kf {
                                 flush_tail_frames = flush_tail_frames.max(4);
                             }
-                            let tex_opt = match cap.capture_gpu_texture(8) {
+                            // Event-driven DXGI capture: AcquireNextFrame(16) wakes in ~0.05ms the exact instant
+                            // a keystroke or UI update renders on desktop (zero blind sleep latency while typing!).
+                            let tex_opt = match cap.capture_gpu_texture(16) {
                                 Ok(Some((tex, _))) => {
                                     flush_tail_frames = 3;
                                     Some(tex)
@@ -1147,11 +1189,10 @@ pub async fn run_host_service(
                             if let Some(bgra_tex) = tex_opt {
                                 if let Ok(nv12_tex) = conv.convert(&bgra_tex) {
                                     frame_id = frame_id.wrapping_add(1);
-                                    // Infinite GOP on reliable WSS Relay (ZERO 2-second 40KB IDR spikes!);
-                                    // IDR still fires immediately on connect, codec switch, or explicit loss recovery!
+                                    // Infinite GOP on reliable WSS Relay; long 10s GOP on UDP (loss triggers instant IDR!).
                                     if need_kf
                                         || frame_id <= 2
-                                        || (!is_wss_relay && frame_id % 180 == 0)
+                                        || (!is_wss_relay && frame_id % 600 == 0)
                                     {
                                         enc.force_keyframe();
                                     }
@@ -1237,6 +1278,7 @@ pub async fn run_host_service(
         let mut host_img_reassembler = ClipboardImageReassembler::new();
         let mut watchdog = tokio::time::interval(Duration::from_secs(1));
         let mut last_client_seen = Instant::now();
+        let mut last_host_tx = Instant::now();
         let mut fps_counter = 0u32;
         let mut fps_window = Instant::now();
         let mut stop_host_requested = false;
@@ -1246,6 +1288,16 @@ pub async fn run_host_service(
                 biased;
                 _ = stop_rx.recv() => {
                     stop_host_requested = true;
+                    break;
+                }
+                // Parsec Seamless Roaming: if client switched Wi-Fi 1 -> Wi-Fi 2 and immediately
+                // sends a fresh session request, preempt the dead link instantly (0s stall!).
+                Some(next_req) = wan_punch_rx.recv() => {
+                    shared.lock().unwrap().log(format!(
+                        "Incoming reconnect session #{} — preempting previous link immediately!",
+                        next_req.0
+                    ));
+                    pending_next_session = Some(next_req);
                     break;
                 }
                 res = transport.recv_event() => {
@@ -1412,9 +1464,14 @@ pub async fn run_host_service(
                     }
                 }
                 _ = watchdog.tick() => {
-                    if last_client_seen.elapsed() > Duration::from_secs(5) {
-                        shared.lock().unwrap().log("Client timed out (5s idle) — ready for next connection.");
+                    if last_client_seen.elapsed() > Duration::from_secs(4) {
+                        shared.lock().unwrap().log("Client timed out (4s idle) — ready for next connection.");
                         break;
+                    }
+                    // Send lightweight KeepAlive on static screens so Client's roaming watchdog stays green!
+                    if last_host_tx.elapsed() >= Duration::from_millis(1200) {
+                        let _ = transport.send_keepalive().await;
+                        last_host_tx = Instant::now();
                     }
                 }
                 Some(pkt) = frame_rx.recv() => {
@@ -1426,6 +1483,7 @@ pub async fn run_host_service(
                         pkt.is_keyframe,
                         &pkt.data,
                     ).await;
+                    last_host_tx = Instant::now();
                     transport_congested.store(transport.is_send_congested(), Ordering::Relaxed);
                     fps_counter += 1;
 
@@ -1479,7 +1537,41 @@ pub async fn run_host_service(
     Ok(())
 }
 
-/// Connects Client via Signaling Server (Zero-VPN WAN P2P Hole Punching + Auto-LAN + Relay Fallback).
+enum ClientLoopExit {
+    UserDisconnected,
+    LinkLost(String),
+}
+
+struct ClientRuntimeSettings {
+    audio_enabled: bool,
+    clipboard_sync_enabled: bool,
+    max_bitrate_kbps: u32,
+}
+
+async fn wait_reconnect_backoff(
+    delay: Duration,
+    input_rx: &mut mpsc::Receiver<OutgoingInput>,
+    cfg: &mut ClientRuntimeSettings,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + delay;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        match tokio::time::timeout(deadline - now, input_rx.recv()).await {
+            Ok(Some(OutgoingInput::Disconnect)) | Ok(None) => return false,
+            Ok(Some(OutgoingInput::SetAudioEnabled(en))) => cfg.audio_enabled = en,
+            Ok(Some(OutgoingInput::SetClipboardSync(en))) => cfg.clipboard_sync_enabled = en,
+            Ok(Some(OutgoingInput::SetMaxBitrateKbps(kbps))) => cfg.max_bitrate_kbps = kbps,
+            Ok(Some(_)) => {}
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Connects Client via Signaling Server with Birthday-Paradox 256-Socket Direct UDP P2P +
+/// Encrypted WSS Relay fallback + Parsec-style Seamless Auto-Reconnect on Wi-Fi switch or Host restart!
 pub async fn run_client_session_wan(
     signaling_url: String,
     target_host_id: String,
@@ -1489,128 +1581,200 @@ pub async fn run_client_session_wan(
     max_bitrate_kbps: u32,
     resolution_cap: ResolutionCap,
     shared: Arc<Mutex<SharedStreamState>>,
-    input_rx: mpsc::Receiver<OutgoingInput>,
+    mut input_rx: mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<()> {
-    let mut sig = SignalingClient::connect(&signaling_url).await?;
-    let my_id = format!("client-{}", rand::random::<u32>());
-    sig.send(&ClientToSignal::Authenticate {
-        account_token: shared_secret.clone(),
-        peer_id: my_id,
-        display_name: "Rustsec-Desktop".into(),
-        is_host: false,
-    })
-    .await?;
-    let _ = sig.recv().await?;
-
-    // Run STUN probe RIGHT AFTER signaling TLS connect so Symmetric NAT port drift is <40ms!
-    let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
-    let local_port = sock.local_addr()?.port();
-    let lan_ip = detect_local_lan_ipv4();
-    let stun = probe_nat(&sock).await;
-    let stun_addrs_log = format!("{:?}", stun.public_addrs);
-    let my_cands = build_candidates(lan_ip, local_port, &stun);
+    let mut cfg = ClientRuntimeSettings {
+        audio_enabled: true,
+        clipboard_sync_enabled: true,
+        max_bitrate_kbps,
+    };
+    let mut attempt = 0u32;
+    let mut has_connected_once = false;
 
     {
         let mut st = shared.lock().unwrap();
         st.client_running = true;
-        st.nat_type = stun.nat_type;
-        st.public_addr = stun.primary_public;
-        st.log(format!(
-            "Negotiating Zero-VPN P2P session with '{target_host_id}' via {signaling_url}..."
-        ));
+        st.reconnecting = false;
+        st.reconnect_status.clear();
     }
 
-    sig.send(&ClientToSignal::RequestSession {
-        target_host_id: target_host_id.clone(),
-        client_nat: stun.nat_type,
-        client_candidates: my_cands,
-    })
-    .await?;
-
-    let (session_id, host_candidates, relay_addr) = match sig.recv().await? {
-        SignalToClient::SessionReady {
-            session_id,
-            host_candidates,
-            relay_addr,
-            ..
-        } => (session_id, host_candidates, relay_addr),
-        SignalToClient::Error { message } => return Err(anyhow!("signaling error: {message}")),
-        other => return Err(anyhow!("unexpected signaling message: {other:?}")),
-    };
-
-    let (transport, path_label, remote_label, initial_rtt) = match establish_p2p_path(
-        &sock,
-        session_id,
-        &shared_secret,
-        PeerRole::Client,
-        &host_candidates,
-        relay_addr,
-        Duration::from_millis(3500),
-    )
-    .await
-    {
-        Ok(outcome) => (
-            RustsecTransport::new(
-                sock,
-                outcome.remote_addr,
-                outcome.path_kind,
-                session_id,
-                &shared_secret,
-                PeerRole::Client,
-                mode,
-            ),
-            outcome.path_kind.to_string(),
-            outcome.remote_addr.to_string(),
-            outcome.rtt_ms,
-        ),
-        Err(e) if relay_addr.is_none() => {
-            shared.lock().unwrap().log(format!(
-                "Direct UDP blocked ({e}) — falling back to Encrypted WSS Relay..."
-            ));
-            let (wtx, wrx) = sig.into_binary_relay_channels();
-            let mut link = WssRelayLink { tx: wtx, rx: wrx };
-            let rtt = establish_wss_relay_path(
-                &mut link,
-                session_id,
-                &shared_secret,
-                PeerRole::Client,
-                Duration::from_secs(6),
-            )
+    loop {
+        attempt = attempt.saturating_add(1);
+        let connect_res: Result<(RustsecTransport, String, String, f32, String)> = async {
+            let mut sig = SignalingClient::connect(&signaling_url).await?;
+            let my_id = format!("client-{}", rand::random::<u32>());
+            sig.send(&ClientToSignal::Authenticate {
+                account_token: shared_secret.clone(),
+                peer_id: my_id,
+                display_name: "Rustsec-Desktop".into(),
+                is_host: false,
+            })
             .await?;
-            (
-                RustsecTransport::new_wss_relay(
-                    link,
+            let _ = sig.recv().await?;
+
+            // Bind fresh UDP socket on currently active Wi-Fi/Ethernet interface & probe STUN
+            let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
+            let local_port = sock.local_addr()?.port();
+            let lan_ip = detect_local_lan_ipv4();
+            let stun = probe_nat(&sock).await;
+            let stun_addrs_log = format!("{:?}", stun.public_addrs);
+            let my_cands = build_candidates(lan_ip, local_port, &stun);
+
+            {
+                let mut st = shared.lock().unwrap();
+                st.nat_type = stun.nat_type;
+                st.public_addr = stun.primary_public;
+                st.log(format!(
+                    "Negotiating Zero-VPN P2P session with '{target_host_id}' ({:?}) via {signaling_url}...",
+                    stun.nat_type
+                ));
+            }
+
+            sig.send(&ClientToSignal::RequestSession {
+                target_host_id: target_host_id.clone(),
+                client_nat: stun.nat_type,
+                client_candidates: my_cands,
+            })
+            .await?;
+
+            let (session_id, host_candidates, relay_addr) = match sig.recv().await? {
+                SignalToClient::SessionReady {
+                    session_id,
+                    host_candidates,
+                    relay_addr,
+                    ..
+                } => (session_id, host_candidates, relay_addr),
+                SignalToClient::Error { message } => {
+                    return Err(anyhow!("signaling error: {message}"))
+                }
+                other => return Err(anyhow!("unexpected signaling message: {other:?}")),
+            };
+
+            let (transport, path_label, remote_label, initial_rtt) =
+                match establish_p2p_birthday_client(
+                    sock,
                     session_id,
                     &shared_secret,
-                    PeerRole::Client,
-                    mode,
-                ),
-                PathKind::WssRelay.to_string(),
-                format!("WSS Relay #{session_id}"),
-                rtt,
-            )
-        }
-        Err(e) => return Err(e),
-    };
+                    &host_candidates,
+                    stun.nat_type,
+                    relay_addr,
+                    Duration::from_millis(2800),
+                )
+                .await
+                {
+                    Ok((win_sock, outcome)) => (
+                        RustsecTransport::new(
+                            win_sock,
+                            outcome.remote_addr,
+                            outcome.path_kind,
+                            session_id,
+                            &shared_secret,
+                            PeerRole::Client,
+                            mode,
+                        ),
+                        outcome.path_kind.to_string(),
+                        outcome.remote_addr.to_string(),
+                        outcome.rtt_ms,
+                    ),
+                    Err(e) if relay_addr.is_none() => {
+                        shared.lock().unwrap().log(format!(
+                            "Direct UDP blocked ({e}) — falling back to Encrypted WSS Relay..."
+                        ));
+                        let (wtx, wrx) = sig.into_binary_relay_channels();
+                        let mut link = WssRelayLink { tx: wtx, rx: wrx };
+                        let rtt = establish_wss_relay_path(
+                            &mut link,
+                            session_id,
+                            &shared_secret,
+                            PeerRole::Client,
+                            Duration::from_secs(6),
+                        )
+                        .await?;
+                        (
+                            RustsecTransport::new_wss_relay(
+                                link,
+                                session_id,
+                                &shared_secret,
+                                PeerRole::Client,
+                                mode,
+                            ),
+                            PathKind::WssRelay.to_string(),
+                            format!("WSS Relay #{session_id}"),
+                            rtt,
+                        )
+                    }
+                    Err(e) => return Err(e),
+                };
 
-    run_client_loop(
-        transport,
-        path_label,
-        remote_label,
-        initial_rtt,
-        codec_pref,
-        max_bitrate_kbps,
-        resolution_cap,
-        Some(stun_addrs_log),
-        shared,
-        input_rx,
-        on_frame_ready,
-    )
-    .await
+            Ok((transport, path_label, remote_label, initial_rtt, stun_addrs_log))
+        }
+        .await;
+
+        match connect_res {
+            Ok((transport, path_label, remote_label, initial_rtt, stun_addrs_log)) => {
+                has_connected_once = true;
+                attempt = 0;
+                match run_client_loop(
+                    transport,
+                    path_label,
+                    remote_label,
+                    initial_rtt,
+                    codec_pref,
+                    resolution_cap,
+                    Some(stun_addrs_log),
+                    Arc::clone(&shared),
+                    &mut cfg,
+                    &mut input_rx,
+                    on_frame_ready.clone(),
+                )
+                .await
+                {
+                    ClientLoopExit::UserDisconnected => break,
+                    ClientLoopExit::LinkLost(reason) => {
+                        let mut st = shared.lock().unwrap();
+                        st.hud.connected = false;
+                        st.reconnecting = true;
+                        st.reconnect_status = format!("Connection interrupted ({reason}) — reconnecting...");
+                        st.log(format!("Link lost ({reason}) — auto-reconnecting (Wi-Fi roaming / host recovery)..."));
+                    }
+                }
+            }
+            Err(e) => {
+                if !has_connected_once && attempt >= 3 {
+                    let mut st = shared.lock().unwrap();
+                    st.client_running = false;
+                    st.reconnecting = false;
+                    st.reconnect_status.clear();
+                    return Err(e);
+                }
+                let mut st = shared.lock().unwrap();
+                st.hud.connected = false;
+                st.reconnecting = true;
+                st.reconnect_status = format!("Reconnecting (attempt #{attempt}) — waiting for network/host...");
+                st.log(format!("Reconnect attempt #{attempt} failed ({e}) — retrying in 1.5s..."));
+            }
+        }
+
+        if let Some(cb) = &on_frame_ready {
+            cb();
+        }
+        if !wait_reconnect_backoff(Duration::from_millis(1400), &mut input_rx, &mut cfg).await {
+            break;
+        }
+    }
+
+    let mut st = shared.lock().unwrap();
+    st.client_running = false;
+    st.reconnecting = false;
+    st.reconnect_status.clear();
+    st.hud.connected = false;
+    st.hud.audio_active = false;
+    st.log("Disconnected from host.");
+    Ok(())
 }
 
-/// Connects Client directly to a Host address (LAN or direct IP:Port) with zero VPN.
+/// Connects Client directly to a Host address (LAN or direct IP:Port) with zero VPN & seamless auto-reconnect.
 pub async fn run_client_session(
     target_addr: SocketAddr,
     shared_secret: String,
@@ -1619,13 +1783,22 @@ pub async fn run_client_session(
     max_bitrate_kbps: u32,
     resolution_cap: ResolutionCap,
     shared: Arc<Mutex<SharedStreamState>>,
-    input_rx: mpsc::Receiver<OutgoingInput>,
+    mut input_rx: mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<()> {
-    let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
+    let mut cfg = ClientRuntimeSettings {
+        audio_enabled: true,
+        clipboard_sync_enabled: true,
+        max_bitrate_kbps,
+    };
+    let mut attempt = 0u32;
+    let mut has_connected_once = false;
+
     {
         let mut st = shared.lock().unwrap();
         st.client_running = true;
+        st.reconnecting = false;
+        st.reconnect_status.clear();
         st.log(format!("Punching encrypted UDP link to {target_addr}..."));
     }
 
@@ -1639,40 +1812,99 @@ pub async fn run_client_session(
         priority: 1000,
     }];
 
-    let outcome = establish_p2p_path(
-        &sock,
-        1,
-        &shared_secret,
-        PeerRole::Client,
-        &cands,
-        None,
-        Duration::from_secs(5),
-    )
-    .await?;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let connect_res: Result<(RustsecTransport, String, String, f32)> = async {
+            let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
+            let sid = rand::random::<u32>().max(1);
+            let outcome = establish_p2p_path(
+                &sock,
+                sid,
+                &shared_secret,
+                PeerRole::Client,
+                &cands,
+                None,
+                Duration::from_secs(4),
+            )
+            .await?;
+            let transport = RustsecTransport::new(
+                sock,
+                outcome.remote_addr,
+                outcome.path_kind,
+                sid,
+                &shared_secret,
+                PeerRole::Client,
+                mode,
+            );
+            Ok((
+                transport,
+                outcome.path_kind.to_string(),
+                outcome.remote_addr.to_string(),
+                outcome.rtt_ms,
+            ))
+        }
+        .await;
 
-    let transport = RustsecTransport::new(
-        sock,
-        outcome.remote_addr,
-        outcome.path_kind,
-        1,
-        &shared_secret,
-        PeerRole::Client,
-        mode,
-    );
-    run_client_loop(
-        transport,
-        outcome.path_kind.to_string(),
-        outcome.remote_addr.to_string(),
-        outcome.rtt_ms,
-        codec_pref,
-        max_bitrate_kbps,
-        resolution_cap,
-        None,
-        shared,
-        input_rx,
-        on_frame_ready,
-    )
-    .await
+        match connect_res {
+            Ok((transport, path_label, remote_label, rtt_ms)) => {
+                has_connected_once = true;
+                attempt = 0;
+                match run_client_loop(
+                    transport,
+                    path_label,
+                    remote_label,
+                    rtt_ms,
+                    codec_pref,
+                    resolution_cap,
+                    None,
+                    Arc::clone(&shared),
+                    &mut cfg,
+                    &mut input_rx,
+                    on_frame_ready.clone(),
+                )
+                .await
+                {
+                    ClientLoopExit::UserDisconnected => break,
+                    ClientLoopExit::LinkLost(reason) => {
+                        let mut st = shared.lock().unwrap();
+                        st.hud.connected = false;
+                        st.reconnecting = true;
+                        st.reconnect_status = format!("Connection interrupted ({reason}) — reconnecting...");
+                        st.log(format!("Direct link lost ({reason}) — auto-reconnecting..."));
+                    }
+                }
+            }
+            Err(e) => {
+                if !has_connected_once && attempt >= 2 {
+                    let mut st = shared.lock().unwrap();
+                    st.client_running = false;
+                    st.reconnecting = false;
+                    st.reconnect_status.clear();
+                    return Err(e);
+                }
+                let mut st = shared.lock().unwrap();
+                st.hud.connected = false;
+                st.reconnecting = true;
+                st.reconnect_status = format!("Reconnecting to {target_addr} (attempt #{attempt})...");
+            }
+        }
+
+        if let Some(cb) = &on_frame_ready {
+            cb();
+        }
+        if !wait_reconnect_backoff(Duration::from_millis(1400), &mut input_rx, &mut cfg).await {
+            break;
+        }
+    }
+
+    let mut st = shared.lock().unwrap();
+    st.client_running = false;
+    st.reconnecting = false;
+    st.reconnect_status.clear();
+    st.hud.connected = false;
+    st.hud.audio_active = false;
+    st.log("Disconnected from host.");
+    Ok(())
 }
 
 async fn run_client_loop(
@@ -1681,13 +1913,13 @@ async fn run_client_loop(
     remote_label: String,
     initial_rtt_ms: f32,
     codec_pref: CodecPreference,
-    max_bitrate_kbps: u32,
     resolution_cap: ResolutionCap,
     stun_addrs_log: Option<String>,
     shared: Arc<Mutex<SharedStreamState>>,
-    mut input_rx: mpsc::Receiver<OutgoingInput>,
+    cfg: &mut ClientRuntimeSettings,
+    input_rx: &mut mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
-) -> Result<()> {
+) -> ClientLoopExit {
     let is_wss = transport.is_wss_relay();
     let (client_gpu_name, requested_codec_str, requested_max_h) = {
         let mut st = shared.lock().unwrap();
@@ -1699,6 +1931,8 @@ async fn run_client_loop(
         let req = resolve_codec_request(codec_pref, st.gpu.as_ref());
         let max_h = resolve_max_height(resolution_cap, st.gpu.as_ref(), is_wss);
         st.hud.connected = true;
+        st.reconnecting = false;
+        st.reconnect_status.clear();
         st.hud.path_label = path_label.clone();
         st.hud.remote_addr = remote_label.clone();
         st.hud.rtt_ms = initial_rtt_ms;
@@ -1708,11 +1942,14 @@ async fn run_client_loop(
             remote_label,
             initial_rtt_ms,
             req,
-            max_bitrate_kbps as f32 / 1000.0,
+            cfg.max_bitrate_kbps as f32 / 1000.0,
             gpu_name
         ));
         (gpu_name, req, max_h)
     };
+    if let Some(cb) = &on_frame_ready {
+        cb();
+    }
 
     // Immediately inform Host of client GPU, optimal hardware codec, Max Bitrate & Resolution Cap!
     {
@@ -1723,22 +1960,22 @@ async fn run_client_loop(
             requested_codec_str,
             client_gpu_name.replace('"', ""),
             stun_str.replace('"', ""),
-            max_bitrate_kbps,
+            cfg.max_bitrate_kbps,
             requested_max_h
         );
         hello.extend_from_slice(msg.as_bytes());
         let _ = transport.send_bridge_payload(&hello).await;
     }
 
-    // 32-frame decode queue + burst skip-readback guarantees ZERO P-frame drops even during TCP bursts!
+    // 32-frame decode queue + zero-alloc recycled RGBA buffer + burst skip-readback!
     let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<IncomingEncodedFrame>(32);
     let (aud_tx, aud_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
-    let audio_enabled = Arc::new(AtomicBool::new(true));
+    let audio_enabled = Arc::new(AtomicBool::new(cfg.audio_enabled));
     let last_decode_us = Arc::new(AtomicU32::new(0));
     let current_fps_x10 = Arc::new(AtomicU32::new(0));
 
-    // 1. Dedicated OS Video Decode Thread (D3D11 DXVA GPU Decode + GPU NV12->RGBA)
-    {
+    // 1. Dedicated OS Video Decode Thread (D3D11 DXVA GPU Decode + Zero-Alloc GPU NV12->RGBA)
+    let dec_thread = {
         let shared_dec = Arc::clone(&shared);
         let dec_us_atomic = Arc::clone(&last_decode_us);
         let fps_atomic = Arc::clone(&current_fps_x10);
@@ -1753,9 +1990,6 @@ async fn run_client_loop(
                 let mut fps_window = Instant::now();
 
                 while let Ok(first_frame) = dec_rx.recv() {
-                    // Drain queued frames; display EVERY frame smoothly during normal Cloudflare bursts (<=10 frames)
-                    // so output stays 50-60 FPS! Only skip GPU->CPU readback on oldest frames if an extreme
-                    // emergency backlog (>10 frames) builds up (keeps DPB 100% intact with 0 drops!).
                     let mut batch = Vec::with_capacity(4);
                     batch.push(first_frame);
                     while let Ok(more) = dec_rx.try_recv() {
@@ -1765,8 +1999,13 @@ async fn run_client_loop(
 
                     for (idx, frame) in batch.into_iter().enumerate() {
                         // Fast burst catch-up: keep 100% smooth 60fps on normal 1-3 frame arrivals,
-                        // but skip wasted 8.3 MB GPU->CPU readbacks on obsolete queued frames during TCP bursts!
+                        // skip wasted 8.3 MB GPU->CPU readbacks on obsolete queued frames during TCP bursts!
                         let skip_readback = batch_len > 3 && idx + 2 < batch_len;
+                        let mut spare_buf = if skip_readback {
+                            None
+                        } else {
+                            shared_dec.lock().unwrap().spare_rgba_buf.take()
+                        };
                         let decoded_frames: Vec<(usize, usize, Vec<u8>, u32)> = match frame.codec {
                             VideoCodec::RawBgraScaledLz4 | VideoCodec::LosslessTileLz4 => {
                                 if skip_readback {
@@ -1814,13 +2053,17 @@ async fn run_client_loop(
                                         }
                                     }
                                     if let Some(dec) = hw_decoder.as_mut() {
-                                        dec.decode_frame_all(&frame.data, skip_readback)
-                                            .unwrap_or_default()
-                                            .into_iter()
-                                            .map(|df| {
-                                                (df.width as usize, df.height as usize, df.rgba, df.decode_us)
-                                            })
-                                            .collect()
+                                        dec.decode_frame_all_reusing(
+                                            &frame.data,
+                                            skip_readback,
+                                            &mut spare_buf,
+                                        )
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|df| {
+                                            (df.width as usize, df.height as usize, df.rgba, df.decode_us)
+                                        })
+                                        .collect()
                                     } else {
                                         Vec::new()
                                     }
@@ -1829,6 +2072,9 @@ async fn run_client_loop(
                                 Vec::new()
                             }
                         };
+                        if let Some(unused) = spare_buf {
+                            shared_dec.lock().unwrap().spare_rgba_buf = Some(unused);
+                        }
 
                         for (w, h, rgba, dec_us) in decoded_frames {
                             dec_us_atomic.store(dec_us, Ordering::Relaxed);
@@ -1843,12 +2089,17 @@ async fn run_client_loop(
                             let dec_ms = dec_us as f32 / 1000.0;
                             {
                                 let mut st = shared_dec.lock().unwrap();
-                                st.latest_frame = Some(DecodedRemoteFrame {
+                                // Recycle overwritten unconsumed frame buffer immediately (zero VirtualFree!)
+                                if let Some(prev) = st.latest_frame.replace(DecodedRemoteFrame {
                                     width: w,
                                     height: h,
                                     rgba,
                                     frame_id: frame.frame_id,
-                                });
+                                }) {
+                                    if st.spare_rgba_buf.is_none() {
+                                        st.spare_rgba_buf = Some(prev.rgba);
+                                    }
+                                }
                                 st.hud.fps = fps_val;
                                 st.hud.resolution_label = format!("{w}x{h}");
                                 st.hud.capture_or_decode_ms = dec_ms;
@@ -1862,11 +2113,12 @@ async fn run_client_loop(
                         }
                     }
                 }
-            })?;
-    }
+            })
+            .ok()
+    };
 
     // 2. Dedicated OS WASAPI Audio Playback Thread (10ms 48kHz Stereo IMA-ADPCM)
-    {
+    let aud_thread = {
         let shared_aud = Arc::clone(&shared);
         let aud_enabled = Arc::clone(&audio_enabled);
         std::thread::Builder::new()
@@ -1883,13 +2135,15 @@ async fn run_client_loop(
                         }
                     }
                 }
-            })?;
-    }
+            })
+            .ok()
+    };
 
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
     let mut clip_interval = tokio::time::interval(Duration::from_millis(250));
     let mut telemetry_interval = tokio::time::interval(Duration::from_secs(2));
-    let mut clipboard_sync_enabled = true;
+    let mut watchdog_interval = tokio::time::interval(Duration::from_secs(1));
+    let mut last_host_seen = Instant::now();
     let mut last_client_clip_seq = rustsec_capture::clipboard::clipboard_sequence_number();
     let mut last_client_clip_hash = [0u8; 32];
     let mut client_clip_tid = 0u32;
@@ -1901,11 +2155,16 @@ async fn run_client_loop(
     let mut rx_window = Instant::now();
     let mut dec_queue_drops = 0u64;
     let mut need_idr_recovery = false;
+    let exit_reason: ClientLoopExit;
 
     'client_loop: loop {
         tokio::select! {
             biased;
-            Some(inp) = input_rx.recv() => {
+            inp_opt = input_rx.recv() => {
+                let Some(inp) = inp_opt else {
+                    exit_reason = ClientLoopExit::UserDisconnected;
+                    break 'client_loop;
+                };
                 // Coalesce stale back-to-back pure mouse moves sitting in input_rx so dragging stays crisp!
                 let mut pending = Some(inp);
                 while let Some(cur) = pending.take() {
@@ -1934,15 +2193,14 @@ async fn run_client_loop(
                             let _ = transport.send_input_key(&k).await;
                         }
                         OutgoingInput::SetAudioEnabled(en) => {
+                            cfg.audio_enabled = en;
                             audio_enabled.store(en, Ordering::Relaxed);
                         }
                         OutgoingInput::SetClipboardSync(en) => {
-                            clipboard_sync_enabled = en;
+                            cfg.clipboard_sync_enabled = en;
                         }
                         OutgoingInput::FlushClipboardNow => {
-                            // ONLY push Client clipboard to Host if Client's clipboard actually changed since last sync!
-                            // Prevents overwriting a newer Host WhatsApp image/text with stale Client clipboard!
-                            if clipboard_sync_enabled {
+                            if cfg.clipboard_sync_enabled {
                                 let seq = rustsec_capture::clipboard::clipboard_sequence_number();
                                 if seq != last_client_clip_seq {
                                     last_client_clip_seq = seq;
@@ -1966,6 +2224,7 @@ async fn run_client_loop(
                             }
                         }
                         OutgoingInput::SetMaxBitrateKbps(kbps) => {
+                            cfg.max_bitrate_kbps = kbps;
                             let mut pkt = [0u8; 5];
                             pkt[0] = 5u8;
                             pkt[1..5].copy_from_slice(&kbps.to_be_bytes());
@@ -1976,13 +2235,20 @@ async fn run_client_loop(
                         }
                         OutgoingInput::Disconnect => {
                             let _ = transport.send_disconnect().await;
+                            exit_reason = ClientLoopExit::UserDisconnected;
                             break 'client_loop;
                         }
                     }
                 }
             }
+            _ = watchdog_interval.tick() => {
+                if last_host_seen.elapsed() > Duration::from_millis(4500) {
+                    exit_reason = ClientLoopExit::LinkLost("Network timeout (Wi-Fi switch or drop)".into());
+                    break 'client_loop;
+                }
+            }
             _ = clip_interval.tick() => {
-                if clipboard_sync_enabled {
+                if cfg.clipboard_sync_enabled {
                     let seq = rustsec_capture::clipboard::clipboard_sequence_number();
                     if seq != last_client_clip_seq {
                         last_client_clip_seq = seq;
@@ -2032,14 +2298,12 @@ async fn run_client_loop(
                 ack_ticks += 1;
                 let fps_x10 = current_fps_x10.load(Ordering::Relaxed) as u16;
                 let has_decoded = shared.lock().unwrap().hud.resolution_label != "-";
-                // Compensate for client ACK hold time & emit 0 when idle so Host NEVER sees fake RTT spikes!
                 let echoed_ts = match pending_echo_ts.take() {
                     Some((ts, recv_at)) => ts.wrapping_add(recv_at.elapsed().as_micros() as u32),
                     None => 0,
                 };
                 let mut loss_pm = transport.estimated_loss_permille();
                 if need_idr_recovery {
-                    // Signal Host to emit a clean IDR keyframe immediately after any decoder queue drop
                     loss_pm = loss_pm.max(100);
                     need_idr_recovery = false;
                 }
@@ -2052,7 +2316,10 @@ async fn run_client_loop(
                     decode_us: last_decode_us.load(Ordering::Relaxed),
                     recv_fps_x10: if has_decoded { fps_x10.max(1) } else { 0 },
                 };
-                let _ = transport.send_ack_feedback(&ack).await;
+                if let Err(e) = transport.send_ack_feedback(&ack).await {
+                    exit_reason = ClientLoopExit::LinkLost(format!("send failed: {e}"));
+                    break 'client_loop;
+                }
                 let tel = transport.telemetry();
                 let mut st = shared.lock().unwrap();
                 st.hud.loss_percent = transport.estimated_loss_permille() as f32 / 10.0;
@@ -2066,81 +2333,87 @@ async fn run_client_loop(
             }
             res = transport.recv_event() => {
                 match res {
-                    Ok(Some(ev)) => match ev {
-                        ReceivedEvent::VideoFrame { frame, sender_ts_us, .. } => {
-                            pending_echo_ts = Some((sender_ts_us, Instant::now()));
-                            rx_frames_in_window += 1;
-                            rx_bytes_in_window += frame.data.len() as u64;
-                            if rx_window.elapsed() >= Duration::from_millis(500) {
-                                let dt = rx_window.elapsed().as_secs_f32();
-                                let rx_fps = rx_frames_in_window as f32 / dt;
-                                let avg_kb = (rx_bytes_in_window as f32 / rx_frames_in_window.max(1) as f32) / 1024.0;
-                                let rx_kbps = ((rx_bytes_in_window as f32 * 8.0) / dt / 1000.0) as u32;
-                                rx_frames_in_window = 0;
-                                rx_bytes_in_window = 0;
-                                rx_window = Instant::now();
-                                let mut st = shared.lock().unwrap();
-                                st.hud.rx_fps = rx_fps;
-                                st.hud.avg_frame_kb = avg_kb;
-                                st.hud.bitrate_kbps = rx_kbps;
+                    Ok(Some(ev)) => {
+                        last_host_seen = Instant::now();
+                        match ev {
+                            ReceivedEvent::VideoFrame { frame, sender_ts_us, .. } => {
+                                pending_echo_ts = Some((sender_ts_us, Instant::now()));
+                                rx_frames_in_window += 1;
+                                rx_bytes_in_window += frame.data.len() as u64;
+                                if rx_window.elapsed() >= Duration::from_millis(500) {
+                                    let dt = rx_window.elapsed().as_secs_f32();
+                                    let rx_fps = rx_frames_in_window as f32 / dt;
+                                    let avg_kb = (rx_bytes_in_window as f32 / rx_frames_in_window.max(1) as f32) / 1024.0;
+                                    let rx_kbps = ((rx_bytes_in_window as f32 * 8.0) / dt / 1000.0) as u32;
+                                    rx_frames_in_window = 0;
+                                    rx_bytes_in_window = 0;
+                                    rx_window = Instant::now();
+                                    let mut st = shared.lock().unwrap();
+                                    st.hud.rx_fps = rx_fps;
+                                    st.hud.avg_frame_kb = avg_kb;
+                                    st.hud.bitrate_kbps = rx_kbps;
+                                }
+                                if dec_tx
+                                    .try_send(IncomingEncodedFrame {
+                                        frame_id: frame.frame_id,
+                                        codec: frame.codec,
+                                        width: frame.width,
+                                        height: frame.height,
+                                        data: frame.data,
+                                    })
+                                    .is_err()
+                                {
+                                    dec_queue_drops += 1;
+                                    need_idr_recovery = true;
+                                }
                             }
-                            if dec_tx
-                                .try_send(IncomingEncodedFrame {
-                                    frame_id: frame.frame_id,
-                                    codec: frame.codec,
-                                    width: frame.width,
-                                    height: frame.height,
-                                    data: frame.data,
-                                })
-                                .is_err()
-                            {
-                                dec_queue_drops += 1;
-                                need_idr_recovery = true;
+                            ReceivedEvent::AudioData(audio_pkt) => {
+                                let _ = aud_tx.try_send(audio_pkt);
                             }
-                        }
-                        ReceivedEvent::AudioData(audio_pkt) => {
-                            let _ = aud_tx.try_send(audio_pkt);
-                        }
-                        ReceivedEvent::BridgePayload(payload) => {
-                            if clipboard_sync_enabled {
-                                if let Some((&tag, body)) = payload.split_first() {
-                                    match tag {
-                                        3 => {
-                                            if let Ok(text) = std::str::from_utf8(body) {
-                                                let h = hash_clipboard_text(text);
-                                                if h != last_client_clip_hash {
-                                                    last_client_clip_hash = h;
-                                                    if rustsec_capture::clipboard::set_clipboard_text(text) {
-                                                        last_client_clip_seq =
-                                                            rustsec_capture::clipboard::clipboard_sequence_number();
+                            ReceivedEvent::BridgePayload(payload) => {
+                                if cfg.clipboard_sync_enabled {
+                                    if let Some((&tag, body)) = payload.split_first() {
+                                        match tag {
+                                            3 => {
+                                                if let Ok(text) = std::str::from_utf8(body) {
+                                                    let h = hash_clipboard_text(text);
+                                                    if h != last_client_clip_hash {
+                                                        last_client_clip_hash = h;
+                                                        if rustsec_capture::clipboard::set_clipboard_text(text) {
+                                                            last_client_clip_seq =
+                                                                rustsec_capture::clipboard::clipboard_sequence_number();
+                                                        }
                                                     }
                                                 }
                                             }
-                                        }
-                                        6 => {
-                                            if let Some(dib) = client_img_reassembler.push_chunk(body) {
-                                                let h = hash_clipboard_dib(&dib);
-                                                if h != last_client_clip_hash {
-                                                    last_client_clip_hash = h;
-                                                    if rustsec_capture::clipboard::set_clipboard_dib(&dib) {
-                                                        last_client_clip_seq =
-                                                            rustsec_capture::clipboard::clipboard_sequence_number();
+                                            6 => {
+                                                if let Some(dib) = client_img_reassembler.push_chunk(body) {
+                                                    let h = hash_clipboard_dib(&dib);
+                                                    if h != last_client_clip_hash {
+                                                        last_client_clip_hash = h;
+                                                        if rustsec_capture::clipboard::set_clipboard_dib(&dib) {
+                                                            last_client_clip_seq =
+                                                                rustsec_capture::clipboard::clipboard_sequence_number();
+                                                        }
                                                     }
                                                 }
                                             }
+                                            _ => {}
                                         }
-                                        _ => {}
                                     }
                                 }
                             }
+                            ReceivedEvent::Disconnect => {
+                                exit_reason = ClientLoopExit::LinkLost("Host restarted or closed session".into());
+                                break 'client_loop;
+                            }
+                            _ => {}
                         }
-                        ReceivedEvent::Disconnect => break,
-                        _ => {}
-                    },
+                    }
                     Ok(None) => {}
                     Err(e) => {
-                        shared.lock().unwrap().log(format!("Stream disconnected: {e}"));
-                        break;
+                        exit_reason = ClientLoopExit::LinkLost(e.to_string());
+                        break 'client_loop;
                     }
                 }
             }
@@ -2149,12 +2422,13 @@ async fn run_client_loop(
 
     drop(dec_tx);
     drop(aud_tx);
-    let mut st = shared.lock().unwrap();
-    st.client_running = false;
-    st.hud.connected = false;
-    st.hud.audio_active = false;
-    st.log("Disconnected from host.");
-    Ok(())
+    if let Some(t) = dec_thread {
+        let _ = t.join();
+    }
+    if let Some(t) = aud_thread {
+        let _ = t.join();
+    }
+    exit_reason
 }
 
 pub async fn run_headless_host(

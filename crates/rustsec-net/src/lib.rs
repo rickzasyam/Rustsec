@@ -33,6 +33,14 @@ pub fn bind_streaming_udp(bind_addr: &str) -> Result<UdpSocket> {
     Ok(UdpSocket::from_std(std_sock)?)
 }
 
+/// Upgrades an already-bound UDP socket (e.g., winning Birthday-Paradox P2P socket)
+/// to 4 MB kernel send/receive buffers for zero-drop high-bitrate video streaming.
+pub fn tune_udp_buffers(sock: &UdpSocket) {
+    let sref = socket2::SockRef::from(sock);
+    let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+}
+
 /// Returns a monotonic microsecond timestamp truncated to u32 for compact packet headers.
 pub fn now_us_u32() -> u32 {
     use std::sync::OnceLock;

@@ -824,7 +824,18 @@ impl eframe::App for RustsecGuiApp {
             return;
         }
 
-        let (host_running, client_running, gpu_summary, hud, logs, lan_ip, nat_type, public_addr) = {
+        let (
+            host_running,
+            client_running,
+            reconnecting,
+            reconnect_status,
+            gpu_summary,
+            hud,
+            logs,
+            lan_ip,
+            nat_type,
+            public_addr,
+        ) = {
             let st = self.shared.lock().unwrap();
             let gpu_str = st
                 .gpu
@@ -834,6 +845,8 @@ impl eframe::App for RustsecGuiApp {
             (
                 st.host_running,
                 st.client_running,
+                st.reconnecting,
+                st.reconnect_status.clone(),
                 gpu_str,
                 st.hud.clone(),
                 st.status_log.clone(),
@@ -2064,7 +2077,53 @@ impl eframe::App for RustsecGuiApp {
                             });
                     }
 
-                    // Zero-copy frame handoff: ONLY upload GPU texture when a brand-new frame arrives!
+                    // Parsec-style Seamless Auto-Reconnect Banner (Wi-Fi switch / Host restart recovery!)
+                    if reconnecting {
+                        self.last_frame_id = 0;
+                        ctx.request_repaint_after(Duration::from_millis(200));
+                        egui::Area::new(egui::Id::new("rustsec_reconnecting_banner"))
+                            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 52.0))
+                            .order(egui::Order::Foreground)
+                            .show(ctx, |ui| {
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgba_unmultiplied(180, 83, 9, 240))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgb(251, 191, 36),
+                                    ))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::symmetric(16, 9))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                egui::RichText::new(if reconnect_status.is_empty() {
+                                                    "Connection interrupted — reconnecting automatically..."
+                                                } else {
+                                                    &reconnect_status
+                                                })
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                            );
+                                            ui.add_space(10.0);
+                                            if ui.small_button("Cancel").clicked() {
+                                                self.overlay_menu_open = false;
+                                                if self.is_fullscreen {
+                                                    self.is_fullscreen = false;
+                                                    ctx.send_viewport_cmd(
+                                                        egui::ViewportCommand::Fullscreen(false),
+                                                    );
+                                                }
+                                                self.disconnect_client();
+                                                self.remote_texture = None;
+                                                self.tab = ActiveTab::Computers;
+                                            }
+                                        });
+                                    });
+                            });
+                    }
+
+                    // Zero-copy frame handoff + recycled RGBA buffer (eliminates 500 MB/s VirtualAlloc churn!)
                     let latest = {
                         let mut st = self.shared.lock().unwrap();
                         if st.latest_frame.as_ref().map(|f| f.frame_id) != Some(self.last_frame_id) {
@@ -2079,6 +2138,13 @@ impl eframe::App for RustsecGuiApp {
                             [frame.width, frame.height],
                             &frame.rgba,
                         );
+                        // Immediately return the 8.3 MB buffer back to the DXVA decoder thread for zero-alloc reuse!
+                        {
+                            let mut st = self.shared.lock().unwrap();
+                            if st.spare_rgba_buf.is_none() {
+                                st.spare_rgba_buf = Some(frame.rgba);
+                            }
+                        }
                         if let Some(tex) = &mut self.remote_texture {
                             tex.set(img, egui::TextureOptions::LINEAR);
                         } else {
