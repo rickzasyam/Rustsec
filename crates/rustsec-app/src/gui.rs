@@ -1,6 +1,6 @@
 use crate::engine::{
     fetch_wan_hosts, machine_peer_id, run_client_session, run_client_session_wan,
-    run_host_service, CodecPreference, OutgoingInput, SharedStreamState,
+    run_host_service, CodecPreference, OutgoingInput, ResolutionCap, SharedStreamState,
 };
 use crate::updater::{self, UpdateUiState, CURRENT_VERSION_CODE, CURRENT_VERSION_NAME};
 use anyhow::Result;
@@ -56,6 +56,14 @@ struct SavedAccount {
     signaling_url: String,
     #[serde(default = "default_true")]
     auto_host_enabled: bool,
+    #[serde(default = "default_max_bitrate_kbps")]
+    max_bitrate_kbps: u32,
+    #[serde(default)]
+    resolution_cap: ResolutionCap,
+}
+
+fn default_max_bitrate_kbps() -> u32 {
+    10_000
 }
 
 fn default_host_port() -> u16 {
@@ -224,6 +232,8 @@ pub struct RustsecGuiApp {
     connect_addr: String,
     mode: StreamMode,
     codec_pref: CodecPreference,
+    max_bitrate_kbps: u32,
+    resolution_cap: ResolutionCap,
     lan_hosts: Arc<Mutex<Vec<DiscoveredLanHost>>>,
     wan_hosts: Arc<Mutex<Vec<HostRecord>>>,
     // Runtime channels
@@ -246,7 +256,9 @@ pub struct RustsecGuiApp {
     prev_ctrl: bool,
     prev_shift: bool,
     prev_alt: bool,
+    prev_ctrl_v_down: bool,
     last_mouse_sent: (i32, i32, u8),
+    last_mouse_sent_at: std::time::Instant,
     input_forwarding_enabled: bool,
     audio_enabled: bool,
     clipboard_sync_enabled: bool,
@@ -274,43 +286,48 @@ impl RustsecGuiApp {
 
         let saved = load_saved_account();
         let signed_in = saved.is_some();
-        let (acc_user, secret, host_name, host_port, sig_url, auto_host) = match saved {
-            Some(mut s) => {
-                let mut migrated = false;
-                let trimmed_sig = s.signaling_url.trim();
-                // Migrate legacy localhost or ephemeral trycloudflare URLs to Auto Zero-Config mode
-                if trimmed_sig == "ws://127.0.0.1:8443"
-                    || trimmed_sig.to_lowercase().contains(".trycloudflare.com")
-                {
-                    s.signaling_url.clear();
-                    migrated = true;
+        let (acc_user, secret, host_name, host_port, sig_url, auto_host, max_br_kbps, res_cap) =
+            match saved {
+                Some(mut s) => {
+                    let mut migrated = false;
+                    let trimmed_sig = s.signaling_url.trim();
+                    // Migrate legacy localhost or ephemeral trycloudflare URLs to Auto Zero-Config mode
+                    if trimmed_sig == "ws://127.0.0.1:8443"
+                        || trimmed_sig.to_lowercase().contains(".trycloudflare.com")
+                    {
+                        s.signaling_url.clear();
+                        migrated = true;
+                    }
+                    // Migrate legacy hardcoded v0.2.9 default "PC-RUMAH-RTX3070" on non-RTX-3070 machines (e.g. office laptop)
+                    if s.host_name == "PC-RUMAH-RTX3070" && !is_rtx_3070 {
+                        s.host_name = default_computer_name();
+                        migrated = true;
+                    }
+                    if migrated {
+                        save_account(&s);
+                    }
+                    (
+                        s.username,
+                        s.derived_secret,
+                        s.host_name,
+                        s.host_port,
+                        s.signaling_url,
+                        s.auto_host_enabled,
+                        s.max_bitrate_kbps.clamp(3_000, 50_000),
+                        s.resolution_cap,
+                    )
                 }
-                // Migrate legacy hardcoded v0.2.9 default "PC-RUMAH-RTX3070" on non-RTX-3070 machines (e.g. office laptop)
-                if s.host_name == "PC-RUMAH-RTX3070" && !is_rtx_3070 {
-                    s.host_name = default_computer_name();
-                    migrated = true;
-                }
-                if migrated {
-                    save_account(&s);
-                }
-                (
-                    s.username,
-                    s.derived_secret,
-                    s.host_name,
-                    s.host_port,
-                    s.signaling_url,
-                    s.auto_host_enabled,
-                )
-            }
-            None => (
-                String::new(),
-                String::new(),
-                default_computer_name(),
-                47960,
-                String::new(),
-                true,
-            ),
-        };
+                None => (
+                    String::new(),
+                    String::new(),
+                    default_computer_name(),
+                    47960,
+                    String::new(),
+                    true,
+                    default_max_bitrate_kbps(),
+                    ResolutionCap::Auto,
+                ),
+            };
 
         let app = Self {
             rt,
@@ -339,6 +356,8 @@ impl RustsecGuiApp {
             connect_addr: String::new(),
             mode: StreamMode::GameLan,
             codec_pref: CodecPreference::Auto,
+            max_bitrate_kbps: max_br_kbps,
+            resolution_cap: res_cap,
             lan_hosts,
             wan_hosts,
             host_stop_tx: None,
@@ -359,7 +378,9 @@ impl RustsecGuiApp {
             prev_ctrl: false,
             prev_shift: false,
             prev_alt: false,
+            prev_ctrl_v_down: false,
             last_mouse_sent: (-1, -1, 0),
+            last_mouse_sent_at: std::time::Instant::now(),
             input_forwarding_enabled: true,
             audio_enabled: true,
             clipboard_sync_enabled: true,
@@ -472,6 +493,8 @@ impl RustsecGuiApp {
                 host_port: self.host_port,
                 signaling_url: self.custom_signaling_url.clone(),
                 auto_host_enabled: self.auto_host_enabled,
+                max_bitrate_kbps: self.max_bitrate_kbps,
+                resolution_cap: self.resolution_cap,
             });
         }
     }
@@ -583,6 +606,8 @@ impl RustsecGuiApp {
         let secret = self.shared_secret.clone();
         let mode = self.mode;
         let codec_pref = self.codec_pref;
+        let max_bitrate_kbps = self.max_bitrate_kbps;
+        let resolution_cap = self.resolution_cap;
         let shared = Arc::clone(&self.shared);
         let ctx_cb = self.egui_ctx.clone();
         let on_frame: Option<Arc<dyn Fn() + Send + Sync>> =
@@ -595,6 +620,8 @@ impl RustsecGuiApp {
                 secret,
                 mode,
                 codec_pref,
+                max_bitrate_kbps,
+                resolution_cap,
                 shared.clone(),
                 in_rx,
                 on_frame,
@@ -621,6 +648,8 @@ impl RustsecGuiApp {
         let secret = self.shared_secret.clone();
         let mode = self.mode;
         let codec_pref = self.codec_pref;
+        let max_bitrate_kbps = self.max_bitrate_kbps;
+        let resolution_cap = self.resolution_cap;
         let shared = Arc::clone(&self.shared);
         let ctx_cb = self.egui_ctx.clone();
         let on_frame: Option<Arc<dyn Fn() + Send + Sync>> =
@@ -634,6 +663,8 @@ impl RustsecGuiApp {
                 secret,
                 mode,
                 codec_pref,
+                max_bitrate_kbps,
+                resolution_cap,
                 shared.clone(),
                 in_rx,
                 on_frame,
@@ -1540,6 +1571,48 @@ impl eframe::App for RustsecGuiApp {
                                     ui.end_row();
 
                                     ui.vertical(|ui| {
+                                        ui.label(egui::RichText::new("Max Video Bitrate").strong().color(egui::Color32::WHITE));
+                                        ui.label(egui::RichText::new("Higher bitrate = sharper desktop text & video (10 Mbps recommended for office WAN, 25-50 Mbps for LAN).").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let prev = self.max_bitrate_kbps;
+                                        for (kbps, lbl) in [
+                                            (5_000u32, "5 Mbps"),
+                                            (8_000, "8 Mbps"),
+                                            (10_000, "10 Mbps"),
+                                            (15_000, "15 Mbps"),
+                                            (25_000, "25 Mbps"),
+                                            (50_000, "50 Mbps"),
+                                        ] {
+                                            ui.selectable_value(&mut self.max_bitrate_kbps, kbps, lbl);
+                                        }
+                                        if self.max_bitrate_kbps != prev {
+                                            self.persist_account();
+                                            if let Some(tx) = &self.client_input_tx {
+                                                let _ = tx.try_send(OutgoingInput::SetMaxBitrateKbps(
+                                                    self.max_bitrate_kbps,
+                                                ));
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.vertical(|ui| {
+                                        ui.label(egui::RichText::new("Stream Resolution").strong().color(egui::Color32::WHITE));
+                                        ui.label(egui::RichText::new("Auto keeps Intel UHD laptops at silky <10ms 1080p decode & unlocks 1440p/4K on NVIDIA GPUs.").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
+                                    });
+                                    ui.horizontal(|ui| {
+                                        let prev = self.resolution_cap;
+                                        ui.selectable_value(&mut self.resolution_cap, ResolutionCap::Auto, "Auto (Recommended)");
+                                        ui.selectable_value(&mut self.resolution_cap, ResolutionCap::Fhd1080, "1080p");
+                                        ui.selectable_value(&mut self.resolution_cap, ResolutionCap::Native, "Native (1440p/4K)");
+                                        if self.resolution_cap != prev {
+                                            self.persist_account();
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.vertical(|ui| {
                                         ui.label(egui::RichText::new("Hardware Decoder Codec").strong().color(egui::Color32::WHITE));
                                         ui.label(egui::RichText::new("Auto picks H.264 QuickSync DXVA on Intel laptops (~1.5ms) & HEVC on RTX/GTX GPUs.").small().color(egui::Color32::from_rgb(0x9C, 0xA3, 0xAF)));
                                     });
@@ -1575,6 +1648,9 @@ impl eframe::App for RustsecGuiApp {
                                         ui.label("Ctrl + Shift + W  ->  Fullscreen / Windowed");
                                         ui.label("Ctrl + Shift + I   ->  Immersive Mode (Alt+Tab / Win in Remote)");
                                         ui.label("Ctrl + Shift + M  ->  Show / Hide Overlay Menu");
+                                        ui.label("Ctrl + Shift + D  ->  Switch Host Monitor");
+                                        ui.label("Ctrl + Alt + Z    ->  Detach / Re-attach Mouse & Keyboard");
+                                        ui.label("Ctrl + Alt + `    ->  Disconnect Session");
                                     });
                                     ui.end_row();
                                 });
@@ -1901,6 +1977,38 @@ impl eframe::App for RustsecGuiApp {
                                         );
                                         ui.separator();
                                         ui.horizontal(|ui| {
+                                            ui.label("Bitrate:");
+                                            let prev = self.max_bitrate_kbps;
+                                            for (kbps, lbl) in [
+                                                (5_000u32, "5M"),
+                                                (8_000, "8M"),
+                                                (10_000, "10M"),
+                                                (15_000, "15M"),
+                                                (25_000, "25M"),
+                                            ] {
+                                                ui.selectable_value(
+                                                    &mut self.max_bitrate_kbps,
+                                                    kbps,
+                                                    lbl,
+                                                );
+                                            }
+                                            if self.max_bitrate_kbps != prev {
+                                                self.persist_account();
+                                                if let Some(tx) = &self.client_input_tx {
+                                                    let _ = tx.try_send(
+                                                        OutgoingInput::SetMaxBitrateKbps(
+                                                            self.max_bitrate_kbps,
+                                                        ),
+                                                    );
+                                                }
+                                                self.show_toast(format!(
+                                                    "Max Bitrate -> {} Mbps",
+                                                    self.max_bitrate_kbps / 1000
+                                                ));
+                                            }
+                                        });
+                                        ui.separator();
+                                        ui.horizontal(|ui| {
                                             ui.label(format!("Zoom: {:.0}%", self.zoom_level * 100.0));
                                             if ui.small_button("-").clicked() {
                                                 self.zoom_level = (self.zoom_level - 0.25).max(1.0);
@@ -2032,8 +2140,14 @@ impl eframe::App for RustsecGuiApp {
                                         0
                                     };
                                     let cur_mouse = (nx, ny, buttons);
-                                    if cur_mouse != self.last_mouse_sent || wheel_delta != 0 {
+                                    let buttons_changed = buttons != self.last_mouse_sent.2;
+                                    let moved = cur_mouse != self.last_mouse_sent;
+                                    let move_ready = moved
+                                        && self.last_mouse_sent_at.elapsed()
+                                            >= Duration::from_millis(8);
+                                    if buttons_changed || wheel_delta != 0 || move_ready {
                                         self.last_mouse_sent = cur_mouse;
+                                        self.last_mouse_sent_at = std::time::Instant::now();
                                         let _ = tx.try_send(OutgoingInput::Mouse(InputMouseEvent {
                                             absolute: true,
                                             x: nx,
@@ -2076,10 +2190,12 @@ impl eframe::App for RustsecGuiApp {
                                 }
 
                                 // Collect keyboard + clipboard events!
-                                // CRITICAL: egui intercepts Ctrl+C/X/V into Event::Copy/Cut/Paste instead of Event::Key!
-                                // Handling them explicitly + syncing clipboard text BEFORE injecting Ctrl+V gives
-                                // instant, zero-race Parsec-style copy/paste across Laptop <-> Home PC!
-                                let mut pending_clipboard_paste: Option<String> = None;
+                                // CRITICAL: egui-winit converts Ctrl+C/X/V into Event::Copy/Cut/Paste, AND when the
+                                // clipboard holds an IMAGE or FILE (no text), egui-winit SWALLOWS Ctrl+V completely!
+                                // We handle Event::Copy/Cut/Paste + check GetAsyncKeyState(VK_V) fallback so pasting
+                                // BOTH text and WhatsApp/Snipping Tool images ALWAYS works cleanly!
+                                let mut flush_clip_before_paste = false;
+                                let mut v_handled = false;
                                 let mut key_events: Vec<InputKeyEvent> = Vec::new();
                                 ui.input(|i| {
                                     let cs = i.modifiers.ctrl && i.modifiers.shift;
@@ -2142,10 +2258,9 @@ impl eframe::App for RustsecGuiApp {
                                                     });
                                                 }
                                             }
-                                            egui::Event::Paste(text) => {
-                                                if !text.is_empty() {
-                                                    pending_clipboard_paste = Some(text.clone());
-                                                }
+                                            egui::Event::Paste(_text) => {
+                                                v_handled = true;
+                                                flush_clip_before_paste = true;
                                                 key_events.push(InputKeyEvent {
                                                     vk_code: 0x11,
                                                     scan_code: 0,
@@ -2197,6 +2312,10 @@ impl eframe::App for RustsecGuiApp {
                                                 {
                                                     continue;
                                                 }
+                                                if *key == egui::Key::V && *pressed && i.modifiers.ctrl {
+                                                    v_handled = true;
+                                                    flush_clip_before_paste = true;
+                                                }
                                                 if let Some((vk, ext)) = egui_key_to_vk(*key) {
                                                     key_events.push(InputKeyEvent {
                                                         vk_code: vk,
@@ -2210,8 +2329,46 @@ impl eframe::App for RustsecGuiApp {
                                         }
                                     }
                                 });
-                                if let Some(paste_text) = pending_clipboard_paste {
-                                    let _ = tx.try_send(OutgoingInput::SendClipboard(paste_text));
+                                // Catch Ctrl+V swallowed by egui-winit when clipboard holds an image (WhatsApp/Snipping Tool) or file!
+                                #[cfg(windows)]
+                                {
+                                    let v_phys_down = unsafe {
+                                        (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                                            0x56,
+                                        ) as u16
+                                            & 0x8000)
+                                            != 0
+                                    };
+                                    let ctrl_only = cur_ctrl && !cur_shift && !cur_alt;
+                                    if ctrl_only
+                                        && v_phys_down
+                                        && !self.prev_ctrl_v_down
+                                        && !v_handled
+                                    {
+                                        flush_clip_before_paste = true;
+                                        key_events.push(InputKeyEvent {
+                                            vk_code: 0x11,
+                                            scan_code: 0,
+                                            pressed: true,
+                                            extended: false,
+                                        });
+                                        key_events.push(InputKeyEvent {
+                                            vk_code: 0x56,
+                                            scan_code: 0,
+                                            pressed: true,
+                                            extended: false,
+                                        });
+                                        key_events.push(InputKeyEvent {
+                                            vk_code: 0x56,
+                                            scan_code: 0,
+                                            pressed: false,
+                                            extended: false,
+                                        });
+                                    }
+                                    self.prev_ctrl_v_down = ctrl_only && v_phys_down;
+                                }
+                                if flush_clip_before_paste {
+                                    let _ = tx.try_send(OutgoingInput::FlushClipboardNow);
                                 }
                                 for kev in key_events {
                                     let _ = tx.try_send(OutgoingInput::Key(kev));

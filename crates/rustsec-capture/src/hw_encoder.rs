@@ -126,6 +126,27 @@ fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
+#[cfg(windows)]
+unsafe fn apply_rate_control(
+    api: &windows::Win32::Media::MediaFoundation::ICodecAPI,
+    kbps: u32,
+) {
+    use windows::core::VARIANT;
+    use windows::Win32::Media::MediaFoundation::{
+        CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    };
+    let clamped = kbps.clamp(1_000, 200_000);
+    let mean_bps = clamped.saturating_mul(1_000);
+    // Tight 1.15x peak cap + 125ms VBV buffer eliminates 200-275 KB NVENC spikes during window dragging!
+    let max_bps = mean_bps.saturating_add(mean_bps / 7);
+    let vbv_bytes = (mean_bps / 8 / 8).clamp(65_536, 4_000_000);
+    let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(0u32));
+    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps));
+    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
+    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
+}
+
 /// Zero-Copy D3D11 -> Hardware NVENC Video Encoder via Windows Media Foundation MFT.
 /// Automatically prefers Hardware HEVC -> Hardware H.264 -> Software H.264, supports
 /// Ultra-Low-Latency (0 B-frames) and LIVE dynamic bitrate updates driven by Rustsec WAN congestion control.
@@ -160,18 +181,19 @@ impl HwVideoEncoder {
         use windows::core::{Interface, VARIANT};
         use windows::Win32::Media::MediaFoundation::{
             ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFTransform,
-            MFCreateDXGIDeviceManager, MFCreateMediaType, MFMediaType_Video, MFTEnumEx,
-            MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-            MFVideoInterlace_Progressive, CODECAPI_AVEncCommonMaxBitRate,
-            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
-            CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncCommonRealTime,
-            CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
-            CODECAPI_AVLowLatencyMode, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
-            MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
-            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-            MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-            MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+            MFCreateDXGIDeviceManager, MFCreateMediaType, MFMediaType_Video,
+            MFNominalRange_16_235, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+            MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+            MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonQualityVsSpeed,
+            CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncH264CABACEnable,
+            CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVLowLatencyMode,
+            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+            MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+            MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
+            MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE,
+            MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
+            MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE,
+            MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC,
             MF_TRANSFORM_ASYNC_UNLOCK,
         };
         use windows::Win32::System::Com::CoTaskMemFree;
@@ -283,22 +305,11 @@ impl HwVideoEncoder {
                                 &CODECAPI_AVEncMPVDefaultBPictureCount,
                                 &VARIANT::from(0u32),
                             );
-                            // 0 = CBR (eAVEncCommonRateControlMode_CBR), predictable zero-spike WAN bitrate
-                            let _ = api.SetValue(
-                                &CODECAPI_AVEncCommonRateControlMode,
-                                &VARIANT::from(0u32),
-                            );
-                            let _ = api.SetValue(
-                                &CODECAPI_AVEncCommonMeanBitRate,
-                                &VARIANT::from(bitrate_bps),
-                            );
-                            let _ = api.SetValue(
-                                &CODECAPI_AVEncCommonMaxBitRate,
-                                &VARIANT::from(bitrate_bps.saturating_add(bitrate_bps / 2)),
-                            );
+                            // 0 = CBR (eAVEncCommonRateControlMode_CBR) + tight MaxBitRate & VBV buffer
+                            apply_rate_control(api, initial_bitrate_kbps);
                         }
 
-                        // Set Output Media Type (HEVC or H.264) FIRST
+                        // Set Output Media Type (HEVC or H.264) FIRST with explicit BT.709 Studio VUI metadata
                         let out_mt = MFCreateMediaType()?;
                         out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                         out_mt.SetGUID(&MF_MT_SUBTYPE, &out_subtype)?;
@@ -309,9 +320,13 @@ impl HwVideoEncoder {
                         )?;
                         out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h))?;
                         out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
+                        let _ = out_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                        let _ = out_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                        let _ = out_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                        let _ = out_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                         mft.SetOutputType(0, &out_mt, 0)?;
 
-                        // Set Input Media Type (NV12) SECOND
+                        // Set Input Media Type (NV12) SECOND with matching BT.709 Studio metadata
                         let in_mt = MFCreateMediaType()?;
                         in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
                         in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
@@ -321,7 +336,16 @@ impl HwVideoEncoder {
                         )?;
                         in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h))?;
                         in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
+                        let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                        let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                        let _ = in_mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                        let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                         mft.SetInputType(0, &in_mt, 0)?;
+
+                        // Re-apply CBR + tight VBV buffer AFTER media type negotiation (NVENC MFT can reset defaults on SetOutputType!)
+                        if let Some(api) = &codec_api {
+                            apply_rate_control(api, initial_bitrate_kbps);
+                        }
 
                         let out_stream_info = mft.GetOutputStreamInfo(0)?;
                         let provides_samples =
@@ -368,22 +392,16 @@ impl HwVideoEncoder {
         Err(last_err)
     }
 
-    /// **LIVE BITRATE RECONFIGURE:** Dynamically adjusts NVENC bitrate mid-stream
-    /// without dropping frames or restarting the session (driven by WAN `CongestionController`).
+    /// **LIVE BITRATE RECONFIGURE:** Dynamically adjusts NVENC mean bitrate, peak MaxBitRate,
+    /// AND VBV buffer size mid-stream without dropping frames or restarting the session!
     pub fn set_bitrate_kbps(&mut self, kbps: u32) {
-        use windows::core::VARIANT;
-        use windows::Win32::Media::MediaFoundation::CODECAPI_AVEncCommonMeanBitRate;
-
         let clamped = kbps.clamp(1_000, 200_000);
         if clamped == self.current_bitrate_kbps {
             return;
         }
         if let Some(api) = &self.codec_api {
             unsafe {
-                let _ = api.SetValue(
-                    &CODECAPI_AVEncCommonMeanBitRate,
-                    &VARIANT::from(clamped * 1000),
-                );
+                apply_rate_control(api, clamped);
             }
         }
         self.current_bitrate_kbps = clamped;

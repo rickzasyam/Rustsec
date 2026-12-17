@@ -1,6 +1,58 @@
 #[cfg(windows)]
 use anyhow::{anyhow, Result};
 
+/// Configures explicit BT.709 Studio (16-235) NV12 <-> Full RGB (0-255) color spaces on BOTH
+/// D3D11 VideoProcessor legacy API and DXGI 1.4 `ID3D11VideoContext1` so Host RTX 3070,
+/// Client Intel UHD 620 / AMD iGPU, and Android MediaCodec match Chrome Remote Desktop's exact colors!
+#[cfg(windows)]
+unsafe fn configure_vp_color_spaces(
+    video_context: &windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
+    processor: &windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
+    input_is_yuv: bool,
+) {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D11::{
+        ID3D11VideoContext1, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+    };
+
+    // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bit layout:
+    // bit 0: Usage (0=playback), bit 1: RGB_Range (0=Full 0-255),
+    // bit 2: YCbCr_Matrix (1=BT.709), bit 3: xvYCC (0), bits 4..5: Nominal_Range (1=16_235, 2=0_255)
+    let full_rgb = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+        _bitfield: (1 << 2) | (2 << 4),
+    };
+    let studio_709 = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+        _bitfield: (1 << 2) | (1 << 4),
+    };
+
+    let (in_legacy, out_legacy) = if input_is_yuv {
+        (studio_709, full_rgb)
+    } else {
+        (full_rgb, studio_709)
+    };
+    video_context.VideoProcessorSetStreamColorSpace(processor, 0, &in_legacy);
+    video_context.VideoProcessorSetOutputColorSpace(processor, &out_legacy);
+
+    if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
+        let (in_cs1, out_cs1) = if input_is_yuv {
+            (
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+            )
+        } else {
+            (
+                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+            )
+        };
+        vc1.VideoProcessorSetStreamColorSpace1(processor, 0, in_cs1);
+        vc1.VideoProcessorSetOutputColorSpace1(processor, out_cs1);
+    }
+}
+
 /// Hardware GPU BGRA8 -> NV12 converter & scaler using D3D11 Video Processor (`VideoProcessorBlt`).
 /// Uses a 4-slot VRAM Ring Buffer + immediate GPU Flush so Async Hardware NVENC MFT NEVER reads
 /// a texture while the next frame's `VideoProcessorBlt` is overwriting it (zero tearing / flicker!).
@@ -70,6 +122,21 @@ impl GpuBgraToNv12 {
             let enumerator = video_device.CreateVideoProcessorEnumerator(&content_desc)?;
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            configure_vp_color_spaces(&video_context, &processor, false);
+            let src_rect = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: src_width as i32,
+                bottom: src_height as i32,
+            };
+            let dst_rect = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: out_w as i32,
+                bottom: out_h as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dst_rect));
 
             let nv12_desc = D3D11_TEXTURE2D_DESC {
                 Width: out_w,
@@ -259,7 +326,10 @@ impl GpuNv12ToRgba {
         unsafe {
             let enumerator = video_device.CreateVideoProcessorEnumerator(&content_desc)?;
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
+            // Disable Intel/AMD hidden VideoProcessor auto-processing (deinterlace/denoise/auto-contrast)
+            // and lock BT.709 Studio NV12 -> Full RGB 0-255 for razor-sharp, color-accurate desktop!
             video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            configure_vp_color_spaces(&video_context, &processor, true);
 
             let gpu_desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -318,9 +388,6 @@ impl GpuNv12ToRgba {
             let output_view =
                 output_view.ok_or_else(|| anyhow!("CreateVideoProcessorOutputView null"))?;
 
-            // Disable Intel/AMD hidden VideoProcessor auto-processing (deinterlace/denoise/auto-contrast)
-            // for 2-3x faster GPU blt AND razor-sharp desktop text with zero driver blur!
-            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             let exact_rect = windows::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,

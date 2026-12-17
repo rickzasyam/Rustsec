@@ -87,12 +87,12 @@ impl CongestionController {
     }
 
     /// Dedicated WSS Relay profile tuned for Indonesia <-> Cloudflare Singapore:
-    /// Sweet-spot 4.0-7.8 Mbps keeps 1080p text crisp without triggering 300ms TCP oscillation spikes!
+    /// Starts crisp at 8 Mbps and adapts smoothly up to the user's configured cap (default 10 Mbps).
     pub fn new_wss_relay() -> Self {
         let cfg = CongestionConfig {
-            min_bitrate_kbps: 4_000,
-            max_bitrate_kbps: 7_800,
-            initial_bitrate_kbps: 5_500,
+            min_bitrate_kbps: 3_500,
+            max_bitrate_kbps: 10_000,
+            initial_bitrate_kbps: 8_000,
             target_fps: 60,
             max_fec_ratio: 0.0,
         };
@@ -114,6 +114,26 @@ impl CongestionController {
         self.target_bitrate_kbps = self
             .target_bitrate_kbps
             .clamp(self.cfg.min_bitrate_kbps as f32, self.cfg.max_bitrate_kbps as f32);
+    }
+
+    /// Applies a live user-configured bitrate ceiling (e.g., 5 / 8 / 10 / 15 / 25 / 50 Mbps).
+    /// Immediately nudges target bitrate toward the new ceiling so quality changes are instant!
+    pub fn set_max_bitrate_kbps(&mut self, max_kbps: u32) {
+        let clamped_max = max_kbps.clamp(2_000, 100_000);
+        let prev_max = self.cfg.max_bitrate_kbps;
+        self.cfg.max_bitrate_kbps = clamped_max;
+        self.cfg.min_bitrate_kbps = self.cfg.min_bitrate_kbps.min(clamped_max / 2).max(1_500);
+        if clamped_max > prev_max {
+            // Instant sharpness bump when the user raises Max Bitrate mid-stream!
+            self.target_bitrate_kbps = self
+                .target_bitrate_kbps
+                .max((clamped_max as f32) * 0.88)
+                .min(clamped_max as f32);
+        } else {
+            self.target_bitrate_kbps = self
+                .target_bitrate_kbps
+                .clamp(self.cfg.min_bitrate_kbps as f32, clamped_max as f32);
+        }
     }
 
     /// Updates congestion state from receiver feedback and observed round-trip time.

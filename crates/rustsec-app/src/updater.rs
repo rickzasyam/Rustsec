@@ -2,8 +2,8 @@ use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 
-pub const CURRENT_VERSION_CODE: u32 = 15;
-pub const CURRENT_VERSION_NAME: &str = "0.2.15";
+pub const CURRENT_VERSION_CODE: u32 = 16;
+pub const CURRENT_VERSION_NAME: &str = "0.2.16";
 
 const VERSION_JSON_URL: &str =
     "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/version-win.json";

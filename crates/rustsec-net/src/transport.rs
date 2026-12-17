@@ -63,6 +63,7 @@ pub struct RustsecTransport {
     role: PeerRole,
     cipher: SessionCipher,
     congestion: CongestionController,
+    user_max_bitrate_kbps: Option<u32>,
     fec_collector: FecFrameCollector,
     tx_seq: u64,
     rx_packets: u64,
@@ -92,6 +93,7 @@ impl RustsecTransport {
             role,
             cipher: SessionCipher::from_shared_secret(shared_secret, session_id, role),
             congestion: CongestionController::new(mode),
+            user_max_bitrate_kbps: None,
             fec_collector: FecFrameCollector::default(),
             tx_seq: 1000,
             rx_packets: 0,
@@ -116,6 +118,7 @@ impl RustsecTransport {
             role,
             cipher: SessionCipher::from_shared_secret(shared_secret, session_id, role),
             congestion: CongestionController::new_wss_relay(),
+            user_max_bitrate_kbps: None,
             fec_collector: FecFrameCollector::default(),
             tx_seq: 1000,
             rx_packets: 0,
@@ -129,10 +132,27 @@ impl RustsecTransport {
         self.congestion.set_mode(mode);
     }
 
+    pub fn set_max_bitrate_kbps(&mut self, max_kbps: u32) {
+        let cap = if self.path_kind == PathKind::WssRelay {
+            max_kbps.clamp(2_000, 50_000)
+        } else {
+            max_kbps.clamp(2_000, 100_000)
+        };
+        self.user_max_bitrate_kbps = Some(cap);
+        self.congestion.set_max_bitrate_kbps(cap);
+    }
+
+    pub fn is_wss_relay(&self) -> bool {
+        self.path_kind == PathKind::WssRelay
+    }
+
     pub fn target_bitrate_kbps(&self) -> u32 {
         let kbps = self.congestion.snapshot().target_bitrate_kbps;
         if self.path_kind == PathKind::WssRelay {
-            kbps.clamp(4_000, 7_800)
+            let cap = self.user_max_bitrate_kbps.unwrap_or(10_000).clamp(2_000, 50_000);
+            kbps.clamp(2_000, cap)
+        } else if let Some(cap) = self.user_max_bitrate_kbps {
+            kbps.clamp(2_000, cap.clamp(2_000, 100_000))
         } else {
             kbps
         }

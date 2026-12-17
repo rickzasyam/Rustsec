@@ -40,6 +40,209 @@ impl Default for CodecPreference {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ResolutionCap {
+    /// Automatically caps to 1080p on Intel/AMD iGPUs & WSS Relay (<10ms decode) and Native on NVIDIA RTX/GTX.
+    Auto,
+    /// Caps stream to 1080p (fastest decode on laptops & lowest WAN bandwidth).
+    Fhd1080,
+    /// Streams at the Host monitor's full native resolution (e.g., 2560x1440).
+    Native,
+}
+
+impl Default for ResolutionCap {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+fn resolve_max_height(cap: ResolutionCap, gpu: Option<&GpuHardwareReport>, is_wss: bool) -> u32 {
+    match cap {
+        ResolutionCap::Fhd1080 => 1080,
+        ResolutionCap::Native => 0,
+        ResolutionCap::Auto => {
+            if is_wss {
+                return 1080;
+            }
+            let is_nvidia = gpu
+                .map(|g| {
+                    let n = g.adapter_name.to_lowercase();
+                    n.contains("nvidia") || n.contains("rtx") || n.contains("gtx")
+                })
+                .unwrap_or(false);
+            if is_nvidia {
+                0
+            } else {
+                1080
+            }
+        }
+    }
+}
+
+fn parse_json_u32_field(json: &str, key: &str) -> Option<u32> {
+    let needle = format!("\"{key}\":");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok()
+}
+
+struct ClipboardImageReassembler {
+    transfer_id: u32,
+    total_chunks: usize,
+    chunks: Vec<Option<Vec<u8>>>,
+    received: usize,
+    started_at: Instant,
+}
+
+impl ClipboardImageReassembler {
+    fn new() -> Self {
+        Self {
+            transfer_id: 0,
+            total_chunks: 0,
+            chunks: Vec::new(),
+            received: 0,
+            started_at: Instant::now(),
+        }
+    }
+
+    fn push_chunk(&mut self, body: &[u8]) -> Option<Vec<u8>> {
+        if body.len() < 8 {
+            return None;
+        }
+        let tid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let idx = u16::from_be_bytes([body[4], body[5]]) as usize;
+        let total = u16::from_be_bytes([body[6], body[7]]) as usize;
+        if total == 0 || total > 4096 || idx >= total {
+            return None;
+        }
+        if tid != self.transfer_id
+            || total != self.total_chunks
+            || self.started_at.elapsed() > Duration::from_secs(12)
+        {
+            self.transfer_id = tid;
+            self.total_chunks = total;
+            self.chunks = vec![None; total];
+            self.received = 0;
+            self.started_at = Instant::now();
+        }
+        if self.chunks[idx].is_none() {
+            self.chunks[idx] = Some(body[8..].to_vec());
+            self.received += 1;
+        }
+        if self.received == self.total_chunks {
+            let total_len: usize = self
+                .chunks
+                .iter()
+                .map(|c| c.as_ref().map(|v| v.len()).unwrap_or(0))
+                .sum();
+            let mut compressed = Vec::with_capacity(total_len);
+            for c in self.chunks.drain(..) {
+                if let Some(part) = c {
+                    compressed.extend_from_slice(&part);
+                }
+            }
+            self.total_chunks = 0;
+            self.received = 0;
+            if let Ok(dib) = lz4_flex::decompress_size_prepended(&compressed) {
+                if dib.len() >= 40 && dib.len() <= 24_000_000 {
+                    return Some(dib);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn hash_clipboard_content(content: &rustsec_capture::clipboard::ClipboardContent) -> [u8; 32] {
+    match content {
+        rustsec_capture::clipboard::ClipboardContent::Text(s) => {
+            let mut h = blake3::Hasher::new();
+            h.update(b"T:");
+            h.update(s.as_bytes());
+            *h.finalize().as_bytes()
+        }
+        rustsec_capture::clipboard::ClipboardContent::ImageDib(b) => {
+            let mut h = blake3::Hasher::new();
+            h.update(b"I:");
+            h.update(b);
+            *h.finalize().as_bytes()
+        }
+    }
+}
+
+fn hash_clipboard_text(s: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"T:");
+    h.update(s.as_bytes());
+    *h.finalize().as_bytes()
+}
+
+fn hash_clipboard_dib(b: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"I:");
+    h.update(b);
+    *h.finalize().as_bytes()
+}
+
+async fn send_clipboard_content(
+    transport: &mut RustsecTransport,
+    content: &rustsec_capture::clipboard::ClipboardContent,
+    transfer_counter: &mut u32,
+) -> Result<()> {
+    match content {
+        rustsec_capture::clipboard::ClipboardContent::Text(txt) => {
+            let limit = if transport.is_wss_relay() {
+                48_000
+            } else {
+                1_150
+            };
+            let mut end = txt.len().min(limit);
+            while end > 0 && !txt.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == 0 {
+                return Ok(());
+            }
+            let mut pkt = Vec::with_capacity(1 + end);
+            pkt.push(3u8);
+            pkt.extend_from_slice(&txt.as_bytes()[..end]);
+            transport.send_bridge_payload(&pkt).await?;
+        }
+        rustsec_capture::clipboard::ClipboardContent::ImageDib(dib) => {
+            let compressed = lz4_flex::compress_prepend_size(dib);
+            if compressed.is_empty() || compressed.len() > 4_000_000 {
+                return Ok(());
+            }
+            let chunk_size = if transport.is_wss_relay() {
+                44_000
+            } else {
+                1_100
+            };
+            let total_chunks = compressed.len().div_ceil(chunk_size);
+            if total_chunks == 0 || total_chunks > 4096 {
+                return Ok(());
+            }
+            *transfer_counter = transfer_counter.wrapping_add(1).max(1);
+            let tid = *transfer_counter;
+            let is_udp = !transport.is_wss_relay();
+            for (idx, chunk) in compressed.chunks(chunk_size).enumerate() {
+                let mut pkt = Vec::with_capacity(9 + chunk.len());
+                pkt.push(6u8);
+                pkt.extend_from_slice(&tid.to_be_bytes());
+                pkt.extend_from_slice(&(idx as u16).to_be_bytes());
+                pkt.extend_from_slice(&(total_chunks as u16).to_be_bytes());
+                pkt.extend_from_slice(chunk);
+                transport.send_bridge_payload(&pkt).await?;
+                if is_udp && (idx + 1) % 8 == 0 {
+                    tokio::time::sleep(Duration::from_micros(120)).await;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn resolve_codec_request(pref: CodecPreference, gpu: Option<&GpuHardwareReport>) -> &'static str {
     match pref {
         CodecPreference::H264 => "h264",
@@ -264,7 +467,8 @@ pub enum OutgoingInput {
     Key(InputKeyEvent),
     SetAudioEnabled(bool),
     SetClipboardSync(bool),
-    SendClipboard(String),
+    FlushClipboardNow,
+    SetMaxBitrateKbps(u32),
     SwitchMonitor,
     Disconnect,
 }
@@ -656,8 +860,7 @@ pub async fn run_host_service(
 
         let profile = StreamProfile::for_mode(mode);
         let mut injector = WindowsInputInjector::new();
-        // Hide Host OS cursor while remote client is connected so dragging tabs/windows NEVER shows a double cursor!
-        let _host_cursor_hider = rustsec_capture::input::HostCursorHider::hide();
+        // Never hide Host's global Windows system cursor (breaks Chrome Remote Desktop & local PC use!)
         let mut last_rumble = (0u8, 0u8);
 
         {
@@ -678,6 +881,12 @@ pub async fn run_host_service(
         let transport_congested = Arc::new(AtomicBool::new(false));
         // Live codec negotiation from client: 0 = default, 1 = H.264, 2 = HEVC
         let requested_codec = Arc::new(AtomicU8::new(0));
+        // Live resolution cap from client (e.g. 1080 for Intel iGPU / WSS Relay, 0 = native 1440p)
+        let requested_max_height = Arc::new(AtomicU32::new(if path_kind == PathKind::WssRelay {
+            1080
+        } else {
+            0
+        }));
         // Parsec-style Ctrl+Shift+D multi-monitor switcher
         let switch_monitor_flag = Arc::new(AtomicBool::new(false));
         let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(2);
@@ -690,6 +899,7 @@ pub async fn run_host_service(
             let br_t = Arc::clone(&target_bitrate_atomic);
             let congested_t = Arc::clone(&transport_congested);
             let req_codec_t = Arc::clone(&requested_codec);
+            let req_max_h_t = Arc::clone(&requested_max_height);
             let switch_mon_t = Arc::clone(&switch_monitor_flag);
             let shared_t = Arc::clone(&shared);
             // Smooth 60fps pacing over WSS Relay avoids TCP burst jitter; full 120fps on Direct LAN/WAN!
@@ -709,17 +919,16 @@ pub async fn run_host_service(
                             shared_t.lock().unwrap().log("DXGI capture init failed.");
                             return;
                         };
-                        // On WSS Relay, scale >1080p monitors (e.g. 2560x1440) down to 1080p in RTX 3070 VRAM
-                        // (0.15ms, zero CPU) to match mobile screens & cut WAN bandwidth by 45%!
-                        let calc_out_size = |w: u32, h: u32| -> (u32, u32) {
-                            if is_wss_relay && h > 1080 {
-                                let scaled_w = ((w as u64 * 1080) / h.max(1) as u64) as u32;
-                                ((scaled_w & !1).max(2), 1080)
+                        let calc_out_size = |w: u32, h: u32, max_h: u32| -> (u32, u32) {
+                            if max_h > 0 && h > max_h {
+                                let scaled_w = ((w as u64 * max_h as u64) / h.max(1) as u64) as u32;
+                                ((scaled_w & !1).max(2), (max_h & !1).max(2))
                             } else {
                                 (w, h)
                             }
                         };
-                        let (out_w, out_h) = calc_out_size(cap.width, cap.height);
+                        let mut active_max_h = req_max_h_t.load(Ordering::Relaxed);
+                        let (out_w, out_h) = calc_out_size(cap.width, cap.height, active_max_h);
                         let Ok(mut conv) = rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                             cap.device(),
                             cap.context(),
@@ -778,7 +987,7 @@ pub async fn run_host_service(
                                 if let Ok((new_idx, new_cap)) = picked {
                                     monitor_idx = new_idx;
                                     cap = new_cap;
-                                    let (nw, nh) = calc_out_size(cap.width, cap.height);
+                                    let (nw, nh) = calc_out_size(cap.width, cap.height, active_max_h);
                                     if let Ok(new_conv) =
                                         rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                                             cap.device(),
@@ -814,29 +1023,60 @@ pub async fn run_host_service(
                                 }
                             }
 
-                            // Live codec switch when Client reports its hardware decoder capability (e.g. Intel UHD -> H.264!)
+                            // Live codec or resolution-cap switch when Client reports its GPU capability
                             let req_c = req_codec_t.swap(0, Ordering::Relaxed);
-                            if req_c == 1 || req_c == 2 {
-                                let want_hevc = req_c == 2;
-                                if want_hevc != active_prefer_hevc {
-                                    if let Ok(new_enc) = rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                            let want_hevc_next = match req_c {
+                                1 => false,
+                                2 => true,
+                                _ => active_prefer_hevc,
+                            };
+                            let desired_max_h = req_max_h_t.load(Ordering::Relaxed);
+                            let (desired_w, desired_h) =
+                                calc_out_size(cap.width, cap.height, desired_max_h);
+                            let need_res_change =
+                                desired_w != conv.out_width || desired_h != conv.out_height;
+                            if want_hevc_next != active_prefer_hevc || need_res_change {
+                                active_max_h = desired_max_h;
+                                let conv_ok = if need_res_change {
+                                    match rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                                         cap.device(),
-                                        conv.out_width,
-                                        conv.out_height,
-                                        target_fps,
-                                        br_t.load(Ordering::Relaxed),
-                                        want_hevc,
+                                        cap.context(),
+                                        cap.width,
+                                        cap.height,
+                                        desired_w,
+                                        desired_h,
                                     ) {
-                                        active_prefer_hevc = want_hevc;
+                                        Ok(new_conv) => {
+                                            conv = new_conv;
+                                            true
+                                        }
+                                        Err(_) => false,
+                                    }
+                                } else {
+                                    true
+                                };
+                                if conv_ok {
+                                    if let Ok(new_enc) =
+                                        rustsec_capture::hw_encoder::HwVideoEncoder::new(
+                                            cap.device(),
+                                            conv.out_width,
+                                            conv.out_height,
+                                            target_fps,
+                                            br_t.load(Ordering::Relaxed),
+                                            want_hevc_next,
+                                        )
+                                    {
+                                        active_prefer_hevc = want_hevc_next;
                                         enc = new_enc;
                                         enc.force_keyframe();
                                         flush_tail_frames = 5;
                                         let mut st = shared_t.lock().unwrap();
                                         st.log(format!(
-                                            "Switched live encoder to {} ({:?}) per client hardware capability!",
-                                            enc.encoder_name, enc.codec
+                                            "Switched live encoder to {} ({:?} {}x{}) per client capability!",
+                                            enc.encoder_name, enc.codec, conv.out_width, conv.out_height
                                         ));
-                                        st.hud.codec_label = format!("{} ({:?})", enc.encoder_name, enc.codec);
+                                        st.hud.codec_label =
+                                            format!("{} ({:?})", enc.encoder_name, enc.codec);
                                     }
                                 }
                             }
@@ -873,7 +1113,7 @@ pub async fn run_host_service(
                                         .or_else(|_| rustsec_capture::dxgi::DxgiCapturer::new(0))
                                     {
                                         cap = new_cap;
-                                        let (nw, nh) = calc_out_size(cap.width, cap.height);
+                                        let (nw, nh) = calc_out_size(cap.width, cap.height, active_max_h);
                                         if let Ok(new_conv) =
                                             rustsec_capture::gpu_convert::GpuBgraToNv12::new(
                                                 cap.device(),
@@ -992,7 +1232,9 @@ pub async fn run_host_service(
         let mut rumble_ticker = tokio::time::interval(Duration::from_millis(25));
         let mut clip_ticker = tokio::time::interval(Duration::from_millis(250));
         let mut last_host_clip_seq = rustsec_capture::clipboard::clipboard_sequence_number();
-        let mut last_host_clip_text = String::new();
+        let mut last_host_clip_hash = [0u8; 32];
+        let mut host_clip_tid = 0u32;
+        let mut host_img_reassembler = ClipboardImageReassembler::new();
         let mut watchdog = tokio::time::interval(Duration::from_secs(1));
         let mut last_client_seen = Instant::now();
         let mut fps_counter = 0u32;
@@ -1024,50 +1266,102 @@ pub async fn run_host_service(
                                 }
                                 ReceivedEvent::BridgePayload(payload) => {
                                     if let Some((&tag, body)) = payload.split_first() {
-                                        if let Ok(text) = std::str::from_utf8(body) {
-                                            if tag == 1 {
-                                                // Client Hello / Codec Preference
-                                                let want_h264 = text.contains("\"codec\":\"h264\"");
-                                                let want_hevc = text.contains("\"codec\":\"hevc\"");
-                                                if want_h264 {
-                                                    requested_codec.store(1, Ordering::Relaxed);
-                                                } else if want_hevc {
-                                                    requested_codec.store(2, Ordering::Relaxed);
+                                        match tag {
+                                            1 => {
+                                                if let Ok(text) = std::str::from_utf8(body) {
+                                                    // Client Hello / Codec + Bitrate + Resolution Preference
+                                                    if text.contains("\"codec\":\"h264\"") {
+                                                        requested_codec.store(1, Ordering::Relaxed);
+                                                    } else if text.contains("\"codec\":\"hevc\"") {
+                                                        requested_codec.store(2, Ordering::Relaxed);
+                                                    }
+                                                    if let Some(max_kbps) = parse_json_u32_field(text, "max_kbps") {
+                                                        transport.set_max_bitrate_kbps(max_kbps);
+                                                        target_bitrate_atomic.store(
+                                                            transport.target_bitrate_kbps(),
+                                                            Ordering::Relaxed,
+                                                        );
+                                                    }
+                                                    if let Some(max_h) = parse_json_u32_field(text, "max_h") {
+                                                        requested_max_height.store(max_h, Ordering::Relaxed);
+                                                    }
+                                                    shared.lock().unwrap().log(format!("Client hello: {text}"));
+                                                    append_live_perf_log(&format!("HELLO {text}"));
                                                 }
-                                                shared.lock().unwrap().log(format!("Client hello: {text}"));
-                                                append_live_perf_log(&format!("HELLO {text}"));
-                                            } else if tag == 2 {
-                                                // Automatic live Client Perf Telemetry -> combined Host+Client perf-live.log!
-                                                let host_snap = {
-                                                    let st = shared.lock().unwrap();
-                                                    let h = &st.hud;
-                                                    format!(
-                                                        "PATH={} | HOST: {} {} {:.1}fps enc={:.2}ms br={}kbps avg={:.1}KB rtt={:.1}ms(q={:.1}ms)",
-                                                        h.path_label,
-                                                        h.codec_label,
-                                                        h.resolution_label,
-                                                        h.fps,
-                                                        h.capture_or_decode_ms,
-                                                        h.bitrate_kbps,
-                                                        h.avg_frame_kb,
-                                                        h.rtt_ms,
-                                                        h.queuing_delay_ms
-                                                    )
-                                                };
-                                                append_live_perf_log(&format!("{host_snap} | CLIENT: {text}"));
-                                            } else if tag == 3 {
-                                                // Parsec Bi-Directional Clipboard Sync: Client -> Host
-                                                if text != last_host_clip_text {
-                                                    last_host_clip_text = text.to_string();
-                                                    if rustsec_capture::clipboard::set_clipboard_text(text) {
-                                                        last_host_clip_seq =
-                                                            rustsec_capture::clipboard::clipboard_sequence_number();
+                                            }
+                                            2 => {
+                                                if let Ok(text) = std::str::from_utf8(body) {
+                                                    // Automatic live Client Perf Telemetry -> combined Host+Client perf-live.log!
+                                                    let host_snap = {
+                                                        let st = shared.lock().unwrap();
+                                                        let h = &st.hud;
+                                                        format!(
+                                                            "PATH={} | HOST: {} {} {:.1}fps enc={:.2}ms br={}kbps avg={:.1}KB rtt={:.1}ms(q={:.1}ms)",
+                                                            h.path_label,
+                                                            h.codec_label,
+                                                            h.resolution_label,
+                                                            h.fps,
+                                                            h.capture_or_decode_ms,
+                                                            h.bitrate_kbps,
+                                                            h.avg_frame_kb,
+                                                            h.rtt_ms,
+                                                            h.queuing_delay_ms
+                                                        )
+                                                    };
+                                                    append_live_perf_log(&format!("{host_snap} | CLIENT: {text}"));
+                                                }
+                                            }
+                                            3 => {
+                                                // Parsec Bi-Directional Clipboard Text Sync: Client -> Host
+                                                if let Ok(text) = std::str::from_utf8(body) {
+                                                    let h = hash_clipboard_text(text);
+                                                    if h != last_host_clip_hash {
+                                                        last_host_clip_hash = h;
+                                                        if rustsec_capture::clipboard::set_clipboard_text(text) {
+                                                            last_host_clip_seq =
+                                                                rustsec_capture::clipboard::clipboard_sequence_number();
+                                                        }
                                                     }
                                                 }
-                                            } else if tag == 4 {
+                                            }
+                                            4 => {
                                                 // Parsec Ctrl+Shift+D: Switch Host Monitor
                                                 switch_monitor_flag.store(true, Ordering::Relaxed);
                                             }
+                                            5 => {
+                                                // Live Max Bitrate update from Client overlay/settings!
+                                                if body.len() >= 4 {
+                                                    let kbps = u32::from_be_bytes([
+                                                        body[0], body[1], body[2], body[3],
+                                                    ]);
+                                                    transport.set_max_bitrate_kbps(kbps);
+                                                    let eff = transport.target_bitrate_kbps();
+                                                    target_bitrate_atomic.store(eff, Ordering::Relaxed);
+                                                    shared.lock().unwrap().log(format!(
+                                                        "Live Max Bitrate set to {:.1} Mbps (target {} kbps)",
+                                                        kbps as f32 / 1000.0,
+                                                        eff
+                                                    ));
+                                                }
+                                            }
+                                            6 => {
+                                                // Bi-Directional Clipboard Image Sync (CF_DIB + LZ4): Client -> Host
+                                                if let Some(dib) = host_img_reassembler.push_chunk(body) {
+                                                    let h = hash_clipboard_dib(&dib);
+                                                    if h != last_host_clip_hash {
+                                                        last_host_clip_hash = h;
+                                                        if rustsec_capture::clipboard::set_clipboard_dib(&dib) {
+                                                            last_host_clip_seq =
+                                                                rustsec_capture::clipboard::clipboard_sequence_number();
+                                                            shared.lock().unwrap().log(format!(
+                                                                "Synced clipboard image ({} KB) from Client",
+                                                                dib.len() / 1024
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
                                         }
                                     }
                                 }
@@ -1093,13 +1387,18 @@ pub async fn run_host_service(
                     let seq = rustsec_capture::clipboard::clipboard_sequence_number();
                     if seq != last_host_clip_seq {
                         last_host_clip_seq = seq;
-                        if let Some(txt) = rustsec_capture::clipboard::get_clipboard_text(48_000) {
-                            if txt != last_host_clip_text {
-                                last_host_clip_text = txt.clone();
-                                let mut pkt = Vec::with_capacity(1 + txt.len());
-                                pkt.push(3u8);
-                                pkt.extend_from_slice(txt.as_bytes());
-                                let _ = transport.send_bridge_payload(&pkt).await;
+                        if let Some(content) =
+                            rustsec_capture::clipboard::get_clipboard_content(48_000, 20_000_000)
+                        {
+                            let h = hash_clipboard_content(&content);
+                            if h != last_host_clip_hash {
+                                last_host_clip_hash = h;
+                                let _ = send_clipboard_content(
+                                    &mut transport,
+                                    &content,
+                                    &mut host_clip_tid,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1187,6 +1486,8 @@ pub async fn run_client_session_wan(
     shared_secret: String,
     mode: StreamMode,
     codec_pref: CodecPreference,
+    max_bitrate_kbps: u32,
+    resolution_cap: ResolutionCap,
     shared: Arc<Mutex<SharedStreamState>>,
     input_rx: mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1299,6 +1600,8 @@ pub async fn run_client_session_wan(
         remote_label,
         initial_rtt,
         codec_pref,
+        max_bitrate_kbps,
+        resolution_cap,
         Some(stun_addrs_log),
         shared,
         input_rx,
@@ -1313,6 +1616,8 @@ pub async fn run_client_session(
     shared_secret: String,
     mode: StreamMode,
     codec_pref: CodecPreference,
+    max_bitrate_kbps: u32,
+    resolution_cap: ResolutionCap,
     shared: Arc<Mutex<SharedStreamState>>,
     input_rx: mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1360,6 +1665,8 @@ pub async fn run_client_session(
         outcome.remote_addr.to_string(),
         outcome.rtt_ms,
         codec_pref,
+        max_bitrate_kbps,
+        resolution_cap,
         None,
         shared,
         input_rx,
@@ -1374,12 +1681,15 @@ async fn run_client_loop(
     remote_label: String,
     initial_rtt_ms: f32,
     codec_pref: CodecPreference,
+    max_bitrate_kbps: u32,
+    resolution_cap: ResolutionCap,
     stun_addrs_log: Option<String>,
     shared: Arc<Mutex<SharedStreamState>>,
     mut input_rx: mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<()> {
-    let (client_gpu_name, requested_codec_str) = {
+    let is_wss = transport.is_wss_relay();
+    let (client_gpu_name, requested_codec_str, requested_max_h) = {
         let mut st = shared.lock().unwrap();
         let gpu_name = st
             .gpu
@@ -1387,26 +1697,34 @@ async fn run_client_loop(
             .map(|g| g.adapter_name.clone())
             .unwrap_or_else(|| "Unknown GPU".into());
         let req = resolve_codec_request(codec_pref, st.gpu.as_ref());
+        let max_h = resolve_max_height(resolution_cap, st.gpu.as_ref(), is_wss);
         st.hud.connected = true;
         st.hud.path_label = path_label.clone();
         st.hud.remote_addr = remote_label.clone();
         st.hud.rtt_ms = initial_rtt_ms;
         st.log(format!(
-            "Connected via {} ({}) — initial RTT {:.2} ms | Codec pref: {} ({})",
-            path_label, remote_label, initial_rtt_ms, req, gpu_name
+            "Connected via {} ({}) — initial RTT {:.2} ms | Codec: {} | Max Bitrate: {:.1} Mbps ({})",
+            path_label,
+            remote_label,
+            initial_rtt_ms,
+            req,
+            max_bitrate_kbps as f32 / 1000.0,
+            gpu_name
         ));
-        (gpu_name, req)
+        (gpu_name, req, max_h)
     };
 
-    // Immediately inform Host of client GPU & optimal hardware codec (e.g. Intel UHD 620 -> H.264 DXVA!)
+    // Immediately inform Host of client GPU, optimal hardware codec, Max Bitrate & Resolution Cap!
     {
         let mut hello = vec![1u8];
         let stun_str = stun_addrs_log.unwrap_or_else(|| "[]".into());
         let msg = format!(
-            "{{\"codec\":\"{}\",\"gpu\":\"{}\",\"os\":\"Windows\",\"stun\":\"{}\"}}",
+            "{{\"codec\":\"{}\",\"gpu\":\"{}\",\"os\":\"Windows\",\"stun\":\"{}\",\"max_kbps\":{},\"max_h\":{}}}",
             requested_codec_str,
             client_gpu_name.replace('"', ""),
-            stun_str.replace('"', "")
+            stun_str.replace('"', ""),
+            max_bitrate_kbps,
+            requested_max_h
         );
         hello.extend_from_slice(msg.as_bytes());
         let _ = transport.send_bridge_payload(&hello).await;
@@ -1446,7 +1764,9 @@ async fn run_client_loop(
                     let batch_len = batch.len();
 
                     for (idx, frame) in batch.into_iter().enumerate() {
-                        let skip_readback = batch_len > 12 && idx + 4 < batch_len;
+                        // Fast burst catch-up: keep 100% smooth 60fps on normal 1-3 frame arrivals,
+                        // but skip wasted 8.3 MB GPU->CPU readbacks on obsolete queued frames during TCP bursts!
+                        let skip_readback = batch_len > 3 && idx + 2 < batch_len;
                         let decoded_frames: Vec<(usize, usize, Vec<u8>, u32)> = match frame.codec {
                             VideoCodec::RawBgraScaledLz4 | VideoCodec::LosslessTileLz4 => {
                                 if skip_readback {
@@ -1571,7 +1891,9 @@ async fn run_client_loop(
     let mut telemetry_interval = tokio::time::interval(Duration::from_secs(2));
     let mut clipboard_sync_enabled = true;
     let mut last_client_clip_seq = rustsec_capture::clipboard::clipboard_sequence_number();
-    let mut last_client_clip_text = String::new();
+    let mut last_client_clip_hash = [0u8; 32];
+    let mut client_clip_tid = 0u32;
+    let mut client_img_reassembler = ClipboardImageReassembler::new();
     let mut ack_ticks = 0u32;
     let mut pending_echo_ts: Option<(u32, Instant)> = None;
     let mut rx_frames_in_window = 0u32;
@@ -1580,36 +1902,82 @@ async fn run_client_loop(
     let mut dec_queue_drops = 0u64;
     let mut need_idr_recovery = false;
 
-    loop {
+    'client_loop: loop {
         tokio::select! {
             biased;
             Some(inp) = input_rx.recv() => {
-                match inp {
-                    OutgoingInput::Mouse(m) => { let _ = transport.send_input_mouse(&m).await; }
-                    OutgoingInput::Key(k) => { let _ = transport.send_input_key(&k).await; }
-                    OutgoingInput::SetAudioEnabled(en) => {
-                        audio_enabled.store(en, Ordering::Relaxed);
-                    }
-                    OutgoingInput::SetClipboardSync(en) => {
-                        clipboard_sync_enabled = en;
-                    }
-                    OutgoingInput::SendClipboard(txt) => {
-                        if clipboard_sync_enabled && !txt.is_empty() && txt.len() <= 48_000 {
-                            last_client_clip_text = txt.clone();
-                            last_client_clip_seq =
-                                rustsec_capture::clipboard::clipboard_sequence_number();
-                            let mut pkt = Vec::with_capacity(1 + txt.len());
-                            pkt.push(3u8);
-                            pkt.extend_from_slice(txt.as_bytes());
+                // Coalesce stale back-to-back pure mouse moves sitting in input_rx so dragging stays crisp!
+                let mut pending = Some(inp);
+                while let Some(cur) = pending.take() {
+                    match cur {
+                        OutgoingInput::Mouse(mut m) => {
+                            let mut next_deferred: Option<OutgoingInput> = None;
+                            while let Ok(next_ev) = input_rx.try_recv() {
+                                match next_ev {
+                                    OutgoingInput::Mouse(m2)
+                                        if m2.buttons == m.buttons
+                                            && m2.wheel_delta == 0
+                                            && m.wheel_delta == 0 =>
+                                    {
+                                        m = m2;
+                                    }
+                                    other => {
+                                        next_deferred = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            let _ = transport.send_input_mouse(&m).await;
+                            pending = next_deferred;
+                        }
+                        OutgoingInput::Key(k) => {
+                            let _ = transport.send_input_key(&k).await;
+                        }
+                        OutgoingInput::SetAudioEnabled(en) => {
+                            audio_enabled.store(en, Ordering::Relaxed);
+                        }
+                        OutgoingInput::SetClipboardSync(en) => {
+                            clipboard_sync_enabled = en;
+                        }
+                        OutgoingInput::FlushClipboardNow => {
+                            // ONLY push Client clipboard to Host if Client's clipboard actually changed since last sync!
+                            // Prevents overwriting a newer Host WhatsApp image/text with stale Client clipboard!
+                            if clipboard_sync_enabled {
+                                let seq = rustsec_capture::clipboard::clipboard_sequence_number();
+                                if seq != last_client_clip_seq {
+                                    last_client_clip_seq = seq;
+                                    if let Some(content) =
+                                        rustsec_capture::clipboard::get_clipboard_content(
+                                            48_000, 20_000_000,
+                                        )
+                                    {
+                                        let h = hash_clipboard_content(&content);
+                                        if h != last_client_clip_hash {
+                                            last_client_clip_hash = h;
+                                            let _ = send_clipboard_content(
+                                                &mut transport,
+                                                &content,
+                                                &mut client_clip_tid,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        OutgoingInput::SetMaxBitrateKbps(kbps) => {
+                            let mut pkt = [0u8; 5];
+                            pkt[0] = 5u8;
+                            pkt[1..5].copy_from_slice(&kbps.to_be_bytes());
                             let _ = transport.send_bridge_payload(&pkt).await;
                         }
-                    }
-                    OutgoingInput::SwitchMonitor => {
-                        let _ = transport.send_bridge_payload(&[4u8]).await;
-                    }
-                    OutgoingInput::Disconnect => {
-                        let _ = transport.send_disconnect().await;
-                        break;
+                        OutgoingInput::SwitchMonitor => {
+                            let _ = transport.send_bridge_payload(&[4u8]).await;
+                        }
+                        OutgoingInput::Disconnect => {
+                            let _ = transport.send_disconnect().await;
+                            break 'client_loop;
+                        }
                     }
                 }
             }
@@ -1618,13 +1986,18 @@ async fn run_client_loop(
                     let seq = rustsec_capture::clipboard::clipboard_sequence_number();
                     if seq != last_client_clip_seq {
                         last_client_clip_seq = seq;
-                        if let Some(txt) = rustsec_capture::clipboard::get_clipboard_text(48_000) {
-                            if txt != last_client_clip_text {
-                                last_client_clip_text = txt.clone();
-                                let mut pkt = Vec::with_capacity(1 + txt.len());
-                                pkt.push(3u8);
-                                pkt.extend_from_slice(txt.as_bytes());
-                                let _ = transport.send_bridge_payload(&pkt).await;
+                        if let Some(content) =
+                            rustsec_capture::clipboard::get_clipboard_content(48_000, 20_000_000)
+                        {
+                            let h = hash_clipboard_content(&content);
+                            if h != last_client_clip_hash {
+                                last_client_clip_hash = h;
+                                let _ = send_clipboard_content(
+                                    &mut transport,
+                                    &content,
+                                    &mut client_clip_tid,
+                                )
+                                .await;
                             }
                         }
                     }
@@ -1730,15 +2103,33 @@ async fn run_client_loop(
                         }
                         ReceivedEvent::BridgePayload(payload) => {
                             if clipboard_sync_enabled {
-                                if let Some((&3, body)) = payload.split_first() {
-                                    if let Ok(text) = std::str::from_utf8(body) {
-                                        if text != last_client_clip_text {
-                                            last_client_clip_text = text.to_string();
-                                            if rustsec_capture::clipboard::set_clipboard_text(text) {
-                                                last_client_clip_seq =
-                                                    rustsec_capture::clipboard::clipboard_sequence_number();
+                                if let Some((&tag, body)) = payload.split_first() {
+                                    match tag {
+                                        3 => {
+                                            if let Ok(text) = std::str::from_utf8(body) {
+                                                let h = hash_clipboard_text(text);
+                                                if h != last_client_clip_hash {
+                                                    last_client_clip_hash = h;
+                                                    if rustsec_capture::clipboard::set_clipboard_text(text) {
+                                                        last_client_clip_seq =
+                                                            rustsec_capture::clipboard::clipboard_sequence_number();
+                                                    }
+                                                }
                                             }
                                         }
+                                        6 => {
+                                            if let Some(dib) = client_img_reassembler.push_chunk(body) {
+                                                let h = hash_clipboard_dib(&dib);
+                                                if h != last_client_clip_hash {
+                                                    last_client_clip_hash = h;
+                                                    if rustsec_capture::clipboard::set_clipboard_dib(&dib) {
+                                                        last_client_clip_seq =
+                                                            rustsec_capture::clipboard::clipboard_sequence_number();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -1790,6 +2181,8 @@ pub async fn run_headless_client_test(addr: String, secret: String) -> Result<()
         secret,
         StreamMode::GameLan,
         CodecPreference::Auto,
+        10_000,
+        ResolutionCap::Auto,
         shared,
         rx,
         None,
