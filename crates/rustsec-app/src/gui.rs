@@ -674,7 +674,7 @@ impl eframe::App for RustsecGuiApp {
 
                 // Lazy-load embedded 64x64 Rustsec logo texture for the top-left Parsec overlay button
                 if self.logo_texture.is_none() {
-                    let rgba = include_bytes!("../../../assets/icon_64.rgba");
+                    let rgba = include_bytes!("../assets/icon_64.rgba");
                     if rgba.len() == 64 * 64 * 4 {
                         let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], rgba);
                         self.logo_texture = Some(ctx.load_texture(
