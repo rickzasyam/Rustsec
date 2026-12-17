@@ -66,7 +66,8 @@ impl HwVideoDecoder {
             MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
             MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-            MFT_REGISTER_TYPE_INFO, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+            MFT_REGISTER_TYPE_INFO, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+            MF_MT_SUBTYPE,
         };
         use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -181,8 +182,15 @@ impl HwVideoDecoder {
                         }
                     }
 
-                    // Enable zero-reorder low-latency decoding!
+                    // CRITICAL Microsoft H.264 Video Decoder MFT fix:
+                    // msmpeg2vdec.dll IGNORES ICodecAPI VT_BOOL and buffers 8 frames (+133ms lag, 7.4fps)!
+                    // It MUST receive CODECAPI_AVLowLatencyMode as UINT32(1) on IMFTransform::GetAttributes()!
+                    if let Ok(attrs) = mft.GetAttributes() {
+                        let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+                        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+                    }
                     if let Ok(api) = mft.cast::<ICodecAPI>() {
+                        let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(1u32));
                         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                     }
 
@@ -280,17 +288,13 @@ impl HwVideoDecoder {
         self.decode_frame_ex(annex_b_bytes, false)
     }
 
-    /// Low-latency burst-aware decode:
-    /// - Properly handles `MF_E_NOTACCEPTING` by draining ready output first (NEVER silently drops frames!).
-    /// - Drains ALL available output samples from the MFT and returns the freshest one.
-    /// - When `skip_readback == true` (a newer burst frame is already queued right behind this one),
-    ///   still decodes in DXVA GPU VRAM to keep the H.264/HEVC reference DPB 100% intact,
-    ///   while SKIPPING the expensive 12ms GPU->CPU RGBA readback (~0.5ms catch-up!).
-    pub fn decode_frame_ex(
+    /// Low-latency decode that handles `MF_E_NOTACCEPTING` and returns ALL decoded output frames
+    /// emitted for this access unit (NEVER discarding frames!).
+    pub fn decode_frame_all(
         &mut self,
         annex_b_bytes: &[u8],
         skip_readback: bool,
-    ) -> Result<Option<DecodedVideoFrame>> {
+    ) -> Result<Vec<DecodedVideoFrame>> {
         use windows::Win32::Media::MediaFoundation::{
             MFCreateMemoryBuffer, MFCreateSample, MF_E_NOTACCEPTING,
         };
@@ -310,47 +314,52 @@ impl HwVideoDecoder {
             in_sample.AddBuffer(&in_buf)?;
             in_sample.SetSampleTime((self.frame_counter as i64) * 166_667)?;
 
-            let mut latest_sample: Option<windows::Win32::Media::MediaFoundation::IMFSample> = None;
+            let mut samples = Vec::new();
 
             match self.mft.ProcessInput(0, &in_sample, 0) {
                 Ok(()) => {}
                 Err(e) if e.code() == MF_E_NOTACCEPTING => {
-                    // Drain ready output samples first so ProcessInput succeeds without dropping this frame!
-                    if let Some(s) = self.drain_available_outputs()? {
-                        latest_sample = Some(s);
-                    }
+                    self.drain_available_outputs(&mut samples)?;
                     self.mft.ProcessInput(0, &in_sample, 0)?;
                 }
                 Err(e) => return Err(e.into()),
             }
 
-            if let Some(s) = self.drain_available_outputs()? {
-                latest_sample = Some(s);
+            self.drain_available_outputs(&mut samples)?;
+
+            if skip_readback || samples.is_empty() {
+                return Ok(Vec::new());
             }
 
-            if skip_readback {
-                return Ok(None);
+            let mut out = Vec::with_capacity(samples.len());
+            for sample in &samples {
+                if let Some(df) = self.readback_sample(sample, start)? {
+                    out.push(df);
+                }
             }
-
-            let Some(out_sample) = latest_sample else {
-                return Ok(None);
-            };
-
-            self.readback_sample(&out_sample, start)
+            Ok(out)
         }
+    }
+
+    pub fn decode_frame_ex(
+        &mut self,
+        annex_b_bytes: &[u8],
+        skip_readback: bool,
+    ) -> Result<Option<DecodedVideoFrame>> {
+        Ok(self.decode_frame_all(annex_b_bytes, skip_readback)?.pop())
     }
 
     unsafe fn drain_available_outputs(
         &mut self,
-    ) -> Result<Option<windows::Win32::Media::MediaFoundation::IMFSample>> {
+        out_samples: &mut Vec<windows::Win32::Media::MediaFoundation::IMFSample>,
+    ) -> Result<()> {
         use windows::Win32::Media::MediaFoundation::{
             MFCreateMemoryBuffer, MFCreateSample, MFT_OUTPUT_DATA_BUFFER,
             MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_TRANSFORM_NEED_MORE_INPUT,
             MF_E_TRANSFORM_STREAM_CHANGE,
         };
 
-        let mut latest = None;
-        for _ in 0..8 {
+        for _ in 0..16 {
             let provided = if self.provides_samples {
                 None
             } else {
@@ -374,8 +383,8 @@ impl HwVideoDecoder {
 
             match res {
                 Ok(()) => {
-                    if sample_opt.is_some() {
-                        latest = sample_opt;
+                    if let Some(s) = sample_opt {
+                        out_samples.push(s);
                     }
                 }
                 Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -411,7 +420,7 @@ impl HwVideoDecoder {
                 Err(err) => return Err(err.into()),
             }
         }
-        Ok(latest)
+        Ok(())
     }
 
     unsafe fn readback_sample(

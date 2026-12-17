@@ -64,6 +64,8 @@ fn main() -> Result<()> {
         }
     }
     updater::cleanup_old_binary();
+    // Safety net: ensure Windows system cursors are always restored on startup
+    rustsec_capture::input::restore_system_cursors();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

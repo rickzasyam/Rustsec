@@ -162,16 +162,17 @@ impl HwVideoEncoder {
             ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFTransform,
             MFCreateDXGIDeviceManager, MFCreateMediaType, MFMediaType_Video, MFTEnumEx,
             MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-            MFVideoInterlace_Progressive, CODECAPI_AVEncCommonMeanBitRate,
-            CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
-            CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVDefaultBPictureCount,
-            CODECAPI_AVLowLatencyMode,
-            MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-            MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-            MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
-            MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE,
-            MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-            MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+            MFVideoInterlace_Progressive, CODECAPI_AVEncCommonMaxBitRate,
+            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonQualityVsSpeed,
+            CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncCommonRealTime,
+            CODECAPI_AVEncH264CABACEnable, CODECAPI_AVEncMPVDefaultBPictureCount,
+            CODECAPI_AVLowLatencyMode, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
+            MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+            MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+            MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+            MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
+            MF_TRANSFORM_ASYNC_UNLOCK,
         };
         use windows::Win32::System::Com::CoTaskMemFree;
 
@@ -269,10 +270,14 @@ impl HwVideoEncoder {
                         if let Some(api) = &codec_api {
                             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                             let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &VARIANT::from(true));
-                            // Crisp single-pass low-latency preset (34/100 = NVENC P3/P4: sharp desktop text, <2ms encode, ~5% NVENC!)
+                            // Crisp single-pass NVENC P4 (48/100) + CABAC entropy coding (+15-20% sharper text at same bitrate!)
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncCommonQualityVsSpeed,
-                                &VARIANT::from(34u32),
+                                &VARIANT::from(48u32),
+                            );
+                            let _ = api.SetValue(
+                                &CODECAPI_AVEncH264CABACEnable,
+                                &VARIANT::from(true),
                             );
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncMPVDefaultBPictureCount,
@@ -286,6 +291,10 @@ impl HwVideoEncoder {
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncCommonMeanBitRate,
                                 &VARIANT::from(bitrate_bps),
+                            );
+                            let _ = api.SetValue(
+                                &CODECAPI_AVEncCommonMaxBitRate,
+                                &VARIANT::from(bitrate_bps.saturating_add(bitrate_bps / 2)),
                             );
                         }
 

@@ -656,6 +656,8 @@ pub async fn run_host_service(
 
         let profile = StreamProfile::for_mode(mode);
         let mut injector = WindowsInputInjector::new();
+        // Hide Host OS cursor while remote client is connected so dragging tabs/windows NEVER shows a double cursor!
+        let _host_cursor_hider = rustsec_capture::input::HostCursorHider::hide();
         let mut last_rumble = (0u8, 0u8);
 
         {
@@ -1444,21 +1446,24 @@ async fn run_client_loop(
                     let batch_len = batch.len();
 
                     for (idx, frame) in batch.into_iter().enumerate() {
-                        let skip_readback = batch_len > 10 && idx + 4 < batch_len;
-                        let decoded_rgba: Option<(usize, usize, Vec<u8>, u32)> = match frame.codec {
+                        let skip_readback = batch_len > 12 && idx + 4 < batch_len;
+                        let decoded_frames: Vec<(usize, usize, Vec<u8>, u32)> = match frame.codec {
                             VideoCodec::RawBgraScaledLz4 | VideoCodec::LosslessTileLz4 => {
                                 if skip_readback {
-                                    None
+                                    Vec::new()
                                 } else {
                                     let t0 = Instant::now();
-                                    decode_rgba_lz4(&frame.data).ok().map(|rgba| {
-                                        (
-                                            frame.width as usize,
-                                            frame.height as usize,
-                                            rgba,
-                                            t0.elapsed().as_micros() as u32,
-                                        )
-                                    })
+                                    decode_rgba_lz4(&frame.data)
+                                        .ok()
+                                        .map(|rgba| {
+                                            vec![(
+                                                frame.width as usize,
+                                                frame.height as usize,
+                                                rgba,
+                                                t0.elapsed().as_micros() as u32,
+                                            )]
+                                        })
+                                        .unwrap_or_default()
                                 }
                             }
                             VideoCodec::H264 | VideoCodec::Hevc10Bit | VideoCodec::Hevc444 => {
@@ -1489,22 +1494,23 @@ async fn run_client_loop(
                                         }
                                     }
                                     if let Some(dec) = hw_decoder.as_mut() {
-                                        dec.decode_frame_ex(&frame.data, skip_readback)
-                                            .ok()
-                                            .flatten()
+                                        dec.decode_frame_all(&frame.data, skip_readback)
+                                            .unwrap_or_default()
+                                            .into_iter()
                                             .map(|df| {
                                                 (df.width as usize, df.height as usize, df.rgba, df.decode_us)
                                             })
+                                            .collect()
                                     } else {
-                                        None
+                                        Vec::new()
                                     }
                                 }
                                 #[cfg(not(windows))]
-                                None
+                                Vec::new()
                             }
                         };
 
-                        if let Some((w, h, rgba, dec_us)) = decoded_rgba {
+                        for (w, h, rgba, dec_us) in decoded_frames {
                             dec_us_atomic.store(dec_us, Ordering::Relaxed);
                             frames_in_window += 1;
                             let mut fps_val = fps_atomic.load(Ordering::Relaxed) as f32 / 10.0;

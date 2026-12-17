@@ -184,3 +184,89 @@ pub fn check_vigem_installed() -> bool {
 pub fn check_vigem_installed() -> bool {
     false
 }
+
+/// Restores all Windows system cursors to the user's configured cursor scheme.
+#[cfg(windows)]
+pub fn restore_system_cursors() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_SETCURSORS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_system_cursors() {}
+
+/// RAII guard that hides the Host PC's Windows system cursor ONLY while a remote client is actively connected
+/// so dragging windows/tabs NEVER shows a duplicate host cursor behind the client's instant 0ms cursor!
+/// Automatically restores all standard Windows cursors on Drop (disconnect, timeout, or stop).
+pub struct HostCursorHider {
+    active: bool,
+}
+
+impl HostCursorHider {
+    #[cfg(windows)]
+    pub fn hide() -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateCursor, SetSystemCursor, SYSTEM_CURSOR_ID,
+        };
+        // All-1 AND mask + All-0 XOR mask = 100% transparent 32x32 cursor
+        let and_mask = [0xFFu8; 128];
+        let xor_mask = [0x00u8; 128];
+        const CURSOR_IDS: &[u32] = &[
+            32512, // OCR_NORMAL
+            32513, // OCR_IBEAM
+            32514, // OCR_WAIT
+            32515, // OCR_CROSS
+            32516, // OCR_UP
+            32642, // OCR_SIZENWSE
+            32643, // OCR_SIZENESW
+            32644, // OCR_SIZEWE
+            32645, // OCR_SIZENS
+            32646, // OCR_SIZEALL
+            32648, // OCR_NO
+            32649, // OCR_HAND
+            32650, // OCR_APPSTARTING
+        ];
+
+        let mut any_ok = false;
+        unsafe {
+            for &id in CURSOR_IDS {
+                if let Ok(hcur) = CreateCursor(
+                    None,
+                    0,
+                    0,
+                    32,
+                    32,
+                    and_mask.as_ptr() as *const _,
+                    xor_mask.as_ptr() as *const _,
+                ) {
+                    if SetSystemCursor(hcur, SYSTEM_CURSOR_ID(id)).is_ok() {
+                        any_ok = true;
+                    }
+                }
+            }
+        }
+        Self { active: any_ok }
+    }
+
+    #[cfg(not(windows))]
+    pub fn hide() -> Self {
+        Self { active: false }
+    }
+}
+
+impl Drop for HostCursorHider {
+    fn drop(&mut self) {
+        if self.active {
+            restore_system_cursors();
+        }
+    }
+}

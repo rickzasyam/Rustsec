@@ -1999,11 +1999,10 @@ impl eframe::App for RustsecGuiApp {
                         );
 
                         if self.input_forwarding_enabled && !self.overlay_menu_open {
-                            // Parsec single-cursor polish:
-                            // Hide local laptop cursor while dragging a window/tab (when Windows DWM composites
-                            // the remote cursor into DXGI) OR when Hide Local Cursor (Game Mode) is enabled!
-                            let is_dragging = ui.input(|i| i.pointer.primary_down());
-                            if response.hovered() && (self.hide_local_cursor || is_dragging) {
+                            // Always keep your crisp 0ms local laptop cursor visible!
+                            // (Host PC's cursor is automatically hidden by HostCursorHider during the session!)
+                            // Only hide local cursor if user explicitly toggles Game Mode.
+                            if response.hovered() && self.hide_local_cursor {
                                 ctx.set_cursor_icon(egui::CursorIcon::None);
                             }
 

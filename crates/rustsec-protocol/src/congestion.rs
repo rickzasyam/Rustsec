@@ -87,12 +87,12 @@ impl CongestionController {
     }
 
     /// Dedicated WSS Relay profile tuned for Indonesia <-> Cloudflare Singapore:
-    /// Keeps sharp 1080p text (3.5-10 Mbps) without panicking on normal 15-35ms internet jitter!
+    /// Sweet-spot 4.0-7.8 Mbps keeps 1080p text crisp without triggering 300ms TCP oscillation spikes!
     pub fn new_wss_relay() -> Self {
         let cfg = CongestionConfig {
-            min_bitrate_kbps: 3_500,
-            max_bitrate_kbps: 10_000,
-            initial_bitrate_kbps: 6_500,
+            min_bitrate_kbps: 4_000,
+            max_bitrate_kbps: 7_800,
+            initial_bitrate_kbps: 5_500,
             target_fps: 60,
             max_fec_ratio: 0.0,
         };
