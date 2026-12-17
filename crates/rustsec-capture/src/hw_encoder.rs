@@ -163,8 +163,9 @@ impl HwVideoEncoder {
             MFCreateDXGIDeviceManager, MFCreateMediaType, MFMediaType_Video, MFTEnumEx,
             MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
             MFVideoInterlace_Progressive, CODECAPI_AVEncCommonMeanBitRate,
-            CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncCommonRealTime,
-            CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVLowLatencyMode,
+            CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+            CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVDefaultBPictureCount,
+            CODECAPI_AVLowLatencyMode,
             MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
             MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
             MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
@@ -268,6 +269,11 @@ impl HwVideoEncoder {
                         if let Some(api) = &codec_api {
                             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                             let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &VARIANT::from(true));
+                            // 0 = max encoding speed / lowest NVENC frame pipeline latency
+                            let _ = api.SetValue(
+                                &CODECAPI_AVEncCommonQualityVsSpeed,
+                                &VARIANT::from(0u32),
+                            );
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncMPVDefaultBPictureCount,
                                 &VARIANT::from(0u32),

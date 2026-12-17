@@ -51,8 +51,8 @@ impl SignalingClient {
     /// Used automatically when direct UDP hole-punching is blocked by strict corporate/symmetric NAT.
     pub fn into_binary_relay_channels(self) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
         let (mut ws_tx, mut ws_rx) = self.ws.split();
-        // Tight 64-shard send queue keeps WSS Relay real-time (<50ms) and propagates backpressure immediately
-        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
+        // Ultra-tight 24-shard send queue (~28 KB) minimizes WSS Relay queuing delay (<30ms!)
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(24);
         let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(256);
 
         tokio::spawn(async move {

@@ -750,7 +750,7 @@ impl eframe::App for RustsecGuiApp {
                         .show(ctx, |ui| {
                             egui::Frame::new()
                                 .fill(egui::Color32::from_rgba_unmultiplied(22, 25, 34, 242))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85)))
+                                .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)))
                                 .corner_radius(8.0)
                                 .inner_margin(10.0)
                                 .show(ui, |ui| {

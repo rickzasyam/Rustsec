@@ -1136,6 +1136,8 @@ async fn run_client_loop(
                 }
             }
             _ = ack_interval.tick() => {
+                let fps_x10 = current_fps_x10.load(Ordering::Relaxed) as u16;
+                let has_decoded = shared.lock().unwrap().latest_frame.is_some();
                 let ack = AckFeedback {
                     highest_seq: 0,
                     echoed_send_ts_us: last_sender_ts,
@@ -1143,7 +1145,7 @@ async fn run_client_loop(
                     loss_permille: transport.estimated_loss_permille(),
                     jitter_us: 0,
                     decode_us: last_decode_us.load(Ordering::Relaxed),
-                    recv_fps_x10: current_fps_x10.load(Ordering::Relaxed) as u16,
+                    recv_fps_x10: if has_decoded { fps_x10.max(1) } else { 0 },
                 };
                 let _ = transport.send_ack_feedback(&ack).await;
                 let tel = transport.telemetry();

@@ -129,7 +129,8 @@ impl RustsecTransport {
     pub fn target_bitrate_kbps(&self) -> u32 {
         let kbps = self.congestion.snapshot().target_bitrate_kbps;
         if self.path_kind == PathKind::WssRelay {
-            kbps.min(6_500)
+            // Crisp 4.2 Mbps HEVC 1080p (Parsec-class bandwidth) prevents TCP/Cloudflare bufferbloat delay!
+            kbps.min(4_200)
         } else {
             kbps
         }

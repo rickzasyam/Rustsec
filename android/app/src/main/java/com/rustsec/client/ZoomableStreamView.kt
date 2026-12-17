@@ -128,6 +128,7 @@ class ZoomableStreamView(
                     val ny = cursorNormY.roundToInt().coerceIn(0, 65535)
                     isTrackpadDragging = true
                     onMouseEvent(true, nx, ny, 0x01, 0)
+                    emitCursorVisual()
                 } else {
                     // Direct Touch Long-Press = Right Click
                     val (nx, ny) = mapViewPointToDesktop(e.x, e.y)
@@ -249,7 +250,9 @@ class ZoomableStreamView(
 
     private fun emitCursorVisual() {
         if (width <= 0 || height <= 0) return
-        val visible = controlMode == TouchControlMode.TRACKPAD
+        // Hide local overlay cursor while actively holding/dragging a window so Windows' live dragged cursor
+        // doesn't appear doubled on screen; seamlessly reappears on finger release!
+        val visible = controlMode == TouchControlMode.TRACKPAD && !isTrackpadDragging
         val (sx, sy) = mapDesktopToScreen(cursorNormX, cursorNormY)
         onCursorVisualUpdate(sx, sy, visible)
     }
@@ -292,6 +295,7 @@ class ZoomableStreamView(
                     if (isTrackpadDragging) {
                         isTrackpadDragging = false
                         onMouseEvent(true, cursorNormX.roundToInt(), cursorNormY.roundToInt(), 0x00, 0)
+                        emitCursorVisual()
                     }
                 }
             }
@@ -378,6 +382,7 @@ class ZoomableStreamView(
                 if (isTrackpadDragging) {
                     isTrackpadDragging = false
                     onMouseEvent(true, cursorNormX.roundToInt(), cursorNormY.roundToInt(), 0x00, 0)
+                    emitCursorVisual()
                 }
                 isTwoFingerGesture = false
             }

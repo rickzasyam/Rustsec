@@ -218,21 +218,16 @@ pub fn build_candidates(
             priority: if pub_addr.is_ipv6() { 900 } else { 700 },
         });
 
-        // For Symmetric NATs (office MikroTik / 4G), predict surrounding sequential ports (+1..+48, -1..-4)
-        // Office MikroTik routers typically allocate sequentially at +2..+10 ports/sec!
+        // For Symmetric NATs (office MikroTik / 4G), use a DENSE contiguous scan (+1..+64, -1..-4)
+        // around the latest STUN port (stride=1 avoids skipping ports when office traffic bumps NAT counter!).
         if stun.nat_type == NatType::HardSymmetric && stun.public_addrs.len() >= 2 {
             let p0 = stun.public_addrs[0].port() as i32;
             let p1 = stun.public_addrs[1].port() as i32;
-            let raw_stride = p1 - p0;
-            let stride = if raw_stride.abs() <= 16 && raw_stride != 0 {
-                raw_stride
-            } else {
-                1
-            };
-            let mut steps: Vec<i32> = (1..=48).collect();
+            let base = p0.max(p1);
+            let mut steps: Vec<i32> = (1..=64).collect();
             steps.extend([-1, -2, -3, -4]);
             for step in steps {
-                let pred = p1 + stride * step;
+                let pred = base + step;
                 if (1024..=65535).contains(&pred) {
                     out.push(EndpointCandidate {
                         kind: CandidateKind::PredictedV4,
