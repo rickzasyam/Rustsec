@@ -472,7 +472,7 @@ pub async fn run_host_service(
         let force_keyframe_flag = Arc::new(AtomicBool::new(true));
         let target_bitrate_atomic = Arc::new(AtomicU32::new(transport.target_bitrate_kbps()));
         let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedVideoPacket>(3);
-        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(8);
+        let (audio_tx, mut audio_rx) = mpsc::channel::<Vec<u8>>(32);
 
         // 1. Dedicated OS thread for Zero-Copy D3D11 Capture + GPU NV12 + Hardware NVENC MFT
         let vid_thread = {
@@ -480,7 +480,12 @@ pub async fn run_host_service(
             let kf_t = Arc::clone(&force_keyframe_flag);
             let br_t = Arc::clone(&target_bitrate_atomic);
             let shared_t = Arc::clone(&shared);
-            let target_fps = profile.target_fps.clamp(30, 120);
+            // Smooth 60fps pacing over WSS Relay avoids TCP burst jitter; full 120fps on Direct LAN/WAN!
+            let target_fps = if path_kind == PathKind::WssRelay {
+                profile.target_fps.clamp(30, 60)
+            } else {
+                profile.target_fps.clamp(30, 120)
+            };
 
             std::thread::Builder::new()
                 .name("rustsec-nvenc-host".into())
@@ -546,7 +551,7 @@ pub async fn run_host_service(
                             if let Some(bgra_tex) = tex_opt {
                                 if let Ok(nv12_tex) = conv.convert(&bgra_tex) {
                                     frame_id = frame_id.wrapping_add(1);
-                                    if need_kf || frame_id <= 2 || frame_id % 60 == 0 {
+                                    if need_kf || frame_id <= 2 || frame_id % 300 == 0 {
                                         enc.force_keyframe();
                                     }
                                     if let Ok(Some(bs)) =
@@ -593,14 +598,21 @@ pub async fn run_host_service(
                                 st.hud.audio_active = true;
                                 st.log("WASAPI 48kHz Stereo 10ms Loopback Audio ACTIVE.");
                             }
+                            let mut silent_streak = 0u32;
                             while !stop_a.load(Ordering::Relaxed) {
                                 for pcm in cap.poll_10ms_frames() {
-                                    if !is_silent_pcm(&pcm) {
+                                    if is_silent_pcm(&pcm) {
+                                        silent_streak = silent_streak.saturating_add(1);
+                                    } else {
+                                        silent_streak = 0;
+                                    }
+                                    // Keep streaming 250ms of trailing silence so music pauses never chop/click!
+                                    if silent_streak <= 25 {
                                         let enc = encode_stereo_adpcm(&pcm);
                                         let _ = audio_tx.try_send(enc);
                                     }
                                 }
-                                std::thread::sleep(Duration::from_millis(5));
+                                std::thread::sleep(Duration::from_millis(2));
                             }
                         }
                         Err(e) => {
@@ -622,51 +634,10 @@ pub async fn run_host_service(
 
         loop {
             tokio::select! {
+                biased;
                 _ = stop_rx.recv() => {
                     stop_host_requested = true;
                     break;
-                }
-                _ = watchdog.tick() => {
-                    if last_client_seen.elapsed() > Duration::from_secs(5) {
-                        shared.lock().unwrap().log("Client timed out (5s idle) — ready for next connection.");
-                        break;
-                    }
-                }
-                Some(audio_pkt) = audio_rx.recv() => {
-                    let _ = transport.send_audio_packet(&audio_pkt).await;
-                }
-                Some(pkt) = frame_rx.recv() => {
-                    let _ = transport.send_video_frame(
-                        pkt.frame_id,
-                        pkt.codec,
-                        pkt.width,
-                        pkt.height,
-                        pkt.is_keyframe,
-                        &pkt.data,
-                    ).await;
-                    fps_counter += 1;
-
-                    if fps_window.elapsed() >= Duration::from_millis(500) {
-                        let fps = fps_counter as f32 / fps_window.elapsed().as_secs_f32();
-                        fps_counter = 0;
-                        fps_window = Instant::now();
-                        let tel = transport.telemetry();
-                        target_bitrate_atomic.store(tel.congestion.target_bitrate_kbps, Ordering::Relaxed);
-                        let mut st = shared.lock().unwrap();
-                        st.hud.fps = fps;
-                        st.hud.rtt_ms = tel.congestion.rtt_ms;
-                        st.hud.bitrate_kbps = pkt.bitrate_kbps;
-                        st.hud.loss_percent = tel.congestion.loss_percent;
-                        st.hud.fec_percent = tel.congestion.fec_ratio * 100.0;
-                        st.hud.capture_or_decode_ms = pkt.encode_us as f32 / 1000.0;
-                    }
-                }
-                _ = rumble_ticker.tick() => {
-                    let cur_rumble = injector.current_rumble();
-                    if cur_rumble != last_rumble {
-                        last_rumble = cur_rumble;
-                        let _ = transport.send_gamepad_rumble(cur_rumble.0, cur_rumble.1).await;
-                    }
                 }
                 res = transport.recv_event() => {
                     match res {
@@ -695,6 +666,48 @@ pub async fn run_host_service(
                             shared.lock().unwrap().log(format!("Transport closed ({e}) — ready for next connection."));
                             break;
                         }
+                    }
+                }
+                Some(audio_pkt) = audio_rx.recv() => {
+                    let _ = transport.send_audio_packet(&audio_pkt).await;
+                }
+                _ = rumble_ticker.tick() => {
+                    let cur_rumble = injector.current_rumble();
+                    if cur_rumble != last_rumble {
+                        last_rumble = cur_rumble;
+                        let _ = transport.send_gamepad_rumble(cur_rumble.0, cur_rumble.1).await;
+                    }
+                }
+                _ = watchdog.tick() => {
+                    if last_client_seen.elapsed() > Duration::from_secs(5) {
+                        shared.lock().unwrap().log("Client timed out (5s idle) — ready for next connection.");
+                        break;
+                    }
+                }
+                Some(pkt) = frame_rx.recv() => {
+                    let _ = transport.send_video_frame(
+                        pkt.frame_id,
+                        pkt.codec,
+                        pkt.width,
+                        pkt.height,
+                        pkt.is_keyframe,
+                        &pkt.data,
+                    ).await;
+                    fps_counter += 1;
+
+                    if fps_window.elapsed() >= Duration::from_millis(500) {
+                        let fps = fps_counter as f32 / fps_window.elapsed().as_secs_f32();
+                        fps_counter = 0;
+                        fps_window = Instant::now();
+                        let tel = transport.telemetry();
+                        target_bitrate_atomic.store(transport.target_bitrate_kbps(), Ordering::Relaxed);
+                        let mut st = shared.lock().unwrap();
+                        st.hud.fps = fps;
+                        st.hud.rtt_ms = tel.congestion.rtt_ms;
+                        st.hud.bitrate_kbps = pkt.bitrate_kbps;
+                        st.hud.loss_percent = tel.congestion.loss_percent;
+                        st.hud.fec_percent = tel.congestion.fec_ratio * 100.0;
+                        st.hud.capture_or_decode_ms = pkt.encode_us as f32 / 1000.0;
                     }
                 }
             }

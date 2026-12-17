@@ -2,15 +2,20 @@
 use anyhow::{anyhow, Result};
 
 /// Hardware GPU BGRA8 -> NV12 converter & scaler using D3D11 Video Processor (`VideoProcessorBlt`).
-/// Runs 100% inside RTX 3070 VRAM in ~0.1-0.3 ms with ZERO CPU pixel copies!
+/// Uses a 4-slot VRAM Ring Buffer + immediate GPU Flush so Async Hardware NVENC MFT NEVER reads
+/// a texture while the next frame's `VideoProcessorBlt` is overwriting it (zero tearing / flicker!).
 #[cfg(windows)]
 pub struct GpuBgraToNv12 {
+    context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     video_device: windows::Win32::Graphics::Direct3D11::ID3D11VideoDevice,
     video_context: windows::Win32::Graphics::Direct3D11::ID3D11VideoContext,
     enumerator: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorEnumerator,
     processor: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessor,
-    nv12_tex: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
-    output_view: windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
+    nv12_ring: Vec<(
+        windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        windows::Win32::Graphics::Direct3D11::ID3D11VideoProcessorOutputView,
+    )>,
+    next_slot: std::cell::Cell<usize>,
     pub out_width: u32,
     pub out_height: u32,
 }
@@ -81,10 +86,7 @@ impl GpuBgraToNv12 {
                 MiscFlags: 0,
             };
 
-            let mut nv12_tex = None;
-            device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))?;
-            let nv12_tex = nv12_tex.ok_or_else(|| anyhow!("failed to allocate NV12 VRAM texture"))?;
-
+            let mut nv12_ring = Vec::with_capacity(4);
             let out_view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                 ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -92,24 +94,33 @@ impl GpuBgraToNv12 {
                 },
             };
 
-            let nv12_res: ID3D11Resource = nv12_tex.cast()?;
-            let mut output_view = None;
-            video_device.CreateVideoProcessorOutputView(
-                &nv12_res,
-                &enumerator,
-                &out_view_desc,
-                Some(&mut output_view),
-            )?;
-            let output_view =
-                output_view.ok_or_else(|| anyhow!("CreateVideoProcessorOutputView returned null"))?;
+            for _ in 0..4 {
+                let mut nv12_tex = None;
+                device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex))?;
+                let nv12_tex =
+                    nv12_tex.ok_or_else(|| anyhow!("failed to allocate NV12 VRAM texture"))?;
+
+                let nv12_res: ID3D11Resource = nv12_tex.cast()?;
+                let mut output_view = None;
+                video_device.CreateVideoProcessorOutputView(
+                    &nv12_res,
+                    &enumerator,
+                    &out_view_desc,
+                    Some(&mut output_view),
+                )?;
+                let output_view = output_view
+                    .ok_or_else(|| anyhow!("CreateVideoProcessorOutputView returned null"))?;
+                nv12_ring.push((nv12_tex, output_view));
+            }
 
             Ok(Self {
+                context: context.clone(),
                 video_device,
                 video_context,
                 enumerator,
                 processor,
-                nv12_tex,
-                output_view,
+                nv12_ring,
+                next_slot: std::cell::Cell::new(0),
                 out_width: out_w,
                 out_height: out_h,
             })
@@ -166,14 +177,20 @@ impl GpuBgraToNv12 {
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             }];
 
+            let slot = self.next_slot.get() % self.nv12_ring.len();
+            self.next_slot.set((slot + 1) % self.nv12_ring.len());
+            let (ref nv12_tex, ref output_view) = self.nv12_ring[slot];
+
             let blt_res = self
                 .video_context
-                .VideoProcessorBlt(&self.processor, &self.output_view, 0, &streams);
+                .VideoProcessorBlt(&self.processor, output_view, 0, &streams);
 
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurfaceRight);
             blt_res?;
-            Ok(self.nv12_tex.clone())
+            // Submit VideoProcessorBlt to GPU immediately before handing this VRAM surface to Async NVENC MFT!
+            self.context.Flush();
+            Ok(nv12_tex.clone())
         }
     }
 }

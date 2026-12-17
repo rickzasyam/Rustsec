@@ -48,22 +48,39 @@ class GamepadHandler(
         private const val BTN_X = 0x4000
         private const val BTN_Y = 0x8000
 
-        fun isGamepadEvent(source: Int): Boolean {
-            return (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+        fun isPhysicalGamepadDevice(dev: InputDevice?): Boolean {
+            if (dev == null || dev.isVirtual || dev.id < 0) return false
+            val src = dev.sources
+            val hasGamepadSource = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            if (!hasGamepadSource) return false
+            // Verify real gamepad buttons (excludes Xiaomi built-in sensors / fingerprint uinput!)
+            return try {
+                dev.hasKeys(KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_BUTTON_B).any { it }
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun isGamepadEvent(source: Int, deviceId: Int = -1): Boolean {
+            val isSrc = (source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
                 (source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            if (!isSrc) return false
+            if (deviceId >= 0) {
+                return isPhysicalGamepadDevice(InputDevice.getDevice(deviceId))
+            }
+            return true
         }
 
         fun hasConnectedGamepad(): Boolean {
             for (id in InputDevice.getDeviceIds()) {
-                val dev = InputDevice.getDevice(id) ?: continue
-                if (isGamepadEvent(dev.sources)) return true
+                if (isPhysicalGamepadDevice(InputDevice.getDevice(id))) return true
             }
             return false
         }
     }
 
     fun handleKeyEvent(event: KeyEvent): Boolean {
-        if (!isGamepadEvent(event.source)) return false
+        if (!isGamepadEvent(event.source, event.deviceId)) return false
         if (event.repeatCount > 0) return true
 
         val mask = when (event.keyCode) {
@@ -105,7 +122,7 @@ class GamepadHandler(
     }
 
     fun handleMotionEvent(event: MotionEvent): Boolean {
-        if (!isGamepadEvent(event.source) || event.action != MotionEvent.ACTION_MOVE) {
+        if (!isGamepadEvent(event.source, event.deviceId) || event.action != MotionEvent.ACTION_MOVE) {
             return false
         }
 

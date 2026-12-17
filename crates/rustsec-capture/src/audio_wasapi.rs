@@ -52,8 +52,8 @@ impl WasapiLoopbackCapturer {
             let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
                 | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                 | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            // 30 ms shared buffer duration (300_000 * 100ns)
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 300_000, 0, &fmt, None)?;
+            // 100 ms shared capture buffer so Windows 15.6ms timer jitter never overflows loopback audio
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1_000_000, 0, &fmt, None)?;
             let capture: IAudioCaptureClient = client.GetService()?;
             client.Start()?;
 

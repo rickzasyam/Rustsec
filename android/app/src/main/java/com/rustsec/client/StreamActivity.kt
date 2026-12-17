@@ -34,6 +34,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceTextureListener {
 
     private lateinit var streamView: ZoomableStreamView
+    private lateinit var cursorOverlay: CursorOverlayView
     private lateinit var hudPill: TextView
     private lateinit var quickBarScroll: HorizontalScrollView
     private lateinit var modeBtn: Button
@@ -62,7 +63,14 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             isFocusableInTouchMode = true
         }
 
-        // 1. Zoomable GPU Stream View (Chrome Remote Desktop Pinch-to-Zoom + Trackpad + Game Lock)
+        // 1. Zoomable GPU Stream View + Chrome-RD Virtual Cursor Overlay
+        cursorOverlay = CursorOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
         streamView = ZoomableStreamView(
             context = this,
             onMouseEvent = { abs, x, y, btns, wheel ->
@@ -74,6 +82,12 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             onZoomChanged = { scale ->
                 currentZoom = scale
                 refreshHudText()
+            },
+            onCursorVisualUpdate = { sx, sy, visible, dragging ->
+                cursorOverlay.updateCursor(sx, sy, visible, dragging)
+            },
+            onClickFeedback = { isRight ->
+                cursorOverlay.triggerClickRipple(isRight)
             }
         ).apply {
             surfaceTextureListener = this@StreamActivity
@@ -83,6 +97,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             )
         }
         root.addView(streamView)
+        root.addView(cursorOverlay)
 
         // 2. Floating Telemetry HUD Pill (tap to toggle Quick Bar!)
         hudPill = TextView(this).apply {
@@ -115,13 +130,19 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
 
-        modeBtn = quickBtn("Mode: Touch") {
+        modeBtn = quickBtn("Mode: Cursor") {
             streamView.controlMode = when (streamView.controlMode) {
-                TouchControlMode.TOUCH_DIRECT -> TouchControlMode.TRACKPAD
-                TouchControlMode.TRACKPAD -> TouchControlMode.GAME_LOCKED
-                TouchControlMode.GAME_LOCKED -> TouchControlMode.TOUCH_DIRECT
+                TouchControlMode.TRACKPAD -> TouchControlMode.TOUCH_DIRECT
+                TouchControlMode.TOUCH_DIRECT -> TouchControlMode.GAME_LOCKED
+                TouchControlMode.GAME_LOCKED -> TouchControlMode.TRACKPAD
             }
             updateModeButtonLabel()
+            val hint = when (streamView.controlMode) {
+                TouchControlMode.TRACKPAD -> "Cursor Mode: geser=kursor, tap=klik, 2-jari=klik kanan/scroll, cubit=zoom"
+                TouchControlMode.TOUCH_DIRECT -> "Touch Mode: tap langsung layar, tahan=klik kanan, cubit=zoom"
+                TouchControlMode.GAME_LOCKED -> "Game Mode 120Hz: layar terkunci untuk EasySMX M15"
+            }
+            Toast.makeText(this, hint, Toast.LENGTH_SHORT).show()
         }
         barRow.addView(modeBtn)
 
@@ -189,9 +210,9 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             }
         )
 
-        if (GamepadHandler.hasConnectedGamepad()) {
-            streamView.controlMode = TouchControlMode.GAME_LOCKED
-        }
+        // Always start in Chrome-RD Cursor (Trackpad) Mode so touch & mouse ALWAYS work immediately;
+        // Game Mode auto-activates only when you press a button/stick on a real physical gamepad (EasySMX M15)!
+        streamView.controlMode = TouchControlMode.TRACKPAD
         updateModeButtonLabel()
 
         audioPlayer = LowLatencyAudioPlayer()
@@ -353,8 +374,8 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
 
     private fun updateModeButtonLabel() {
         modeBtn.text = when (streamView.controlMode) {
+            TouchControlMode.TRACKPAD -> "Mode: Cursor"
             TouchControlMode.TOUCH_DIRECT -> "Mode: Touch"
-            TouchControlMode.TRACKPAD -> "Mode: Trackpad"
             TouchControlMode.GAME_LOCKED -> "Mode: Game 120Hz"
         }
         refreshHudText()
@@ -362,8 +383,8 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
 
     private fun refreshHudText() {
         val modeTag = when (streamView.controlMode) {
+            TouchControlMode.TRACKPAD -> "Cursor ${"%.1f".format(currentZoom)}x"
             TouchControlMode.TOUCH_DIRECT -> "Touch ${"%.1f".format(currentZoom)}x"
-            TouchControlMode.TRACKPAD -> "Trackpad ${"%.1f".format(currentZoom)}x"
             TouchControlMode.GAME_LOCKED -> "Game 120Hz"
         }
         hudPill.text = "$lastHudBase · $modeTag"
