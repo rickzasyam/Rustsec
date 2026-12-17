@@ -251,28 +251,43 @@ pub async fn run_host_service(
                         .unwrap()
                         .log(format!("Registered with WAN Signaling Server: {url}"));
 
-                    while let Ok(msg) = client.recv().await {
-                        if let SignalToClient::IncomingSession {
-                            session_id,
-                            client_peer_id,
-                            client_name,
-                            client_candidates,
-                            ..
-                        } = msg
-                        {
-                            shared_sig.lock().unwrap().log(format!(
-                                "Incoming WAN session #{session_id} from '{client_name}' ({client_peer_id}) — starting UDP hole-punch..."
-                            ));
-                            let _ = client
-                                .send(&ClientToSignal::AcceptSession {
+                    let mut hb = tokio::time::interval(Duration::from_secs(25));
+                    loop {
+                        tokio::select! {
+                            _ = hb.tick() => {
+                                if client.send(&ClientToSignal::Heartbeat).await.is_err() {
+                                    shared_sig.lock().unwrap().log("Signaling heartbeat failed (disconnected).");
+                                    break;
+                                }
+                            }
+                            res = client.recv() => {
+                                let Ok(msg) = res else {
+                                    shared_sig.lock().unwrap().log("Signaling websocket closed.");
+                                    break;
+                                };
+                                if let SignalToClient::IncomingSession {
                                     session_id,
-                                    target_client_id: client_peer_id,
-                                    host_nat: nat,
-                                    host_candidates: cands.clone(),
-                                })
-                                .await;
-                            let _ = wan_punch_tx
-                                .try_send((session_id, client_candidates, relay_addr));
+                                    client_peer_id,
+                                    client_name,
+                                    client_candidates,
+                                    ..
+                                } = msg
+                                {
+                                    shared_sig.lock().unwrap().log(format!(
+                                        "Incoming WAN session #{session_id} from '{client_name}' ({client_peer_id}) — starting UDP hole-punch..."
+                                    ));
+                                    let _ = client
+                                        .send(&ClientToSignal::AcceptSession {
+                                            session_id,
+                                            target_client_id: client_peer_id,
+                                            host_nat: nat,
+                                            host_candidates: cands.clone(),
+                                        })
+                                        .await;
+                                    let _ = wan_punch_tx
+                                        .try_send((session_id, client_candidates, relay_addr));
+                                }
+                            }
                         }
                     }
                 }
@@ -290,11 +305,17 @@ pub async fn run_host_service(
     'host_outer: loop {
         let mut probe_buf = [0u8; 2048];
         let mut active_client: Option<(SocketAddr, PathKind, u32)> = None;
+        let mut nat_keepalive = tokio::time::interval(Duration::from_secs(25));
+        nat_keepalive.tick().await; // consume immediate first tick
 
         while active_client.is_none() {
             tokio::select! {
                 _ = stop_rx.recv() => {
                     break 'host_outer;
+                }
+                _ = nat_keepalive.tick() => {
+                    // Keep home router's EasyCone NAT pinhole for this UDP socket warm 24/7!
+                    let _ = rustsec_net::stun::stun_query(&sock, "stun.l.google.com:19302", 800).await;
                 }
                 Some((sid, remote_cands, relay)) = wan_punch_rx.recv() => {
                     if let Ok(outcome) = establish_p2p_path(

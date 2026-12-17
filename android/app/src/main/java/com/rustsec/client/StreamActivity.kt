@@ -228,6 +228,10 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
 
     // --- StreamCallback invoked from Rust JNI background thread ---
 
+    override fun onLog(level: String, message: String) {
+        AppLog.append(level, message)
+    }
+
     override fun onConnected(pathLabel: String, remoteAddr: String, rttMs: Float) {
         lastHudBase = "$pathLabel · ${"%.1f".format(rttMs)} ms"
         runOnUiThread { refreshHudText() }
@@ -265,8 +269,13 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     }
 
     override fun onDisconnected(reason: String) {
+        AppLog.warn("Disconnected: $reason")
         runOnUiThread {
-            Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                "$reason (see Settings -> Activity Logs)",
+                Toast.LENGTH_LONG
+            ).show()
             finish()
         }
     }

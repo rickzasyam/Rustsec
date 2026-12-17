@@ -26,8 +26,8 @@ struct Args {
     #[arg(long)]
     public_relay_addr: Option<SocketAddr>,
 
-    /// Shared account secret token required to register/discover your PCs
-    #[arg(long, default_value = "rustsec-dev-token")]
+    /// Optional server-wide access token (empty = allow any account isolated by each user's BLAKE3 secret)
+    #[arg(long, default_value = "")]
     token: String,
 }
 
@@ -67,10 +67,10 @@ async fn main() -> Result<()> {
     });
 
     let listener = TcpListener::bind(args.ws_bind).await?;
-    let advertised_relay = args.public_relay_addr.or(Some(args.relay_bind));
+    let advertised_relay = args.public_relay_addr;
     info!(
-        "Rustsec Signaling listening on ws://{} (UDP relay on {})",
-        args.ws_bind, args.relay_bind
+        "Rustsec Signaling listening on ws://{} (UDP relay={}, advertised_relay={:?})",
+        args.ws_bind, args.relay_bind, advertised_relay
     );
 
     while let Ok((stream, addr)) = listener.accept().await {

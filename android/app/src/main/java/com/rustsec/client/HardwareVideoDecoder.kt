@@ -67,7 +67,7 @@ class HardwareVideoDecoder(private val surface: Surface) {
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "feedFrame error, resetting decoder: ${e.message}")
+                AppLog.warn("Decoder feedFrame error, resetting: ${e.message}")
                 releaseLocked()
             }
         }
@@ -139,12 +139,15 @@ class HardwareVideoDecoder(private val surface: Surface) {
                 mc.start()
                 mc
             } catch (e: Exception) {
-                Log.w(TAG, "MediaCodec configure (mtk=$useMtkVendorKey) failed: ${e.message}")
+                AppLog.warn("MediaCodec configure (mtk=$useMtkVendorKey) failed: ${e.message}")
                 null
             }
         }
 
-        val mc = tryStart(useMtkVendorKey = true) ?: tryStart(useMtkVendorKey = false) ?: return false
+        val mc = tryStart(useMtkVendorKey = true) ?: tryStart(useMtkVendorKey = false) ?: run {
+            AppLog.err("MediaCodec failed to initialize for $mime ${width}x${height}")
+            return false
+        }
         codec = mc
         currentCodecId = codecId
         currentWidth = width
@@ -170,7 +173,7 @@ class HardwareVideoDecoder(private val surface: Surface) {
             start()
         }
 
-        Log.i(TAG, "Hardware MediaCodec started: mime=$mime ${width}x${height}")
+        AppLog.info("Hardware MediaCodec started: $mime ${width}x${height} (120Hz low-latency)")
         return true
     }
 

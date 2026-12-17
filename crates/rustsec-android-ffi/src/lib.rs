@@ -44,6 +44,21 @@ struct LanHostJson {
     supports_chroma_444: bool,
 }
 
+#[derive(Serialize)]
+struct WanFetchResultJson {
+    hosts: Vec<HostRecord>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct NetworkProbeJson {
+    lan_ip: Option<String>,
+    public_addr: Option<String>,
+    nat_type: String,
+    stun_rtt_ms: Option<f32>,
+    verdict: String,
+}
+
 fn mode_from_int(v: jint) -> StreamMode {
     match v {
         0 => StreamMode::Work444,
@@ -56,6 +71,19 @@ fn jstring_to_rust(env: &mut JNIEnv, s: JString) -> String {
     env.get_string(&s)
         .map(|js| js.into())
         .unwrap_or_default()
+}
+
+fn emit_log(vm: &JavaVM, cb: &GlobalRef, level: &str, msg: &str) {
+    if let Ok(mut env) = vm.attach_current_thread() {
+        if let (Ok(jl), Ok(jm)) = (env.new_string(level), env.new_string(msg)) {
+            let _ = env.call_method(
+                cb.as_obj(),
+                "onLog",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&jl), JValue::Object(&jm)],
+            );
+        }
+    }
 }
 
 fn emit_connected(vm: &JavaVM, cb: &GlobalRef, path: &str, addr: &str, rtt_ms: f32) {
@@ -183,7 +211,22 @@ async fn run_android_client_loop(
     mut rx: mpsc::Receiver<AndroidOutgoing>,
 ) -> Result<()> {
     let path_str = outcome.path_kind.to_string();
-    emit_connected(&vm, &cb, &path_str, &outcome.remote_addr.to_string(), outcome.rtt_ms);
+    emit_log(
+        &vm,
+        &cb,
+        "INFO",
+        &format!(
+            "Connected via {} ({}) — initial RTT {:.2} ms",
+            path_str, outcome.remote_addr, outcome.rtt_ms
+        ),
+    );
+    emit_connected(
+        &vm,
+        &cb,
+        &path_str,
+        &outcome.remote_addr.to_string(),
+        outcome.rtt_ms,
+    );
 
     let mut transport = RustsecTransport::new(
         sock,
@@ -202,6 +245,7 @@ async fn run_android_client_loop(
     let mut fps_window = Instant::now();
     let mut current_fps = 0.0f32;
     let mut last_rtt_ms = outcome.rtt_ms;
+    let mut logged_first_frame = false;
 
     loop {
         tokio::select! {
@@ -242,7 +286,6 @@ async fn run_android_client_loop(
                     tel.fec_recoveries,
                     &path_str,
                 );
-                // Reset rolling loss window every ~2 seconds so HUD reflects live link quality
                 if ack_ticks % 16 == 0 {
                     transport.reset_loss_window();
                 }
@@ -250,6 +293,18 @@ async fn run_android_client_loop(
             Ok(Some(ev)) = transport.recv_event() => {
                 match ev {
                     ReceivedEvent::VideoFrame { frame, sender_ts_us, is_keyframe } => {
+                        if !logged_first_frame {
+                            logged_first_frame = true;
+                            emit_log(
+                                &vm,
+                                &cb,
+                                "INFO",
+                                &format!(
+                                    "First video frame received: id={} codec={:?} {}x{} ({} bytes, key={})",
+                                    frame.frame_id, frame.codec, frame.width, frame.height, frame.data.len(), is_keyframe
+                                ),
+                            );
+                        }
                         last_sender_ts = sender_ts_us;
                         frames_in_window += 1;
                         if fps_window.elapsed() >= Duration::from_millis(500) {
@@ -302,6 +357,47 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeDeriveAccount
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeProbeNetwork(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let json = tokio::runtime::Runtime::new()
+        .ok()
+        .and_then(|rt| {
+            rt.block_on(async {
+                let lan_ip = detect_local_lan_ipv4().map(|ip| ip.to_string());
+                let sock = rustsec_net::bind_streaming_udp("0.0.0.0:0").ok()?;
+                let stun = probe_nat(&sock).await;
+                let verdict = match stun.nat_type {
+                    rustsec_protocol::signaling::NatType::OpenInternet
+                    | rustsec_protocol::signaling::NatType::EasyCone => {
+                        "EXCELLENT: Direct P2P WAN UDP hole-punching supported!".into()
+                    }
+                    rustsec_protocol::signaling::NatType::HardSymmetric => {
+                        "SYMMETRIC NAT (Office/4G): Can still punch directly to Home EasyCone PC!".into()
+                    }
+                    rustsec_protocol::signaling::NatType::Unknown => {
+                        "STUN unreachable: Outbound UDP may be blocked by office firewall.".into()
+                    }
+                };
+                let report = NetworkProbeJson {
+                    lan_ip,
+                    public_addr: stun.primary_public.map(|a| a.to_string()),
+                    nat_type: format!("{:?}", stun.nat_type),
+                    stun_rtt_ms: stun.rtt_ms,
+                    verdict,
+                };
+                serde_json::to_string(&report).ok()
+            })
+        })
+        .unwrap_or_else(|| r#"{"nat_type":"Error","verdict":"Probe failed"}"#.into());
+
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeDiscoverLanHosts(
     env: JNIEnv,
     _class: JClass,
@@ -342,8 +438,8 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeFetchWanHosts
     let url = jstring_to_rust(&mut env, signaling_url);
     let secret = jstring_to_rust(&mut env, token);
 
-    let json = tokio::runtime::Runtime::new()
-        .ok()
+    let result = tokio::runtime::Runtime::new()
+        .map_err(|e| anyhow!(e))
         .and_then(|rt| {
             rt.block_on(async move {
                 let mut sig = SignalingClient::connect(&url).await?;
@@ -354,18 +450,28 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeFetchWanHosts
                     is_host: false,
                 })
                 .await?;
-                let _ = sig.recv().await?;
+                match sig.recv().await? {
+                    SignalToClient::Authenticated { .. } => {}
+                    SignalToClient::Error { message } => return Err(anyhow!(message)),
+                    other => return Err(anyhow!("unexpected auth reply: {other:?}")),
+                }
                 sig.send(&ClientToSignal::ListHosts).await?;
                 match sig.recv().await? {
-                    SignalToClient::HostList { hosts } => Ok::<Vec<HostRecord>, anyhow::Error>(hosts),
+                    SignalToClient::HostList { hosts } => Ok(hosts),
                     SignalToClient::Error { message } => Err(anyhow!(message)),
                     _ => Ok(Vec::new()),
                 }
             })
-            .ok()
-        })
-        .and_then(|h| serde_json::to_string(&h).ok())
-        .unwrap_or_else(|| "[]".into());
+        });
+
+    let wrapper = match result {
+        Ok(hosts) => WanFetchResultJson { hosts, error: None },
+        Err(e) => WanFetchResultJson {
+            hosts: Vec::new(),
+            error: Some(e.to_string()),
+        },
+    };
+    let json = serde_json::to_string(&wrapper).unwrap_or_else(|_| r#"{"hosts":[]}"#.into());
 
     env.new_string(json)
         .map(|s| s.into_raw())
@@ -398,8 +504,11 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionD
             return;
         };
         let res = rt.block_on(async {
+            emit_log(&vm, &cb_ref, "INFO", &format!("Direct connect target={addr_str} mode={stream_mode:?}"));
             let target: SocketAddr = addr_str.parse()?;
             let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
+            let local_port = sock.local_addr()?.port();
+            emit_log(&vm, &cb_ref, "INFO", &format!("Bound local UDP :{local_port} (4MB buf), sending PunchProbe..."));
             let cands = vec![EndpointCandidate {
                 kind: match target.ip() {
                     std::net::IpAddr::V4(v4) if v4.is_private() || v4.is_loopback() => {
@@ -434,7 +543,9 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionD
             .await
         });
         if let Err(e) = res {
-            emit_disconnected(&vm, &cb_ref, &format!("Connect failed: {e}"));
+            let msg = format!("Connect failed: {e}");
+            emit_log(&vm, &cb_ref, "ERR", &msg);
+            emit_disconnected(&vm, &cb_ref, &msg);
         }
     });
 
@@ -469,17 +580,27 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionW
             return;
         };
         let res = rt.block_on(async {
+            emit_log(&vm, &cb_ref, "INFO", &format!("Starting Zero-VPN WAN session to '{target_host}' via {url}"));
             let sock = Arc::new(rustsec_net::bind_streaming_udp("0.0.0.0:0")?);
             let local_port = sock.local_addr()?.port();
             let lan_ip = detect_local_lan_ipv4();
             let stun = probe_nat(&sock).await;
+            emit_log(
+                &vm,
+                &cb_ref,
+                "INFO",
+                &format!(
+                    "Phone STUN: public={:?} NAT={:?} lan={:?} local=:{local_port}",
+                    stun.primary_public, stun.nat_type, lan_ip
+                ),
+            );
             let my_cands = build_candidates(lan_ip, local_port, &stun);
 
             let mut sig = SignalingClient::connect(&url).await?;
             sig.send(&ClientToSignal::Authenticate {
                 account_token: secret_str.clone(),
                 peer_id: format!("android-{}", rand::random::<u32>()),
-                display_name: "Android-Client".into(),
+                display_name: "Xiaomi-11T".into(),
                 is_host: false,
             })
             .await?;
@@ -503,6 +624,22 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionW
                 other => return Err(anyhow!("unexpected signaling reply: {other:?}")),
             };
 
+            let cand_summary: Vec<String> = host_cands
+                .iter()
+                .map(|c| format!("{:?}:{}", c.kind, c.addr))
+                .collect();
+            emit_log(
+                &vm,
+                &cb_ref,
+                "INFO",
+                &format!(
+                    "Session #{session_id} ready — punching {} host candidate(s): [{}] relay={:?}",
+                    host_cands.len(),
+                    cand_summary.join(", "),
+                    relay_addr
+                ),
+            );
+
             let outcome = establish_p2p_path(
                 &sock,
                 session_id,
@@ -510,7 +647,7 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionW
                 PeerRole::Client,
                 &host_cands,
                 relay_addr,
-                Duration::from_secs(7),
+                Duration::from_secs(8),
             )
             .await?;
 
@@ -527,7 +664,9 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeStartSessionW
             .await
         });
         if let Err(e) = res {
-            emit_disconnected(&vm, &cb_ref, &format!("WAN P2P failed: {e}"));
+            let msg = format!("WAN P2P failed: {e}");
+            emit_log(&vm, &cb_ref, "ERR", &msg);
+            emit_disconnected(&vm, &cb_ref, &msg);
         }
     });
 

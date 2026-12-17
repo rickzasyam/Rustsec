@@ -1,6 +1,7 @@
 package com.rustsec.client
 
 interface StreamCallback {
+    fun onLog(level: String, message: String)
     fun onConnected(pathLabel: String, remoteAddr: String, rttMs: Float)
     fun onVideoFrame(
         frameId: Int,
@@ -28,6 +29,7 @@ object RustsecNative {
     }
 
     external fun nativeDeriveAccountSecret(username: String, password: String): String
+    external fun nativeProbeNetwork(): String
     external fun nativeDiscoverLanHosts(timeoutMs: Int): String
     external fun nativeFetchWanHosts(signalingUrl: String, token: String): String
 

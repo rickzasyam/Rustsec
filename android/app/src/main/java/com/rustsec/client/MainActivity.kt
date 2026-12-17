@@ -1,15 +1,21 @@
 package com.rustsec.client
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -24,6 +30,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
+import org.json.JSONObject
 
 data class DiscoveredComputer(
     val displayName: String,
@@ -50,14 +57,21 @@ class MainActivity : AppCompatActivity() {
 
     private var computerListView: LinearLayout? = null
     private var statusHintView: TextView? = null
+    private var logConsoleView: TextView? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        AppLog.info("Rustsec Android v0.2.1 started (VPN=${isAndroidVpnActive()}, Gamepad=${GamepadHandler.hasConnectedGamepad()})")
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#111318"))
         }
         setContentView(rootContainer)
         renderCurrentScreen()
+    }
+
+    override fun onDestroy() {
+        AppLog.onUpdated = null
+        super.onDestroy()
     }
 
     override fun onResume() {
@@ -366,6 +380,7 @@ class MainActivity : AppCompatActivity() {
             // 1. Auto-discover LAN PCs (<1ms)
             try {
                 val lanArr = JSONArray(RustsecNative.nativeDiscoverLanHosts(1500))
+                AppLog.info("LAN scan found ${lanArr.length()} host(s) (VPN=${isAndroidVpnActive()})")
                 for (i in 0 until lanArr.length()) {
                     val o = lanArr.getJSONObject(i)
                     val name = o.optString("display_name", "PC Rumah")
@@ -383,13 +398,21 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                AppLog.err("LAN scan exception: ${e.message}")
             }
 
             // 2. Auto-fetch Online WAN PCs if Signaling URL configured
             if (sigUrl.isNotEmpty()) {
                 try {
-                    val wanArr = JSONArray(RustsecNative.nativeFetchWanHosts(sigUrl, secret))
+                    val raw = RustsecNative.nativeFetchWanHosts(sigUrl, secret)
+                    val resp = JSONObject(raw)
+                    val err = resp.optString("error", "")
+                    if (err.isNotEmpty() && err != "null") {
+                        AppLog.err("WAN Signaling ($sigUrl) error: $err")
+                    }
+                    val wanArr = resp.optJSONArray("hosts") ?: JSONArray()
+                    AppLog.info("WAN Signaling ($sigUrl) returned ${wanArr.length()} online host(s)")
                     for (i in 0 until wanArr.length()) {
                         val o = wanArr.getJSONObject(i)
                         val pid = o.optString("peer_id", "")
@@ -407,7 +430,8 @@ class MainActivity : AppCompatActivity() {
                             )
                         }
                     }
-                } catch (_: Throwable) {
+                } catch (e: Throwable) {
+                    AppLog.err("WAN Signaling exception: ${e.message}")
                 }
             }
 
@@ -593,8 +617,119 @@ class MainActivity : AppCompatActivity() {
         netCard.addView(saveBtn)
         col.addView(netCard)
 
+        // ==================== ACTIVITY & ERROR LOGS PANEL ====================
+        val logCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = roundedBg("#1F232B", "#323846", 10)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(14) }
+        }
+        logCard.addView(fieldLabel("Activity & Error Logs (Auto-Captured)"))
+
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+
+        val probeBtn = smallActionBtn("Test STUN/NAT", "#0F766E") {
+            AppLog.info("Running STUN / NAT probe from this phone...")
+            Thread {
+                val raw = try {
+                    RustsecNative.nativeProbeNetwork()
+                } catch (e: Throwable) {
+                    """{"nat_type":"Error","verdict":"${e.message}"}"""
+                }
+                try {
+                    val j = JSONObject(raw)
+                    AppLog.info("Phone LAN IP : ${j.optString("lan_ip", "-")}")
+                    AppLog.info("Public STUN  : ${j.optString("public_addr", "Unreachable")} (RTT ${j.optDouble("stun_rtt_ms", 0.0).toInt()} ms)")
+                    AppLog.info("NAT Type     : ${j.optString("nat_type", "Unknown")}")
+                    AppLog.info("Verdict      : ${j.optString("verdict", "-")}")
+                } catch (_: Throwable) {
+                    AppLog.info("Probe raw: $raw")
+                }
+            }.start()
+        }
+
+        val copyBtn = smallActionBtn("Copy Logs", "#2563EB") {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("Rustsec Logs", AppLog.exportText()))
+            Toast.makeText(this, "Logs copied to clipboard!", Toast.LENGTH_SHORT).show()
+        }
+
+        val clearBtn = smallActionBtn("Clear", "#475569") {
+            AppLog.clear()
+            AppLog.info("Logs cleared.")
+        }
+
+        actionRow.addView(probeBtn)
+        actionRow.addView(copyBtn)
+        actionRow.addView(clearBtn)
+        logCard.addView(actionRow)
+
+        val logText = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setTextIsSelectable(true)
+            background = roundedBg("#0B0E14", "#1E293B", 8)
+            minHeight = dp(180)
+        }
+        logConsoleView = logText
+        refreshLogConsole()
+        AppLog.onUpdated = { runOnUiThread { refreshLogConsole() } }
+
+        logCard.addView(logText)
+        col.addView(logCard)
+
         return col
     }
+
+    private fun refreshLogConsole() {
+        val tv = logConsoleView ?: return
+        val entries = AppLog.snapshot()
+        if (entries.isEmpty()) {
+            tv.text = "No activity logged yet."
+            return
+        }
+        val sb = SpannableStringBuilder()
+        // Show newest logs at top so errors are immediately visible without scrolling!
+        for (entry in entries.asReversed().take(80)) {
+            val start = sb.length
+            val line = "[${entry.time}] [${entry.level}] ${entry.message}\n"
+            sb.append(line)
+            val color = when (entry.level) {
+                "ERR", "ERROR" -> Color.parseColor("#F87171")
+                "WARN" -> Color.parseColor("#FBBF24")
+                else -> Color.parseColor("#CBD5E1")
+            }
+            sb.setSpan(ForegroundColorSpan(color), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        tv.text = sb
+    }
+
+    private fun smallActionBtn(label: String, bgHex: String, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            minHeight = dp(36)
+            minimumHeight = dp(36)
+            background = roundedBg(bgHex, bgHex, 6)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnClickListener { onClick() }
+        }
 
     // ==================== HELPERS ====================
 
