@@ -337,7 +337,7 @@ impl GpuNv12ToRgba {
         array_slice: u32,
     ) -> Result<Vec<u8>> {
         use windows::core::Interface;
-        use windows::Win32::Foundation::TRUE;
+        use windows::Win32::Foundation::{RECT, TRUE};
         use windows::Win32::Graphics::Direct3D11::{
             ID3D11Resource, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEX2D_VPIV,
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
@@ -345,6 +345,26 @@ impl GpuNv12ToRgba {
         };
 
         unsafe {
+            // Explicitly crop exact active video rect (0..width, 0..height) so Intel/AMD DXVA 1088-aligned
+            // surfaces NEVER stretch-blur vertically into 1080p!
+            let exact_rect = RECT {
+                left: 0,
+                top: 0,
+                right: self.width as i32,
+                bottom: self.height as i32,
+            };
+            self.video_context.VideoProcessorSetStreamSourceRect(
+                &self.processor,
+                0,
+                true,
+                Some(&exact_rect),
+            );
+            self.video_context.VideoProcessorSetStreamDestRect(
+                &self.processor,
+                0,
+                true,
+                Some(&exact_rect),
+            );
             let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
                 ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,

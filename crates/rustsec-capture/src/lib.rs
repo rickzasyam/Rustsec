@@ -5,6 +5,7 @@ pub mod gpu_convert;
 pub mod hw_decoder;
 pub mod hw_encoder;
 pub mod input;
+pub mod keyboard_hook;
 pub mod nvenc;
 pub mod profile;
 pub mod vigem;

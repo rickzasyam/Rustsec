@@ -84,7 +84,7 @@ pub struct RustsecGuiApp {
     // Runtime channels
     host_stop_tx: Option<mpsc::Sender<()>>,
     client_input_tx: Option<mpsc::Sender<OutgoingInput>>,
-    // Viewport rendering + Parsec-style floating overlay menu
+    // Viewport rendering + Parsec-style floating overlay menu, Fullscreen & Immersive Mode
     remote_texture: Option<egui::TextureHandle>,
     logo_texture: Option<egui::TextureHandle>,
     last_frame_id: u32,
@@ -93,6 +93,14 @@ pub struct RustsecGuiApp {
     show_hud: bool,
     overlay_menu_open: bool,
     overlay_btn_hidden: bool,
+    is_fullscreen: bool,
+    immersive_mode: bool,
+    hook_currently_active: bool,
+    toast_text: String,
+    toast_until: Option<std::time::Instant>,
+    prev_ctrl: bool,
+    prev_shift: bool,
+    prev_alt: bool,
     input_forwarding_enabled: bool,
     audio_enabled: bool,
 }
@@ -154,6 +162,14 @@ impl RustsecGuiApp {
             show_hud: false,
             overlay_menu_open: false,
             overlay_btn_hidden: false,
+            is_fullscreen: false,
+            immersive_mode: false,
+            hook_currently_active: false,
+            toast_text: String::new(),
+            toast_until: None,
+            prev_ctrl: false,
+            prev_shift: false,
+            prev_alt: false,
             input_forwarding_enabled: true,
             audio_enabled: true,
         };
@@ -330,9 +346,36 @@ impl RustsecGuiApp {
     }
 
     fn disconnect_client(&mut self) {
+        self.immersive_mode = false;
+        self.hook_currently_active = false;
+        rustsec_capture::keyboard_hook::set_active(false, None);
         if let Some(tx) = self.client_input_tx.take() {
             let _ = tx.try_send(OutgoingInput::Disconnect);
         }
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast_text = msg.into();
+        self.toast_until = Some(std::time::Instant::now() + Duration::from_millis(2600));
+    }
+
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.is_fullscreen = !self.is_fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+        self.show_toast(if self.is_fullscreen {
+            "Fullscreen ON (Ctrl+Shift+W to exit)"
+        } else {
+            "Windowed Mode (Ctrl+Shift+W for Fullscreen)"
+        });
+    }
+
+    fn toggle_immersive(&mut self) {
+        self.immersive_mode = !self.immersive_mode;
+        self.show_toast(if self.immersive_mode {
+            "Immersive Mode ON — Alt+Tab & Win key stay inside Remote PC (Ctrl+Shift+I to disable)"
+        } else {
+            "Immersive Mode OFF — Alt+Tab & Win key affect local PC"
+        });
     }
 }
 
@@ -436,8 +479,65 @@ impl eframe::App for RustsecGuiApp {
             ctx.request_repaint();
         }
 
-        // Top Navigation Bar (hidden during active Live Stream for unobstructed Parsec-style fullscreen!)
-        let in_live_stream = self.tab == ActiveTab::StreamView && client_running;
+        // Sync Parsec-style Immersive Mode low-level Windows keyboard hook (active ONLY when focused in Live Stream!)
+        let window_focused = ctx.input(|i| i.focused);
+        let in_live_stream = self.tab == ActiveTab::StreamView
+            && (client_running || self.remote_texture.is_some());
+
+        // Handle shortcuts queued from the low-level keyboard hook when Immersive Mode was active
+        if rustsec_capture::keyboard_hook::take_toggle_immersive() {
+            self.immersive_mode = false;
+            self.hook_currently_active = false;
+            self.show_toast("Immersive Mode OFF — Alt+Tab & Win key affect local PC");
+        }
+        if rustsec_capture::keyboard_hook::take_toggle_fullscreen() {
+            self.toggle_fullscreen(ctx);
+        }
+        if rustsec_capture::keyboard_hook::take_toggle_menu() {
+            self.overlay_btn_hidden = false;
+            self.overlay_menu_open = !self.overlay_menu_open;
+        }
+
+        // Standard egui Parsec shortcuts when Immersive Hook isn't intercepting them
+        if in_live_stream {
+            let (tog_w, tog_m, tog_i) = ctx.input(|i| {
+                let cs = i.modifiers.ctrl && i.modifiers.shift;
+                (
+                    cs && i.key_pressed(egui::Key::W),
+                    cs && i.key_pressed(egui::Key::M),
+                    cs && i.key_pressed(egui::Key::I),
+                )
+            });
+            if tog_w {
+                self.toggle_fullscreen(ctx);
+            }
+            if tog_m {
+                self.overlay_btn_hidden = false;
+                self.overlay_menu_open = !self.overlay_menu_open;
+            }
+            if tog_i {
+                self.toggle_immersive();
+            }
+        }
+
+        let want_hook =
+            in_live_stream && client_running && self.immersive_mode && self.input_forwarding_enabled && window_focused;
+        if want_hook != self.hook_currently_active {
+            self.hook_currently_active = want_hook;
+            if want_hook {
+                if let Some(tx) = self.client_input_tx.clone() {
+                    let cb: rustsec_capture::keyboard_hook::KeyCallback =
+                        Arc::new(move |ev: InputKeyEvent| {
+                            let _ = tx.try_send(OutgoingInput::Key(ev));
+                        });
+                    rustsec_capture::keyboard_hook::set_active(true, Some(cb));
+                }
+            } else {
+                rustsec_capture::keyboard_hook::set_active(false, None);
+            }
+        }
+
+        // Top Navigation Bar & Bottom Log Strip (hidden during Live Stream for pure edge-to-edge Parsec fullscreen!)
         if !in_live_stream {
             egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
                 ui.add_space(4.0);
@@ -480,22 +580,27 @@ impl eframe::App for RustsecGuiApp {
                 });
                 ui.add_space(4.0);
             });
+
+            // Bottom Status Log Strip
+            egui::TopBottomPanel::bottom("log_bar").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let last = logs.last().map(|s| s.as_str()).unwrap_or("Ready");
+                    ui.label(
+                        egui::RichText::new(format!("Status: {last}"))
+                            .small()
+                            .color(egui::Color32::from_rgb(0xCB, 0xD5, 0xE1)),
+                    );
+                });
+            });
         }
 
-        // Bottom Status Log Strip
-        egui::TopBottomPanel::bottom("log_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let last = logs.last().map(|s| s.as_str()).unwrap_or("Ready");
-                ui.label(
-                    egui::RichText::new(format!("Status: {last}"))
-                        .small()
-                        .color(egui::Color32::from_rgb(0xCB, 0xD5, 0xE1)),
-                );
-            });
-        });
-
-        // Main Panel
-        egui::CentralPanel::default().show(ctx, |ui| match self.tab {
+        // Main Panel (zero-margin pure black edge-to-edge canvas when in Live Stream!)
+        let central_frame = if in_live_stream {
+            egui::Frame::new().fill(egui::Color32::BLACK).inner_margin(0.0)
+        } else {
+            egui::Frame::central_panel(&ctx.style())
+        };
+        egui::CentralPanel::default().frame(central_frame).show(ctx, |ui| match self.tab {
             ActiveTab::Computers => {
                 ui.heading("Computers (Zero-VPN Direct LAN & WAN P2P)");
                 ui.add_space(6.0);
@@ -666,12 +771,6 @@ impl eframe::App for RustsecGuiApp {
             }
 
             ActiveTab::StreamView => {
-                // Ctrl+Shift+M toggles/restores Parsec-style floating overlay menu anytime
-                if ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::M)) {
-                    self.overlay_btn_hidden = false;
-                    self.overlay_menu_open = !self.overlay_menu_open;
-                }
-
                 // Lazy-load embedded 64x64 Rustsec logo texture for the top-left Parsec overlay button
                 if self.logo_texture.is_none() {
                     let rgba = include_bytes!("../assets/icon_64.rgba");
@@ -685,13 +784,38 @@ impl eframe::App for RustsecGuiApp {
                     }
                 }
 
+                // Brief Parsec-style top-center blue toast notification (auto-hides after 2.6s)
+                if let Some(until) = self.toast_until {
+                    if std::time::Instant::now() < until {
+                        ctx.request_repaint();
+                        egui::Area::new(egui::Id::new("rustsec_toast_banner"))
+                            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 14.0))
+                            .order(egui::Order::Foreground)
+                            .show(ctx, |ui| {
+                                egui::Frame::new()
+                                    .fill(egui::Color32::from_rgba_unmultiplied(29, 78, 216, 235))
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::symmetric(16, 8))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&self.toast_text)
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        );
+                                    });
+                            });
+                    } else {
+                        self.toast_until = None;
+                    }
+                }
+
                 if self.show_hud || self.overlay_menu_open {
                     egui::Area::new(egui::Id::new("rustsec_stats_bar"))
                         .fixed_pos(egui::pos2(60.0, 10.0))
                         .order(egui::Order::Foreground)
                         .show(ctx, |ui| {
                             egui::Frame::new()
-                                .fill(egui::Color32::from_rgba_unmultiplied(16, 18, 24, 215))
+                                .fill(egui::Color32::from_rgba_unmultiplied(16, 18, 24, 220))
                                 .corner_radius(6.0)
                                 .inner_margin(egui::Margin::symmetric(12, 6))
                                 .show(ui, |ui| {
@@ -711,12 +835,20 @@ impl eframe::App for RustsecGuiApp {
                                         ui.label(format!("Dec: {:.1} ms", hud.capture_or_decode_ms));
                                         ui.separator();
                                         ui.label(format!("Loss: {:.1}%", hud.loss_percent));
+                                        if self.immersive_mode {
+                                            ui.separator();
+                                            ui.label(
+                                                egui::RichText::new("IMMERSIVE")
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(0x38, 0xBD, 0xF8)),
+                                            );
+                                        }
                                     });
                                 });
                         });
                 }
 
-                // Parsec-style floating top-left Rustsec Logo button (hideable!)
+                // Parsec-style floating top-left Rustsec Logo button (hideable via menu or Ctrl+Shift+M!)
                 if !self.overlay_btn_hidden || self.overlay_menu_open {
                     egui::Area::new(egui::Id::new("rustsec_parsec_btn"))
                         .fixed_pos(egui::pos2(12.0, 10.0))
@@ -749,16 +881,35 @@ impl eframe::App for RustsecGuiApp {
                         .order(egui::Order::Foreground)
                         .show(ctx, |ui| {
                             egui::Frame::new()
-                                .fill(egui::Color32::from_rgba_unmultiplied(22, 25, 34, 242))
+                                .fill(egui::Color32::from_rgba_unmultiplied(22, 25, 34, 244))
                                 .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(51, 65, 85)))
                                 .corner_radius(8.0)
                                 .inner_margin(10.0)
                                 .show(ui, |ui| {
-                                    ui.set_min_width(210.0);
-                                    if ui.button("Hide Button (Ctrl+Shift+M)").clicked() {
+                                    ui.set_min_width(250.0);
+                                    if ui.button("Hide Button           Ctrl+Shift+M").clicked() {
                                         self.overlay_btn_hidden = true;
                                         self.overlay_menu_open = false;
+                                        self.show_toast("Overlay button hidden — press Ctrl+Shift+M to show menu");
                                     }
+                                    let fs_label = if self.is_fullscreen {
+                                        "Windowed              Ctrl+Shift+W"
+                                    } else {
+                                        "Fullscreen            Ctrl+Shift+W"
+                                    };
+                                    if ui.button(fs_label).clicked() {
+                                        self.overlay_menu_open = false;
+                                        self.toggle_fullscreen(ctx);
+                                    }
+                                    let imm_label = if self.immersive_mode {
+                                        "Immersive Mode: ON    Ctrl+Shift+I"
+                                    } else {
+                                        "Immersive Mode: OFF   Ctrl+Shift+I"
+                                    };
+                                    if ui.button(imm_label).clicked() {
+                                        self.toggle_immersive();
+                                    }
+                                    ui.separator();
                                     ui.checkbox(&mut self.show_hud, "Pin Stats Bar");
                                     ui.checkbox(&mut self.input_forwarding_enabled, "Mouse & Keyboard Input");
                                     if ui.checkbox(&mut self.audio_enabled, "Sound ON").changed() {
@@ -783,6 +934,11 @@ impl eframe::App for RustsecGuiApp {
                                     ui.separator();
                                     if ui.button("Back to Computers").clicked() {
                                         self.overlay_menu_open = false;
+                                        if self.is_fullscreen {
+                                            self.is_fullscreen = false;
+                                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                        }
+                                        self.remote_texture = None;
                                         self.tab = ActiveTab::Computers;
                                     }
                                     if client_running {
@@ -795,7 +951,12 @@ impl eframe::App for RustsecGuiApp {
                                             .clicked()
                                         {
                                             self.overlay_menu_open = false;
+                                            if self.is_fullscreen {
+                                                self.is_fullscreen = false;
+                                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                            }
                                             self.disconnect_client();
+                                            self.remote_texture = None;
                                             self.tab = ActiveTab::Computers;
                                         }
                                     }
@@ -824,12 +985,15 @@ impl eframe::App for RustsecGuiApp {
                 }
 
                 if let Some(tex) = &self.remote_texture {
-                    let avail = ui.available_size();
+                    // Edge-to-edge centered scaling (auto-expands cleanly on Maximize & Fullscreen!)
+                    let full_rect = ui.max_rect();
                     let tex_size = tex.size_vec2();
-                    let fit_scale = (avail.x / tex_size.x).min(avail.y / tex_size.y);
+                    let fit_scale = (full_rect.width() / tex_size.x).min(full_rect.height() / tex_size.y);
                     let display_size = tex_size * fit_scale * self.zoom_level;
+                    let img_rect = egui::Rect::from_center_size(full_rect.center(), display_size);
 
-                    let response = ui.add(
+                    let response = ui.put(
+                        img_rect,
                         egui::Image::from_texture(egui::load::SizedTexture::new(
                             tex.id(),
                             display_size,
@@ -837,7 +1001,7 @@ impl eframe::App for RustsecGuiApp {
                         .sense(egui::Sense::click_and_drag()),
                     );
 
-                    if self.input_forwarding_enabled {
+                    if self.input_forwarding_enabled && !self.overlay_menu_open {
                         if let Some(tx) = self.client_input_tx.as_ref() {
                             if let Some(pos) = response.hover_pos() {
                                 let rect = response.rect;
@@ -872,7 +1036,40 @@ impl eframe::App for RustsecGuiApp {
                                 }));
                             }
 
+                            // Forward modifier key edge transitions (Ctrl, Shift, Alt) so combos like Ctrl+C / Alt+Tab work!
+                            let (cur_ctrl, cur_shift, cur_alt) = ui.input(|i| {
+                                (i.modifiers.ctrl, i.modifiers.shift, i.modifiers.alt)
+                            });
+                            if cur_ctrl != self.prev_ctrl {
+                                self.prev_ctrl = cur_ctrl;
+                                let _ = tx.try_send(OutgoingInput::Key(InputKeyEvent {
+                                    vk_code: 0x11,
+                                    scan_code: 0,
+                                    pressed: cur_ctrl,
+                                    extended: false,
+                                }));
+                            }
+                            if cur_shift != self.prev_shift {
+                                self.prev_shift = cur_shift;
+                                let _ = tx.try_send(OutgoingInput::Key(InputKeyEvent {
+                                    vk_code: 0x10,
+                                    scan_code: 0,
+                                    pressed: cur_shift,
+                                    extended: false,
+                                }));
+                            }
+                            if cur_alt != self.prev_alt {
+                                self.prev_alt = cur_alt;
+                                let _ = tx.try_send(OutgoingInput::Key(InputKeyEvent {
+                                    vk_code: 0x12,
+                                    scan_code: 0,
+                                    pressed: cur_alt,
+                                    extended: false,
+                                }));
+                            }
+
                             let key_events: Vec<InputKeyEvent> = ui.input(|i| {
+                                let cs = i.modifiers.ctrl && i.modifiers.shift;
                                 i.events
                                     .iter()
                                     .filter_map(|ev| match ev {
@@ -881,12 +1078,23 @@ impl eframe::App for RustsecGuiApp {
                                             pressed,
                                             repeat: false,
                                             ..
-                                        } => egui_key_to_vk(*key).map(|(vk, ext)| InputKeyEvent {
-                                            vk_code: vk,
-                                            scan_code: 0,
-                                            pressed: *pressed,
-                                            extended: ext,
-                                        }),
+                                        } => {
+                                            // Do not leak Rustsec client hotkeys (Ctrl+Shift+W/M/I) to remote PC
+                                            if cs
+                                                && matches!(
+                                                    key,
+                                                    egui::Key::W | egui::Key::M | egui::Key::I
+                                                )
+                                            {
+                                                return None;
+                                            }
+                                            egui_key_to_vk(*key).map(|(vk, ext)| InputKeyEvent {
+                                                vk_code: vk,
+                                                scan_code: 0,
+                                                pressed: *pressed,
+                                                extended: ext,
+                                            })
+                                        }
                                         _ => None,
                                     })
                                     .collect()
