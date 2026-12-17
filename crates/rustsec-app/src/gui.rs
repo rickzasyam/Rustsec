@@ -636,6 +636,22 @@ impl eframe::App for RustsecGuiApp {
                         {
                             self.trigger_update_check(false);
                         }
+                        if ui
+                            .small_button("Copy Perf Report")
+                            .on_hover_text("Copy GPU, Decoder, FPS, Bitrate, RTT & Event Logs to clipboard")
+                            .clicked()
+                        {
+                            let report = self
+                                .shared
+                                .lock()
+                                .unwrap()
+                                .build_perf_report(CURRENT_VERSION_NAME, self.mode);
+                            ctx.copy_text(report);
+                            self.shared
+                                .lock()
+                                .unwrap()
+                                .log("Copied full Performance & Diagnostic Report to clipboard!");
+                        }
                         ui.label(
                             egui::RichText::new(&self.account_username)
                                 .strong()
@@ -971,11 +987,13 @@ impl eframe::App for RustsecGuiApp {
                                         ui.separator();
                                         ui.label(format!("Network: {:.1} ms", hud.rtt_ms));
                                         ui.separator();
-                                        ui.label(format!("FPS: {:.0}", hud.fps));
+                                        ui.label(format!("FPS: {:.0}/{:.0}", hud.fps, hud.rx_fps));
                                         ui.separator();
                                         ui.label(format!("Bitrate: {:.1} Mbps", hud.bitrate_kbps as f32 / 1000.0));
                                         ui.separator();
-                                        ui.label(format!("Dec: {:.1} ms", hud.capture_or_decode_ms));
+                                        ui.label(format!("Dec: {:.1} ms (max {:.1})", hud.capture_or_decode_ms, hud.max_decode_ms));
+                                        ui.separator();
+                                        ui.label(format!("Codec: {}", hud.codec_label));
                                         ui.separator();
                                         ui.label(format!("Loss: {:.1}%", hud.loss_percent));
                                         if self.immersive_mode {
@@ -1075,6 +1093,16 @@ impl eframe::App for RustsecGuiApp {
                                         }
                                     });
                                     ui.separator();
+                                    if ui.button("Copy Perf Report (Diagnostics)").clicked() {
+                                        let report = self
+                                            .shared
+                                            .lock()
+                                            .unwrap()
+                                            .build_perf_report(CURRENT_VERSION_NAME, self.mode);
+                                        ctx.copy_text(report);
+                                        self.overlay_menu_open = false;
+                                        self.show_toast("Perf Report copied to clipboard — paste into chat!");
+                                    }
                                     if ui.button("Back to Computers").clicked() {
                                         self.overlay_menu_open = false;
                                         if self.is_fullscreen {
@@ -1107,23 +1135,30 @@ impl eframe::App for RustsecGuiApp {
                         });
                 }
 
-                let latest = self.shared.lock().unwrap().latest_frame.clone();
+                // Zero-copy frame handoff: ONLY move RGBA buffer when a brand-new frame_id arrives!
+                // Avoids copying 8.3 MB every single 60-144Hz UI repaint (~1 GB/s RAM waste on laptops!).
+                let latest = {
+                    let mut st = self.shared.lock().unwrap();
+                    if st.latest_frame.as_ref().map(|f| f.frame_id) != Some(self.last_frame_id) {
+                        st.latest_frame.take()
+                    } else {
+                        None
+                    }
+                };
                 if let Some(frame) = latest {
-                    if frame.frame_id != self.last_frame_id {
-                        self.last_frame_id = frame.frame_id;
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [frame.width, frame.height],
-                            &frame.rgba,
-                        );
-                        if let Some(tex) = &mut self.remote_texture {
-                            tex.set(img, egui::TextureOptions::LINEAR);
-                        } else {
-                            self.remote_texture = Some(ctx.load_texture(
-                                "rustsec_remote_frame",
-                                img,
-                                egui::TextureOptions::LINEAR,
-                            ));
-                        }
+                    self.last_frame_id = frame.frame_id;
+                    let img = egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width, frame.height],
+                        &frame.rgba,
+                    );
+                    if let Some(tex) = &mut self.remote_texture {
+                        tex.set(img, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.remote_texture = Some(ctx.load_texture(
+                            "rustsec_remote_frame",
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        ));
                     }
                 }
 

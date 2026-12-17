@@ -2,8 +2,8 @@ use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 
-pub const CURRENT_VERSION_CODE: u32 = 9;
-pub const CURRENT_VERSION_NAME: &str = "0.2.9";
+pub const CURRENT_VERSION_CODE: u32 = 10;
+pub const CURRENT_VERSION_NAME: &str = "0.2.10";
 
 const VERSION_JSON_URL: &str =
     "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/version-win.json";
@@ -18,8 +18,8 @@ pub struct WinUpdateInfo {
     pub version_name: String,
     #[serde(rename = "exeUrl", default = "default_exe_url")]
     pub exe_url: String,
-    #[serde(default)]
-    pub notes: String,
+    #[serde(rename = "notes", default)]
+    pub _notes: String,
 }
 
 fn default_exe_url() -> String {

@@ -221,7 +221,7 @@ async fn run_android_client_loop(
 
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
     let mut ack_ticks = 0u32;
-    let mut last_sender_ts = 0u32;
+    let mut pending_echo_ts: Option<(u32, Instant)> = None;
     let mut frames_in_window = 0u32;
     let mut fps_window = Instant::now();
     let mut current_fps = 0.0f32;
@@ -250,9 +250,14 @@ async fn run_android_client_loop(
                 } else {
                     0
                 };
+                // Compensate for client ACK hold time & send 0 when idle so Host never sees fake RTT spikes!
+                let echoed_ts = match pending_echo_ts.take() {
+                    Some((ts, recv_at)) => ts.wrapping_add(recv_at.elapsed().as_micros() as u32),
+                    None => 0,
+                };
                 let ack = AckFeedback {
                     highest_seq: 0,
-                    echoed_send_ts_us: last_sender_ts,
+                    echoed_send_ts_us: echoed_ts,
                     receiver_ts_us: now_us_u32(),
                     loss_permille: loss_pm,
                     jitter_us: 0,
@@ -293,7 +298,7 @@ async fn run_android_client_loop(
                                     ),
                                 );
                             }
-                            last_sender_ts = sender_ts_us;
+                            pending_echo_ts = Some((sender_ts_us, Instant::now()));
                             frames_in_window += 1;
                             if fps_window.elapsed() >= Duration::from_millis(500) {
                                 current_fps = frames_in_window as f32 / fps_window.elapsed().as_secs_f32();

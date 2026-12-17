@@ -37,14 +37,23 @@ pub struct LiveHudStats {
     pub connected: bool,
     pub path_label: String,
     pub codec_label: String,
+    pub resolution_label: String,
     pub audio_active: bool,
     pub remote_addr: String,
     pub rtt_ms: f32,
+    pub min_rtt_ms: f32,
+    pub queuing_delay_ms: f32,
     pub capture_or_decode_ms: f32,
+    pub max_decode_ms: f32,
     pub bitrate_kbps: u32,
+    pub avg_frame_kb: f32,
     pub loss_percent: f32,
     pub fec_percent: f32,
     pub fps: f32,
+    pub rx_fps: f32,
+    pub frames_ok: u64,
+    pub frames_dropped: u64,
+    pub dec_queue_drops: u64,
     pub fec_recoveries: u64,
 }
 
@@ -54,14 +63,23 @@ impl Default for LiveHudStats {
             connected: false,
             path_label: "Disconnected".into(),
             codec_label: "-".into(),
+            resolution_label: "-".into(),
             audio_active: false,
             remote_addr: "-".into(),
             rtt_ms: 0.0,
+            min_rtt_ms: 0.0,
+            queuing_delay_ms: 0.0,
             capture_or_decode_ms: 0.0,
+            max_decode_ms: 0.0,
             bitrate_kbps: 0,
+            avg_frame_kb: 0.0,
             loss_percent: 0.0,
             fec_percent: 0.0,
             fps: 0.0,
+            rx_fps: 0.0,
+            frames_ok: 0,
+            frames_dropped: 0,
+            dec_queue_drops: 0,
             fec_recoveries: 0,
         }
     }
@@ -105,6 +123,74 @@ impl SharedStreamState {
         if self.status_log.len() > 80 {
             self.status_log.remove(0);
         }
+    }
+
+    /// Generates a structured, copy-pasteable Performance & Network Diagnostic Report
+    /// for pinpoint debugging of lag, visual noise, decoder GPU/CPU mode, and NAT traversal.
+    pub fn build_perf_report(&self, app_version: &str, mode: StreamMode) -> String {
+        let gpu_info = self
+            .gpu
+            .as_ref()
+            .map(|g| {
+                format!(
+                    "{} ({} MiB VRAM, NVENC v{}.{}, HEVC10={}, HEVC444={})",
+                    g.adapter_name,
+                    g.dedicated_vram_mb,
+                    g.nvenc_api_major,
+                    g.nvenc_api_minor,
+                    g.supports_hevc_10bit,
+                    g.supports_hevc_444
+                )
+            })
+            .unwrap_or_else(|| "Unknown GPU".into());
+        let h = &self.hud;
+        let role = if self.host_running && self.client_running {
+            "Host + Client"
+        } else if self.host_running {
+            "Host"
+        } else if self.client_running {
+            "Client"
+        } else {
+            "Idle"
+        };
+
+        let mut out = String::new();
+        out.push_str(&format!("=== RUSTSEC PERF REPORT (v{app_version}) ===\n"));
+        out.push_str(&format!("Role / Profile  : {role} | {mode:?}\n"));
+        out.push_str(&format!("GPU Adapter     : {gpu_info}\n"));
+        out.push_str(&format!(
+            "Network / NAT   : LAN={} | Public={:?} | NAT={:?}\n",
+            self.lan_ip.as_deref().unwrap_or("-"),
+            self.public_addr,
+            self.nat_type
+        ));
+        out.push_str(&format!(
+            "Active Link     : connected={} | path={} | remote={}\n",
+            h.connected, h.path_label, h.remote_addr
+        ));
+        out.push_str(&format!(
+            "Video Pipeline  : codec={} | res={} | bitrate={} kbps | avg_frame={:.1} KB\n",
+            h.codec_label, h.resolution_label, h.bitrate_kbps, h.avg_frame_kb
+        ));
+        out.push_str(&format!(
+            "Frame Timing    : dec/enc={:.2} ms (max {:.2} ms) | rx_fps={:.1} | out_fps={:.1}\n",
+            h.capture_or_decode_ms, h.max_decode_ms, h.rx_fps, h.fps
+        ));
+        out.push_str(&format!(
+            "Network Health  : rtt={:.1} ms (min {:.1} ms, queue {:.1} ms) | loss={:.2}% | fec={:.0}%\n",
+            h.rtt_ms, h.min_rtt_ms, h.queuing_delay_ms, h.loss_percent, h.fec_percent
+        ));
+        out.push_str(&format!(
+            "Packet Counters : frames_ok={} | net_dropped={} | dec_queue_drops={} | fec_recov={} | audio={}\n",
+            h.frames_ok, h.frames_dropped, h.dec_queue_drops, h.fec_recoveries, h.audio_active
+        ));
+        out.push_str("--- Recent Events ---\n");
+        let start = self.status_log.len().saturating_sub(25);
+        for line in &self.status_log[start..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
     }
 }
 
@@ -775,10 +861,16 @@ pub async fn run_host_service(
                         let mut st = shared.lock().unwrap();
                         st.hud.fps = fps;
                         st.hud.rtt_ms = tel.congestion.rtt_ms;
+                        st.hud.min_rtt_ms = tel.congestion.min_rtt_ms;
+                        st.hud.queuing_delay_ms = tel.congestion.queuing_delay_ms;
                         st.hud.bitrate_kbps = pkt.bitrate_kbps;
+                        st.hud.resolution_label = format!("{}x{}", pkt.width, pkt.height);
+                        st.hud.avg_frame_kb = pkt.data.len() as f32 / 1024.0;
                         st.hud.loss_percent = tel.congestion.loss_percent;
                         st.hud.fec_percent = tel.congestion.fec_ratio * 100.0;
                         st.hud.capture_or_decode_ms = pkt.encode_us as f32 / 1000.0;
+                        st.hud.frames_ok = tel.frames_ok;
+                        st.hud.frames_dropped = tel.frames_dropped;
                     }
                 }
             }
@@ -1082,6 +1174,7 @@ async fn run_client_loop(
                             frames_in_window = 0;
                             fps_window = Instant::now();
                         }
+                        let dec_ms = dec_us as f32 / 1000.0;
                         let mut st = shared_dec.lock().unwrap();
                         st.latest_frame = Some(DecodedRemoteFrame {
                             width: w,
@@ -1090,7 +1183,11 @@ async fn run_client_loop(
                             frame_id: frame.frame_id,
                         });
                         st.hud.fps = fps_val;
-                        st.hud.capture_or_decode_ms = dec_us as f32 / 1000.0;
+                        st.hud.resolution_label = format!("{w}x{h}");
+                        st.hud.capture_or_decode_ms = dec_ms;
+                        if dec_ms > st.hud.max_decode_ms {
+                            st.hud.max_decode_ms = dec_ms;
+                        }
                     }
                 }
             })?;
@@ -1118,7 +1215,12 @@ async fn run_client_loop(
     }
 
     let mut ack_interval = tokio::time::interval(Duration::from_millis(120));
-    let mut last_sender_ts = 0u32;
+    let mut ack_ticks = 0u32;
+    let mut pending_echo_ts: Option<(u32, Instant)> = None;
+    let mut rx_frames_in_window = 0u32;
+    let mut rx_bytes_in_window = 0u64;
+    let mut rx_window = Instant::now();
+    let mut dec_queue_drops = 0u64;
 
     loop {
         tokio::select! {
@@ -1136,11 +1238,17 @@ async fn run_client_loop(
                 }
             }
             _ = ack_interval.tick() => {
+                ack_ticks += 1;
                 let fps_x10 = current_fps_x10.load(Ordering::Relaxed) as u16;
-                let has_decoded = shared.lock().unwrap().latest_frame.is_some();
+                let has_decoded = shared.lock().unwrap().hud.resolution_label != "-";
+                // Compensate for client ACK hold time & emit 0 when idle so Host NEVER sees fake RTT spikes!
+                let echoed_ts = match pending_echo_ts.take() {
+                    Some((ts, recv_at)) => ts.wrapping_add(recv_at.elapsed().as_micros() as u32),
+                    None => 0,
+                };
                 let ack = AckFeedback {
                     highest_seq: 0,
-                    echoed_send_ts_us: last_sender_ts,
+                    echoed_send_ts_us: echoed_ts,
                     receiver_ts_us: now_us_u32(),
                     loss_permille: transport.estimated_loss_permille(),
                     jitter_us: 0,
@@ -1152,19 +1260,45 @@ async fn run_client_loop(
                 let mut st = shared.lock().unwrap();
                 st.hud.loss_percent = transport.estimated_loss_permille() as f32 / 10.0;
                 st.hud.fec_recoveries = tel.fec_recoveries;
+                st.hud.frames_ok = tel.frames_ok;
+                st.hud.frames_dropped = tel.frames_dropped;
+                st.hud.dec_queue_drops = dec_queue_drops;
+                if ack_ticks % 16 == 0 {
+                    transport.reset_loss_window();
+                }
             }
             res = transport.recv_event() => {
                 match res {
                     Ok(Some(ev)) => match ev {
                         ReceivedEvent::VideoFrame { frame, sender_ts_us, .. } => {
-                            last_sender_ts = sender_ts_us;
-                            let _ = dec_tx.try_send(IncomingEncodedFrame {
-                                frame_id: frame.frame_id,
-                                codec: frame.codec,
-                                width: frame.width,
-                                height: frame.height,
-                                data: frame.data,
-                            });
+                            pending_echo_ts = Some((sender_ts_us, Instant::now()));
+                            rx_frames_in_window += 1;
+                            rx_bytes_in_window += frame.data.len() as u64;
+                            if rx_window.elapsed() >= Duration::from_millis(500) {
+                                let dt = rx_window.elapsed().as_secs_f32();
+                                let rx_fps = rx_frames_in_window as f32 / dt;
+                                let avg_kb = (rx_bytes_in_window as f32 / rx_frames_in_window.max(1) as f32) / 1024.0;
+                                let rx_kbps = ((rx_bytes_in_window as f32 * 8.0) / dt / 1000.0) as u32;
+                                rx_frames_in_window = 0;
+                                rx_bytes_in_window = 0;
+                                rx_window = Instant::now();
+                                let mut st = shared.lock().unwrap();
+                                st.hud.rx_fps = rx_fps;
+                                st.hud.avg_frame_kb = avg_kb;
+                                st.hud.bitrate_kbps = rx_kbps;
+                            }
+                            if dec_tx
+                                .try_send(IncomingEncodedFrame {
+                                    frame_id: frame.frame_id,
+                                    codec: frame.codec,
+                                    width: frame.width,
+                                    height: frame.height,
+                                    data: frame.data,
+                                })
+                                .is_err()
+                            {
+                                dec_queue_drops += 1;
+                            }
                         }
                         ReceivedEvent::AudioData(audio_pkt) => {
                             let _ = aud_tx.try_send(audio_pkt);

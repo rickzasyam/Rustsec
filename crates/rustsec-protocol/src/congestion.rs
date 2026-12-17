@@ -95,7 +95,17 @@ impl CongestionController {
 
     /// Updates congestion state from receiver feedback and observed round-trip time.
     pub fn on_feedback(&mut self, now_us: u32, ack: &AckFeedback) -> CongestionSnapshot {
-        let rtt_us = now_us.wrapping_sub(ack.echoed_send_ts_us).max(200) as f32;
+        // Ignore idle ACKs where no new video frame arrived since the previous ACK!
+        // Previously, echoing a stale timestamp caused fake 1000ms+ RTT spikes that crushed bitrate to potato quality.
+        if ack.echoed_send_ts_us == 0 {
+            return self.snapshot();
+        }
+        let raw_rtt = now_us.wrapping_sub(ack.echoed_send_ts_us);
+        // Guard against clock wrap or stale idle timestamps (> 2.5s)
+        if raw_rtt > 2_500_000 {
+            return self.snapshot();
+        }
+        let rtt_us = raw_rtt.max(200) as f32;
         if !self.initialized {
             self.initialized = true;
             self.smoothed_rtt_us = rtt_us;
