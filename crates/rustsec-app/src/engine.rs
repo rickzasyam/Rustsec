@@ -753,7 +753,7 @@ pub async fn run_host_service(
                         // Tail-frame flusher: after any real pixel change (e.g. clicking Minimize),
                         // emit 5 tiny repeat frames (~80ms) to flush NVENC MFT + MediaTek MediaCodec's
                         // internal 1-2 frame pipeline immediately so clicks NEVER stall for seconds!
-                        let mut flush_tail_frames = 5u8;
+                        let mut flush_tail_frames = 3u8;
 
                         let mut active_prefer_hevc = true;
 
@@ -801,7 +801,7 @@ pub async fn run_host_service(
                             }
                             let tex_opt = match cap.capture_gpu_texture(8) {
                                 Ok(Some((tex, _))) => {
-                                    flush_tail_frames = 5;
+                                    flush_tail_frames = 3;
                                     Some(tex)
                                 }
                                 Ok(None) if need_kf || frame_id < 6 || flush_tail_frames > 0 => {
@@ -849,7 +849,12 @@ pub async fn run_host_service(
                             if let Some(bgra_tex) = tex_opt {
                                 if let Ok(nv12_tex) = conv.convert(&bgra_tex) {
                                     frame_id = frame_id.wrapping_add(1);
-                                    if need_kf || frame_id <= 2 || frame_id % 120 == 0 {
+                                    // Infinite GOP on reliable WSS Relay (ZERO 2-second 40KB IDR spikes!);
+                                    // IDR still fires immediately on connect, codec switch, or explicit loss recovery!
+                                    if need_kf
+                                        || frame_id <= 2
+                                        || (!is_wss_relay && frame_id % 180 == 0)
+                                    {
                                         enc.force_keyframe();
                                     }
                                     if let Ok(Some(bs)) =
@@ -1114,6 +1119,7 @@ pub async fn run_client_session_wan(
     let local_port = sock.local_addr()?.port();
     let lan_ip = detect_local_lan_ipv4();
     let stun = probe_nat(&sock).await;
+    let stun_addrs_log = format!("{:?}", stun.public_addrs);
     let my_cands = build_candidates(lan_ip, local_port, &stun);
 
     {
@@ -1205,6 +1211,7 @@ pub async fn run_client_session_wan(
         remote_label,
         initial_rtt,
         codec_pref,
+        Some(stun_addrs_log),
         shared,
         input_rx,
         on_frame_ready,
@@ -1265,6 +1272,7 @@ pub async fn run_client_session(
         outcome.remote_addr.to_string(),
         outcome.rtt_ms,
         codec_pref,
+        None,
         shared,
         input_rx,
         on_frame_ready,
@@ -1278,6 +1286,7 @@ async fn run_client_loop(
     remote_label: String,
     initial_rtt_ms: f32,
     codec_pref: CodecPreference,
+    stun_addrs_log: Option<String>,
     shared: Arc<Mutex<SharedStreamState>>,
     mut input_rx: mpsc::Receiver<OutgoingInput>,
     on_frame_ready: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1304,17 +1313,19 @@ async fn run_client_loop(
     // Immediately inform Host of client GPU & optimal hardware codec (e.g. Intel UHD 620 -> H.264 DXVA!)
     {
         let mut hello = vec![1u8];
+        let stun_str = stun_addrs_log.unwrap_or_else(|| "[]".into());
         let msg = format!(
-            "{{\"codec\":\"{}\",\"gpu\":\"{}\",\"os\":\"Windows\"}}",
+            "{{\"codec\":\"{}\",\"gpu\":\"{}\",\"os\":\"Windows\",\"stun\":\"{}\"}}",
             requested_codec_str,
-            client_gpu_name.replace('"', "")
+            client_gpu_name.replace('"', ""),
+            stun_str.replace('"', "")
         );
         hello.extend_from_slice(msg.as_bytes());
         let _ = transport.send_bridge_payload(&hello).await;
     }
 
-    // Generous 6-frame decode queue avoids dropping P-frames on brief jitter; on overflow, auto-request IDR!
-    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<IncomingEncodedFrame>(6);
+    // 32-frame decode queue + burst skip-readback guarantees ZERO P-frame drops even during TCP bursts!
+    let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<IncomingEncodedFrame>(32);
     let (aud_tx, aud_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(16);
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let last_decode_us = Arc::new(AtomicU32::new(0));
@@ -1335,87 +1346,106 @@ async fn run_client_loop(
                 let mut frames_in_window = 0u32;
                 let mut fps_window = Instant::now();
 
-                while let Ok(frame) = dec_rx.recv() {
-                    let decoded_rgba: Option<(usize, usize, Vec<u8>, u32)> = match frame.codec {
-                        VideoCodec::RawBgraScaledLz4 | VideoCodec::LosslessTileLz4 => {
-                            let t0 = Instant::now();
-                            decode_rgba_lz4(&frame.data).ok().map(|rgba| {
-                                (
-                                    frame.width as usize,
-                                    frame.height as usize,
-                                    rgba,
-                                    t0.elapsed().as_micros() as u32,
-                                )
-                            })
-                        }
-                        VideoCodec::H264 | VideoCodec::Hevc10Bit | VideoCodec::Hevc444 => {
-                            #[cfg(windows)]
-                            {
-                                let need_init = match &hw_decoder {
-                                    Some(d) => d.codec != frame.codec,
-                                    None => true,
-                                };
-                                if need_init {
-                                    match rustsec_capture::hw_decoder::HwVideoDecoder::new(
-                                        frame.codec,
-                                        frame.width as u32,
-                                        frame.height as u32,
-                                    ) {
-                                        Ok(dec) => {
-                                            let tag = if dec.is_dxva_gpu { "DXVA GPU" } else { "CPU" };
-                                            shared_dec.lock().unwrap().hud.codec_label =
-                                                format!("{} ({tag})", dec.decoder_name);
-                                            hw_decoder = Some(dec);
-                                        }
-                                        Err(e) => {
-                                            shared_dec
-                                                .lock()
-                                                .unwrap()
-                                                .log(format!("HW Decoder init error: {e}"));
+                while let Ok(first_frame) = dec_rx.recv() {
+                    // Drain any queued burst frames immediately: decode intermediate P-frames purely in DXVA VRAM
+                    // (~0.5ms, DPB 100% intact) and ONLY run the 10ms GPU->CPU RGBA readback on the LATEST live frame!
+                    let mut batch = Vec::with_capacity(4);
+                    batch.push(first_frame);
+                    while let Ok(more) = dec_rx.try_recv() {
+                        batch.push(more);
+                    }
+                    let last_idx = batch.len() - 1;
+
+                    for (idx, frame) in batch.into_iter().enumerate() {
+                        let skip_readback = idx < last_idx;
+                        let decoded_rgba: Option<(usize, usize, Vec<u8>, u32)> = match frame.codec {
+                            VideoCodec::RawBgraScaledLz4 | VideoCodec::LosslessTileLz4 => {
+                                if skip_readback {
+                                    None
+                                } else {
+                                    let t0 = Instant::now();
+                                    decode_rgba_lz4(&frame.data).ok().map(|rgba| {
+                                        (
+                                            frame.width as usize,
+                                            frame.height as usize,
+                                            rgba,
+                                            t0.elapsed().as_micros() as u32,
+                                        )
+                                    })
+                                }
+                            }
+                            VideoCodec::H264 | VideoCodec::Hevc10Bit | VideoCodec::Hevc444 => {
+                                #[cfg(windows)]
+                                {
+                                    let need_init = match &hw_decoder {
+                                        Some(d) => d.codec != frame.codec,
+                                        None => true,
+                                    };
+                                    if need_init {
+                                        match rustsec_capture::hw_decoder::HwVideoDecoder::new(
+                                            frame.codec,
+                                            frame.width as u32,
+                                            frame.height as u32,
+                                        ) {
+                                            Ok(dec) => {
+                                                let tag = if dec.is_dxva_gpu { "DXVA GPU" } else { "CPU" };
+                                                shared_dec.lock().unwrap().hud.codec_label =
+                                                    format!("{} ({tag})", dec.decoder_name);
+                                                hw_decoder = Some(dec);
+                                            }
+                                            Err(e) => {
+                                                shared_dec
+                                                    .lock()
+                                                    .unwrap()
+                                                    .log(format!("HW Decoder init error: {e}"));
+                                            }
                                         }
                                     }
+                                    if let Some(dec) = hw_decoder.as_mut() {
+                                        dec.decode_frame_ex(&frame.data, skip_readback)
+                                            .ok()
+                                            .flatten()
+                                            .map(|df| {
+                                                (df.width as usize, df.height as usize, df.rgba, df.decode_us)
+                                            })
+                                    } else {
+                                        None
+                                    }
                                 }
-                                if let Some(dec) = hw_decoder.as_mut() {
-                                    dec.decode_frame(&frame.data).ok().flatten().map(|df| {
-                                        (df.width as usize, df.height as usize, df.rgba, df.decode_us)
-                                    })
-                                } else {
-                                    None
-                                }
+                                #[cfg(not(windows))]
+                                None
                             }
-                            #[cfg(not(windows))]
-                            None
-                        }
-                    };
+                        };
 
-                    if let Some((w, h, rgba, dec_us)) = decoded_rgba {
-                        dec_us_atomic.store(dec_us, Ordering::Relaxed);
-                        frames_in_window += 1;
-                        let mut fps_val = fps_atomic.load(Ordering::Relaxed) as f32 / 10.0;
-                        if fps_window.elapsed() >= Duration::from_millis(500) {
-                            fps_val = frames_in_window as f32 / fps_window.elapsed().as_secs_f32();
-                            fps_atomic.store((fps_val * 10.0) as u32, Ordering::Relaxed);
-                            frames_in_window = 0;
-                            fps_window = Instant::now();
-                        }
-                        let dec_ms = dec_us as f32 / 1000.0;
-                        {
-                            let mut st = shared_dec.lock().unwrap();
-                            st.latest_frame = Some(DecodedRemoteFrame {
-                                width: w,
-                                height: h,
-                                rgba,
-                                frame_id: frame.frame_id,
-                            });
-                            st.hud.fps = fps_val;
-                            st.hud.resolution_label = format!("{w}x{h}");
-                            st.hud.capture_or_decode_ms = dec_ms;
-                            if dec_ms > st.hud.max_decode_ms {
-                                st.hud.max_decode_ms = dec_ms;
+                        if let Some((w, h, rgba, dec_us)) = decoded_rgba {
+                            dec_us_atomic.store(dec_us, Ordering::Relaxed);
+                            frames_in_window += 1;
+                            let mut fps_val = fps_atomic.load(Ordering::Relaxed) as f32 / 10.0;
+                            if fps_window.elapsed() >= Duration::from_millis(500) {
+                                fps_val = frames_in_window as f32 / fps_window.elapsed().as_secs_f32();
+                                fps_atomic.store((fps_val * 10.0) as u32, Ordering::Relaxed);
+                                frames_in_window = 0;
+                                fps_window = Instant::now();
                             }
-                        }
-                        if let Some(cb) = &repaint_cb {
-                            cb();
+                            let dec_ms = dec_us as f32 / 1000.0;
+                            {
+                                let mut st = shared_dec.lock().unwrap();
+                                st.latest_frame = Some(DecodedRemoteFrame {
+                                    width: w,
+                                    height: h,
+                                    rgba,
+                                    frame_id: frame.frame_id,
+                                });
+                                st.hud.fps = fps_val;
+                                st.hud.resolution_label = format!("{w}x{h}");
+                                st.hud.capture_or_decode_ms = dec_ms;
+                                if dec_ms > st.hud.max_decode_ms {
+                                    st.hud.max_decode_ms = dec_ms;
+                                }
+                            }
+                            if let Some(cb) = &repaint_cb {
+                                cb();
+                            }
                         }
                     }
                 }

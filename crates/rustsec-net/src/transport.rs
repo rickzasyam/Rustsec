@@ -106,7 +106,7 @@ impl RustsecTransport {
         session_id: u32,
         shared_secret: &str,
         role: PeerRole,
-        mode: StreamMode,
+        _mode: StreamMode,
     ) -> Self {
         Self {
             link: TransportLink::WssRelay(link),
@@ -115,7 +115,7 @@ impl RustsecTransport {
             session_id,
             role,
             cipher: SessionCipher::from_shared_secret(shared_secret, session_id, role),
-            congestion: CongestionController::new(mode),
+            congestion: CongestionController::new_wss_relay(),
             fec_collector: FecFrameCollector::default(),
             tx_seq: 1000,
             rx_packets: 0,
@@ -132,8 +132,7 @@ impl RustsecTransport {
     pub fn target_bitrate_kbps(&self) -> u32 {
         let kbps = self.congestion.snapshot().target_bitrate_kbps;
         if self.path_kind == PathKind::WssRelay {
-            // Smooth 6.5 Mbps cap over WSS Relay avoids Cloudflare TCP cwnd bufferbloat while keeping 1080p sharp!
-            kbps.min(6_500)
+            kbps.clamp(1_500, 5_500)
         } else {
             kbps
         }

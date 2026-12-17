@@ -410,6 +410,7 @@ impl GpuNv12ToRgba {
 
             self.context
                 .CopyResource(&self.rgba_staging, &self.rgba_gpu_tex);
+            self.context.Flush();
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(&self.rgba_staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
@@ -418,7 +419,10 @@ impl GpuNv12ToRgba {
             let h = self.height as usize;
             let row_bytes = w * 4;
             let pitch = mapped.RowPitch as usize;
-            let mut rgba = vec![0u8; row_bytes * h];
+            // Skip redundant 8.3 MB zero-fill before immediate memcpy overwrite!
+            let total_bytes = row_bytes * h;
+            let mut rgba: Vec<u8> = Vec::with_capacity(total_bytes);
+            rgba.set_len(total_bytes);
             let src_base = mapped.pData as *const u8;
 
             if pitch == row_bytes {

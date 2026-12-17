@@ -86,6 +86,30 @@ impl CongestionController {
         }
     }
 
+    /// Dedicated anti-bufferbloat profile for WSS TCP/TLS Relay tunnels (e.g. Cloudflare):
+    /// Allows bitrate to smoothly scale down to 1.5 Mbps whenever TCP queuing grows > 14 ms
+    /// so RTT stays pinned near baseline (~50ms) instead of spiking to 600ms!
+    pub fn new_wss_relay() -> Self {
+        let cfg = CongestionConfig {
+            min_bitrate_kbps: 1_500,
+            max_bitrate_kbps: 5_500,
+            initial_bitrate_kbps: 3_200,
+            target_fps: 60,
+            max_fec_ratio: 0.0,
+        };
+        Self {
+            target_bitrate_kbps: cfg.initial_bitrate_kbps as f32,
+            fec_ratio: 0.0,
+            cfg,
+            smoothed_rtt_us: 0.0,
+            min_rtt_us: f32::MAX,
+            jitter_us: 0.0,
+            loss_rate: 0.0,
+            initialized: false,
+            stable_ticks: 0,
+        }
+    }
+
     pub fn set_mode(&mut self, mode: StreamMode) {
         self.cfg = CongestionConfig::for_mode(mode);
         self.target_bitrate_kbps = self
@@ -145,8 +169,13 @@ impl CongestionController {
                 } else {
                     0.85
                 };
-                self.target_bitrate_kbps = (self.target_bitrate_kbps * cut_factor)
-                    .max(self.cfg.min_bitrate_kbps as f32);
+                // On WAN (min_rtt > 15ms), always allow dropping down to 1.5 Mbps even if user picked GameLan!
+                let effective_min = if self.min_rtt_us > 15_000.0 {
+                    self.cfg.min_bitrate_kbps.min(1_500) as f32
+                } else {
+                    self.cfg.min_bitrate_kbps as f32
+                };
+                self.target_bitrate_kbps = (self.target_bitrate_kbps * cut_factor).max(effective_min);
 
                 // Scale FEC dynamically above observed loss rate
                 let desired_fec = (self.loss_rate * 2.5 + 0.08).min(self.cfg.max_fec_ratio);

@@ -218,8 +218,9 @@ pub fn build_candidates(
             priority: if pub_addr.is_ipv6() { 900 } else { 700 },
         });
 
-        // For Symmetric NATs (office MikroTik / 4G), use a DENSE contiguous scan (+1..+160, -1..-8)
-        // around the latest STUN port so busy office NAT port increments still punch Direct UDP!
+        // For Symmetric NATs (office MikroTik / 4G):
+        // 1) Dense contiguous scan (+1..+160, -1..-8) around latest STUN port for sequential NATs
+        // 2) Pseudo-random ephemeral spray (128 ports) for birthday-paradox hits on hash/random NATs!
         if stun.nat_type == NatType::HardSymmetric && stun.public_addrs.len() >= 2 {
             let p0 = stun.public_addrs[0].port() as i32;
             let p1 = stun.public_addrs[1].port() as i32;

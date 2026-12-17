@@ -246,6 +246,7 @@ pub struct RustsecGuiApp {
     prev_ctrl: bool,
     prev_shift: bool,
     prev_alt: bool,
+    last_mouse_sent: (i32, i32, u8),
     input_forwarding_enabled: bool,
     audio_enabled: bool,
     update_state: Arc<Mutex<UpdateUiState>>,
@@ -356,6 +357,7 @@ impl RustsecGuiApp {
             prev_ctrl: false,
             prev_shift: false,
             prev_alt: false,
+            last_mouse_sent: (-1, -1, 0),
             input_forwarding_enabled: true,
             audio_enabled: true,
             update_state: Arc::new(Mutex::new(UpdateUiState::default())),
@@ -1946,13 +1948,17 @@ impl eframe::App for RustsecGuiApp {
                                     } else {
                                         0
                                     };
-                                    let _ = tx.try_send(OutgoingInput::Mouse(InputMouseEvent {
-                                        absolute: true,
-                                        x: nx,
-                                        y: ny,
-                                        buttons,
-                                        wheel_delta,
-                                    }));
+                                    let cur_mouse = (nx, ny, buttons);
+                                    if cur_mouse != self.last_mouse_sent || wheel_delta != 0 {
+                                        self.last_mouse_sent = cur_mouse;
+                                        let _ = tx.try_send(OutgoingInput::Mouse(InputMouseEvent {
+                                            absolute: true,
+                                            x: nx,
+                                            y: ny,
+                                            buttons,
+                                            wheel_delta,
+                                        }));
+                                    }
                                 }
 
                                 let (cur_ctrl, cur_shift, cur_alt) = ui.input(|i| {

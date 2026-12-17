@@ -39,6 +39,8 @@ pub struct HwVideoDecoder {
     pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
+    display_width: u32,
+    display_height: u32,
     stride: usize,
     provides_samples: bool,
     output_buf_size: u32,
@@ -202,9 +204,11 @@ impl HwVideoDecoder {
                     mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
                     mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
+                    let disp_w = (width & !1).max(2).min(w);
+                    let disp_h = (height & !1).max(2).min(h);
                     let gpu_nv12_conv = match (&d3d_device, &d3d_context) {
                         (Some(dev), Some(ctx)) if is_dxva_gpu => {
-                            GpuNv12ToRgba::new(dev, ctx, w, h).ok()
+                            GpuNv12ToRgba::new(dev, ctx, disp_w, disp_h).ok()
                         }
                         _ => None,
                     };
@@ -220,6 +224,8 @@ impl HwVideoDecoder {
                         codec,
                         width: w,
                         height: h,
+                        display_width: disp_w,
+                        display_height: disp_h,
                         stride,
                         provides_samples,
                         output_buf_size,
@@ -271,12 +277,22 @@ impl HwVideoDecoder {
 
     /// Feeds one Annex-B H.264/HEVC access unit and returns the decoded RGBA8 frame immediately.
     pub fn decode_frame(&mut self, annex_b_bytes: &[u8]) -> Result<Option<DecodedVideoFrame>> {
-        use windows::core::Interface;
-        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        self.decode_frame_ex(annex_b_bytes, false)
+    }
+
+    /// Low-latency burst-aware decode:
+    /// - Properly handles `MF_E_NOTACCEPTING` by draining ready output first (NEVER silently drops frames!).
+    /// - Drains ALL available output samples from the MFT and returns the freshest one.
+    /// - When `skip_readback == true` (a newer burst frame is already queued right behind this one),
+    ///   still decodes in DXVA GPU VRAM to keep the H.264/HEVC reference DPB 100% intact,
+    ///   while SKIPPING the expensive 12ms GPU->CPU RGBA readback (~0.5ms catch-up!).
+    pub fn decode_frame_ex(
+        &mut self,
+        annex_b_bytes: &[u8],
+        skip_readback: bool,
+    ) -> Result<Option<DecodedVideoFrame>> {
         use windows::Win32::Media::MediaFoundation::{
-            IMFDXGIBuffer, MFCreateMemoryBuffer, MFCreateSample, MFT_OUTPUT_DATA_BUFFER,
-            MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_TRANSFORM_NEED_MORE_INPUT,
-            MF_E_TRANSFORM_STREAM_CHANGE,
+            MFCreateMemoryBuffer, MFCreateSample, MF_E_NOTACCEPTING,
         };
 
         let start = Instant::now();
@@ -294,113 +310,167 @@ impl HwVideoDecoder {
             in_sample.AddBuffer(&in_buf)?;
             in_sample.SetSampleTime((self.frame_counter as i64) * 166_667)?;
 
-            self.mft.ProcessInput(0, &in_sample, 0)?;
+            let mut latest_sample: Option<windows::Win32::Media::MediaFoundation::IMFSample> = None;
 
-            for _ in 0..3 {
-                let provided = if self.provides_samples {
-                    None
-                } else {
-                    let s = MFCreateSample()?;
-                    let b = MFCreateMemoryBuffer(self.output_buf_size)?;
-                    s.AddBuffer(&b)?;
-                    Some(s)
-                };
+            match self.mft.ProcessInput(0, &in_sample, 0) {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                    // Drain ready output samples first so ProcessInput succeeds without dropping this frame!
+                    if let Some(s) = self.drain_available_outputs()? {
+                        latest_sample = Some(s);
+                    }
+                    self.mft.ProcessInput(0, &in_sample, 0)?;
+                }
+                Err(e) => return Err(e.into()),
+            }
 
-                let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
-                    dwStreamID: 0,
-                    pSample: std::mem::ManuallyDrop::new(provided),
-                    dwStatus: 0,
-                    pEvents: std::mem::ManuallyDrop::new(None),
-                }];
-                let mut status = 0u32;
+            if let Some(s) = self.drain_available_outputs()? {
+                latest_sample = Some(s);
+            }
 
-                let res = self.mft.ProcessOutput(0, &mut out_buf, &mut status);
-                let sample_opt = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
-                let _ev = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+            if skip_readback {
+                return Ok(None);
+            }
 
-                match res {
-                    Ok(()) => {
-                        if let Some(out_sample) = sample_opt {
-                            // Fast GPU DXVA path: check if decoder output is an IMFDXGIBuffer in GPU VRAM!
-                            if let Ok(first_buf) = out_sample.GetBufferByIndex(0) {
-                                if let Ok(dxgi_buf) = first_buf.cast::<IMFDXGIBuffer>() {
-                                    let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
-                                    if dxgi_buf
-                                        .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
-                                        .is_ok()
-                                        && !raw_tex.is_null()
-                                    {
-                                        let tex = ID3D11Texture2D::from_raw(raw_tex);
-                                        let slice = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
-                                        if let Some(conv) = &self.gpu_nv12_conv {
-                                            if let Ok(rgba) = conv.convert_to_rgba(&tex, slice) {
-                                                return Ok(Some(DecodedVideoFrame {
-                                                    width: self.width,
-                                                    height: self.height,
-                                                    rgba,
-                                                    decode_us: start.elapsed().as_micros() as u32,
-                                                }));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+            let Some(out_sample) = latest_sample else {
+                return Ok(None);
+            };
 
-                            // Fallback CPU contiguous buffer path
-                            let contig = out_sample.ConvertToContiguousBuffer()?;
-                            let mut data_ptr = std::ptr::null_mut();
-                            let mut cur_len = 0u32;
-                            contig.Lock(&mut data_ptr, None, Some(&mut cur_len))?;
-                            let nv12 = if !data_ptr.is_null() && cur_len > 0 {
-                                std::slice::from_raw_parts(data_ptr, cur_len as usize)
-                            } else {
-                                &[]
-                            };
-                            let rgba = nv12_to_rgba(
-                                nv12,
-                                self.width as usize,
-                                self.height as usize,
-                                self.stride,
-                            );
-                            contig.Unlock()?;
+            self.readback_sample(&out_sample, start)
+        }
+    }
 
+    unsafe fn drain_available_outputs(
+        &mut self,
+    ) -> Result<Option<windows::Win32::Media::MediaFoundation::IMFSample>> {
+        use windows::Win32::Media::MediaFoundation::{
+            MFCreateMemoryBuffer, MFCreateSample, MFT_OUTPUT_DATA_BUFFER,
+            MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_TRANSFORM_NEED_MORE_INPUT,
+            MF_E_TRANSFORM_STREAM_CHANGE,
+        };
+
+        let mut latest = None;
+        for _ in 0..8 {
+            let provided = if self.provides_samples {
+                None
+            } else {
+                let s = MFCreateSample()?;
+                let b = MFCreateMemoryBuffer(self.output_buf_size)?;
+                s.AddBuffer(&b)?;
+                Some(s)
+            };
+
+            let mut out_buf = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: std::mem::ManuallyDrop::new(provided),
+                dwStatus: 0,
+                pEvents: std::mem::ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+
+            let res = self.mft.ProcessOutput(0, &mut out_buf, &mut status);
+            let sample_opt = std::mem::ManuallyDrop::take(&mut out_buf[0].pSample);
+            let _ev = std::mem::ManuallyDrop::take(&mut out_buf[0].pEvents);
+
+            match res {
+                Ok(()) => {
+                    if sample_opt.is_some() {
+                        latest = sample_opt;
+                    }
+                }
+                Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let (w, h, stride) =
+                        Self::select_nv12_output_type(&self.mft, self.width, self.height)?;
+                    self.width = w;
+                    self.height = h;
+                    self.display_width = self.display_width.min(w);
+                    self.display_height = self.display_height.min(h);
+                    self.stride = stride;
+                    let out_info = self.mft.GetOutputStreamInfo(0)?;
+                    self.provides_samples = self.is_dxva_gpu
+                        || (out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
+                    self.output_buf_size = out_info
+                        .cbSize
+                        .max(((stride * (h as usize) * 3) / 2) as u32);
+                    if self.is_dxva_gpu {
+                        if let (Some(dev), Some(ctx)) = (&self.d3d_device, &self.d3d_context) {
+                            self.gpu_nv12_conv = GpuNv12ToRgba::new(
+                                dev,
+                                ctx,
+                                self.display_width,
+                                self.display_height,
+                            )
+                            .ok();
+                        }
+                    }
+                    continue;
+                }
+                Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(latest)
+    }
+
+    unsafe fn readback_sample(
+        &self,
+        out_sample: &windows::Win32::Media::MediaFoundation::IMFSample,
+        start: Instant,
+    ) -> Result<Option<DecodedVideoFrame>> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+        use windows::Win32::Media::MediaFoundation::IMFDXGIBuffer;
+
+        // Fast GPU DXVA path: IMFDXGIBuffer in GPU VRAM -> cropped GpuNv12ToRgba (1920x1080 exact!)
+        if let Ok(first_buf) = out_sample.GetBufferByIndex(0) {
+            if let Ok(dxgi_buf) = first_buf.cast::<IMFDXGIBuffer>() {
+                let mut raw_tex: *mut std::ffi::c_void = std::ptr::null_mut();
+                if dxgi_buf
+                    .GetResource(&ID3D11Texture2D::IID, &mut raw_tex)
+                    .is_ok()
+                    && !raw_tex.is_null()
+                {
+                    let tex = ID3D11Texture2D::from_raw(raw_tex);
+                    let slice = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
+                    if let Some(conv) = &self.gpu_nv12_conv {
+                        if let Ok(rgba) = conv.convert_to_rgba(&tex, slice) {
                             return Ok(Some(DecodedVideoFrame {
-                                width: self.width,
-                                height: self.height,
+                                width: self.display_width,
+                                height: self.display_height,
                                 rgba,
                                 decode_us: start.elapsed().as_micros() as u32,
                             }));
                         }
-                        return Ok(None);
                     }
-                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                        let (w, h, stride) =
-                            Self::select_nv12_output_type(&self.mft, self.width, self.height)?;
-                        self.width = w;
-                        self.height = h;
-                        self.stride = stride;
-                        let out_info = self.mft.GetOutputStreamInfo(0)?;
-                        self.provides_samples = self.is_dxva_gpu
-                            || (out_info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32))
-                                != 0;
-                        self.output_buf_size = out_info
-                            .cbSize
-                            .max(((stride * (h as usize) * 3) / 2) as u32);
-                        if self.is_dxva_gpu {
-                            if let (Some(dev), Some(ctx)) = (&self.d3d_device, &self.d3d_context) {
-                                self.gpu_nv12_conv = GpuNv12ToRgba::new(dev, ctx, w, h).ok();
-                            }
-                        }
-                        continue;
-                    }
-                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                        return Ok(None);
-                    }
-                    Err(err) => return Err(err.into()),
                 }
             }
         }
 
-        Ok(None)
+        // Fallback CPU contiguous buffer path
+        let contig = out_sample.ConvertToContiguousBuffer()?;
+        let mut data_ptr = std::ptr::null_mut();
+        let mut cur_len = 0u32;
+        contig.Lock(&mut data_ptr, None, Some(&mut cur_len))?;
+        let nv12 = if !data_ptr.is_null() && cur_len > 0 {
+            std::slice::from_raw_parts(data_ptr, cur_len as usize)
+        } else {
+            &[]
+        };
+        let rgba = nv12_to_rgba(
+            nv12,
+            self.display_width as usize,
+            self.display_height as usize,
+            self.stride,
+        );
+        contig.Unlock()?;
+
+        Ok(Some(DecodedVideoFrame {
+            width: self.display_width,
+            height: self.display_height,
+            rgba,
+            decode_us: start.elapsed().as_micros() as u32,
+        }))
     }
 }
