@@ -1,188 +1,100 @@
-//! Native Win32 Host Display Resolution Switcher (`ChangeDisplaySettingsExW`, Parsec-style!).
-//! - Temporarily switches the Host Windows display to match the Client's native resolution
-//!   (e.g., 2560x1440 -> 1920x1080) using `CDS_FULLSCREEN` (never corrupts Windows Registry!).
-//! - Automatically restores the exact original Host resolution & refresh rate on disconnect or Drop.
-//! - Provides `primary_screen_resolution()` for clients to report their native monitor size.
+//! Gives a monitor another size for as long as somebody watches it.
 
-#[cfg(windows)]
-pub fn primary_screen_resolution() -> (u32, u32) {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
-    unsafe {
-        let w = GetSystemMetrics(SM_CXSCREEN).max(640) as u32;
-        let h = GetSystemMetrics(SM_CYSCREEN).max(480) as u32;
-        (w, h)
-    }
+use std::mem::size_of;
+use windows::core::PCWSTR;
+use windows::Win32::Graphics::Gdi::*;
+
+/// Puts the monitor back the way it was when it is dropped.
+#[derive(Default)]
+pub struct Resized {
+    asked: Option<([u16; 32], Option<(u16, u16)>)>,
+    changed: Option<[u16; 32]>,
 }
 
-#[cfg(not(windows))]
-pub fn primary_screen_resolution() -> (u32, u32) {
-    (1920, 1080)
+/// The largest size that fits in `within`, and there the fastest.
+fn best(modes: impl Iterator<Item = DEVMODEW>, within: (u16, u16)) -> Option<DEVMODEW> {
+    modes
+        .filter(|m| m.dmBitsPerPel == 32 && m.dmPelsWidth <= within.0.into() && m.dmPelsHeight <= within.1.into())
+        .max_by_key(|m| (m.dmPelsWidth * m.dmPelsHeight, m.dmDisplayFrequency))
 }
 
-/// Safety-net call on app startup: restores default registry display mode in case a prior session crashed.
-#[cfg(windows)]
-pub fn restore_default_display_mode() {
-    use windows::core::PCWSTR;
-    use windows::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, CDS_TYPE};
-    unsafe {
-        let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None);
-    }
+fn mode(monitor: PCWSTR, which: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let found = unsafe { EnumDisplaySettingsW(monitor, which, &mut mode) }.as_bool();
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    found.then_some(mode)
 }
 
-#[cfg(not(windows))]
-pub fn restore_default_display_mode() {}
-
-#[derive(Debug)]
-pub struct HostDisplayManager {
-    switched: bool,
-    current_req: (u32, u32),
+fn modes(monitor: PCWSTR) -> impl Iterator<Item = DEVMODEW> {
+    (0..).map_while(move |i| mode(monitor, ENUM_DISPLAY_SETTINGS_MODE(i)))
 }
 
-impl Default for HostDisplayManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HostDisplayManager {
-    pub fn new() -> Self {
-        Self {
-            switched: false,
-            current_req: (0, 0),
-        }
-    }
-
-    /// Switches the primary Windows display natively to `(req_w, req_h)` if supported by the monitor/GPU.
-    /// Passing `(0, 0)` restores the Host's original native resolution (e.g. `2560x1440`).
-    /// Returns `(mode_changed, matched_natively)`:
-    /// - `matched_natively == true`: Windows display itself is now at `(req_w, req_h)` (1:1 pixel-perfect!).
-    /// - `matched_natively == false`: exotic aspect ratio (e.g. 2400x1080 20:9 on a 16:9 monitor) —
-    ///   caller should apply clean GPU VRAM scaling instead.
-    #[cfg(windows)]
-    pub fn apply_resolution(&mut self, req_w: u32, req_h: u32) -> (bool, bool) {
-        use windows::core::PCWSTR;
-        use windows::Win32::Graphics::Gdi::{
-            ChangeDisplaySettingsExW, EnumDisplaySettingsExW, CDS_FULLSCREEN, DEVMODEW,
-            DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
-            ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE,
-        };
-
-        if req_w == 0 || req_h == 0 {
-            let changed = self.restore();
-            self.current_req = (0, 0);
-            return (changed, true);
-        }
-
-        if self.current_req == (req_w, req_h) && self.switched {
-            return (false, true);
-        }
-
-        unsafe {
-            let mut cur = DEVMODEW {
-                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            if !EnumDisplaySettingsExW(
-                PCWSTR::null(),
-                ENUM_CURRENT_SETTINGS,
-                &mut cur,
-                ENUM_DISPLAY_SETTINGS_FLAGS(0),
-            )
-            .as_bool()
-            {
-                return (false, false);
-            }
-
-            if cur.dmPelsWidth == req_w && cur.dmPelsHeight == req_h {
-                self.current_req = (req_w, req_h);
-                return (false, true);
-            }
-
-            // Find the best matching native mode with highest refresh rate (32-bit color)
-            let mut best: Option<DEVMODEW> = None;
-            let mut idx = 0u32;
-            loop {
-                let mut dm = DEVMODEW {
-                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-                    ..Default::default()
-                };
-                if !EnumDisplaySettingsExW(
-                    PCWSTR::null(),
-                    ENUM_DISPLAY_SETTINGS_MODE(idx),
-                    &mut dm,
-                    ENUM_DISPLAY_SETTINGS_FLAGS(0),
-                )
-                .as_bool()
-                {
-                    break;
-                }
-                idx += 1;
-                if dm.dmPelsWidth == req_w && dm.dmPelsHeight == req_h && dm.dmBitsPerPel == 32 {
-                    let take = match &best {
-                        None => true,
-                        Some(b) => dm.dmDisplayFrequency > b.dmDisplayFrequency,
-                    };
-                    if take {
-                        best = Some(dm);
-                    }
-                }
-            }
-
-            let Some(mut mode) = best else {
-                // Exotic aspect ratio not exposed natively by this monitor (e.g. 2400x1080 20:9) -> GPU scale
-                let restored = self.restore();
-                self.current_req = (req_w, req_h);
-                return (restored, false);
-            };
-
-            mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
-            let res = ChangeDisplaySettingsExW(
-                PCWSTR::null(),
-                Some(&mode),
-                None,
-                CDS_FULLSCREEN,
-                None,
-            );
-            if res == DISP_CHANGE_SUCCESSFUL {
-                self.switched = true;
-                self.current_req = (req_w, req_h);
-                (true, true)
-            } else {
-                (false, false)
-            }
-        }
-    }
-
-    #[cfg(not(windows))]
-    pub fn apply_resolution(&mut self, _req_w: u32, _req_h: u32) -> (bool, bool) {
-        (false, false)
-    }
-
-    /// Restores the Host display's exact original Windows resolution & refresh rate.
-    #[cfg(windows)]
-    pub fn restore(&mut self) -> bool {
-        use windows::core::PCWSTR;
-        use windows::Win32::Graphics::Gdi::{ChangeDisplaySettingsExW, CDS_TYPE};
-
-        if !self.switched {
+impl Resized {
+    /// Gives the monitor of this name the best size for a viewer's screen; `None` puts it back.
+    /// Asks for it only once, because a game may want another size. Returns whether anything changed.
+    pub fn resize(&mut self, monitor: [u16; 32], within: Option<(u16, u16)>) -> bool {
+        if self.asked.replace((monitor, within)) == Some((monitor, within)) {
             return false;
         }
-        unsafe {
-            let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None);
+        let moved = self.changed.is_some_and(|m| m != monitor) && self.restore();
+        let name = PCWSTR(monitor.as_ptr());
+        let Some(wanted) = within.and_then(|within| best(modes(name), within)) else { return self.restore() || moved };
+        if mode(name, ENUM_CURRENT_SETTINGS).is_some_and(|m| (m.dmPelsWidth, m.dmPelsHeight) == (wanted.dmPelsWidth, wanted.dmPelsHeight)) {
+            return moved;
         }
-        self.switched = false;
-        self.current_req = (0, 0);
-        true
+        // CDS_FULLSCREEN: for now only, Windows keeps the user's own choice.
+        let done = unsafe { ChangeDisplaySettingsExW(name, Some(&wanted), None, CDS_FULLSCREEN, None) } == DISP_CHANGE_SUCCESSFUL;
+        if done {
+            self.changed = Some(monitor);
+        }
+        done || moved
     }
 
-    #[cfg(not(windows))]
-    pub fn restore(&mut self) -> bool {
-        false
+    fn restore(&mut self) -> bool {
+        let Some(monitor) = self.changed.take() else { return false };
+        unsafe { ChangeDisplaySettingsExW(PCWSTR(monitor.as_ptr()), None, None, CDS_TYPE(0), None) };
+        true
     }
 }
 
-impl Drop for HostDisplayManager {
+impl Drop for Resized {
     fn drop(&mut self) {
-        let _ = self.restore();
+        self.restore();
+    }
+}
+
+/// Puts back what a crashed session left behind.
+pub fn restore_all() {
+    unsafe { ChangeDisplaySettingsExW(None, None, None, CDS_TYPE(0), None) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(w: u32, h: u32, hz: u32, bits: u32) -> DEVMODEW {
+        DEVMODEW { dmPelsWidth: w, dmPelsHeight: h, dmDisplayFrequency: hz, dmBitsPerPel: bits, ..Default::default() }
+    }
+
+    #[test]
+    fn the_pc_takes_the_size_that_the_viewer_can_show_pixel_by_pixel() {
+        let monitor = [mode(1280, 720, 60, 32), mode(1920, 1080, 60, 32), mode(1920, 1080, 164, 32), mode(1920, 1080, 240, 16), mode(1600, 1200, 60, 32), mode(2560, 1440, 164, 32)];
+        let pick = |within| best(monitor.into_iter(), within).map(|m| (m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency));
+        assert_eq!(pick((1920, 1080)), Some((1920, 1080, 164)));
+        assert_eq!(pick((1920, 1200)), Some((1920, 1080, 164)), "a laptop with a taller screen");
+        assert_eq!(pick((2400, 1080)), Some((1920, 1080, 164)), "a phone");
+        assert_eq!(pick((3840, 2160)), Some((2560, 1440, 164)));
+        assert_eq!(pick((800, 600)), None);
+    }
+
+    #[test]
+    fn this_monitor_can_do_what_is_picked() {
+        let main = PCWSTR::null();
+        for laptop in [(1366, 768), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1440), (2880, 1800)] {
+            let Some(picked) = best(modes(main), laptop) else { return };
+            println!("{laptop:?} gets {}x{} at {} Hz", picked.dmPelsWidth, picked.dmPelsHeight, picked.dmDisplayFrequency);
+            // Only asks, the monitor stays as it is.
+            assert_eq!(unsafe { ChangeDisplaySettingsExW(main, Some(&picked), None, CDS_TEST, None) }, DISP_CHANGE_SUCCESSFUL);
+        }
     }
 }

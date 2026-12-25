@@ -1,272 +1,262 @@
-use crate::vigem::ActiveVirtualGamepad;
-use rustsec_protocol::packet::{InputGamepadEvent, InputKeyEvent, InputMouseEvent};
+//! Plays the viewer's mouse, keys and gamepad on this PC.
 
-/// Tracks previous button state so SendInput only emits exact edge transitions (down/up),
-/// and drives a live Virtual Xbox 360 controller via ViGEmBus when available.
-pub struct WindowsInputInjector {
-    prev_mouse_buttons: u8,
-    pub last_gamepad: InputGamepadEvent,
-    pub vigem_available: bool,
-    pub virtual_gamepad: ActiveVirtualGamepad,
+use crate::vigem::VirtualPad;
+use anyhow::Result;
+use rustsec_protocol::wire::{InputGamepadEvent, InputKeyEvent, Move};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+};
+
+/// Carries out one piece of input.
+pub type Play = Box<dyn FnMut(INPUT) + Send>;
+
+/// Everything still held down is let go when this is dropped, so a lost connection leaves no
+/// stuck key behind.
+pub struct Injector {
+    play: Play,
+    screen: RECT,
+    /// The last place the viewer pointed at.
+    at: Option<(i32, i32)>,
+    keys: Vec<InputKeyEvent>,
+    buttons: Vec<u8>,
+    /// The outer one is empty until the viewer uses a gamepad, the inner one if this PC cannot have any.
+    gamepad: Option<Option<VirtualPad>>,
 }
 
-impl Default for WindowsInputInjector {
+impl Default for Injector {
     fn default() -> Self {
-        Self::new()
+        Self::new(Box::new(|input| unsafe {
+            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }))
     }
 }
 
-impl WindowsInputInjector {
-    pub fn new() -> Self {
-        let virtual_gamepad = ActiveVirtualGamepad::connect_or_fallback();
-        let vigem_available = virtual_gamepad.active || check_vigem_installed();
-        Self {
-            prev_mouse_buttons: 0,
-            last_gamepad: InputGamepadEvent::default(),
-            vigem_available,
-            virtual_gamepad,
-        }
+impl Injector {
+    pub fn new(play: Play) -> Self {
+        Self { play, screen: RECT::default(), at: None, keys: vec![], buttons: vec![], gamepad: None }
     }
 
-    #[cfg(windows)]
-    pub fn inject_mouse(&mut self, ev: &InputMouseEvent) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-            MOUSE_EVENT_FLAGS,
-        };
-
-        let mut inputs = Vec::with_capacity(2);
-
-        // 1. Move cursor first (exact 1:1 with Primary Monitor 0 captured by DxgiCapturer::new(0))
-        if ev.absolute || ev.x != 0 || ev.y != 0 {
-            let mut move_flags = MOUSEEVENTF_MOVE;
-            if ev.absolute {
-                move_flags |= MOUSEEVENTF_ABSOLUTE;
-            }
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: ev.x,
-                        dy: ev.y,
-                        mouseData: 0,
-                        dwFlags: move_flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
-
-        // 2. Emit button transitions & wheel in a separate INPUT struct (much more reliable on Win11 Explorer/Terminal!)
-        let mut btn_flags = MOUSE_EVENT_FLAGS(0);
-        let diff = self.prev_mouse_buttons ^ ev.buttons;
-        if (diff & 0x01) != 0 {
-            btn_flags |= if (ev.buttons & 0x01) != 0 {
-                MOUSEEVENTF_LEFTDOWN
-            } else {
-                MOUSEEVENTF_LEFTUP
-            };
-        }
-        if (diff & 0x02) != 0 {
-            btn_flags |= if (ev.buttons & 0x02) != 0 {
-                MOUSEEVENTF_RIGHTDOWN
-            } else {
-                MOUSEEVENTF_RIGHTUP
-            };
-        }
-        if (diff & 0x04) != 0 {
-            btn_flags |= if (ev.buttons & 0x04) != 0 {
-                MOUSEEVENTF_MIDDLEDOWN
-            } else {
-                MOUSEEVENTF_MIDDLEUP
-            };
-        }
-
-        let mut mouse_data = 0u32;
-        if ev.wheel_delta != 0 {
-            btn_flags |= MOUSEEVENTF_WHEEL;
-            mouse_data = (ev.wheel_delta as i32) as u32;
-        }
-
-        self.prev_mouse_buttons = ev.buttons;
-
-        if btn_flags.0 != 0 {
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: mouse_data,
-                        dwFlags: btn_flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
-
-        if !inputs.is_empty() {
-            unsafe {
-                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-            }
-        }
+    /// The shared screen's place on the desktop.
+    pub fn set_screen(&mut self, screen: RECT) {
+        self.screen = screen;
     }
 
-    #[cfg(not(windows))]
-    pub fn inject_mouse(&mut self, _ev: &InputMouseEvent) {}
-
-    #[cfg(windows)]
-    pub fn inject_key(&mut self, ev: &InputKeyEvent) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-            KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
-        };
-
-        let mut flags = windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(0);
-        if ev.scan_code != 0 {
-            flags |= KEYEVENTF_SCANCODE;
-        }
-        if !ev.pressed {
-            flags |= KEYEVENTF_KEYUP;
-        }
-        if ev.extended {
-            flags |= KEYEVENTF_EXTENDEDKEY;
-        }
-
-        let input = INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: if ev.scan_code != 0 {
-                        VIRTUAL_KEY(0)
-                    } else {
-                        VIRTUAL_KEY(ev.vk_code)
-                    },
-                    wScan: ev.scan_code,
-                    dwFlags: flags,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        };
-
-        unsafe {
-            let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-        }
+    fn mouse(&mut self, flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) {
+        let mi = MOUSEINPUT { dx, dy, mouseData: data as u32, dwFlags: flags, ..Default::default() };
+        (self.play)(INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } });
     }
 
-    #[cfg(not(windows))]
-    pub fn inject_key(&mut self, _ev: &InputKeyEvent) {}
-
-    /// Updates virtual controller state (drives live ViGEmBus Xbox 360 controller for EasySMX M15!).
-    pub fn inject_gamepad(&mut self, ev: &InputGamepadEvent) {
-        self.last_gamepad = *ev;
-        self.virtual_gamepad.update(ev);
-    }
-
-    pub fn current_rumble(&self) -> (u8, u8) {
-        self.virtual_gamepad.current_rumble()
-    }
-}
-
-#[cfg(windows)]
-pub fn check_vigem_installed() -> bool {
-    // Check if ViGEmClient.dll or ViGEmBus service driver is installed
-    std::path::Path::new(r"C:\Windows\System32\drivers\ViGEmBus.sys").exists()
-        || unsafe { libloading::Library::new("ViGEmClient.dll").is_ok() }
-}
-
-#[cfg(not(windows))]
-pub fn check_vigem_installed() -> bool {
-    false
-}
-
-/// Restores all Windows system cursors to the user's configured cursor scheme.
-#[cfg(windows)]
-pub fn restore_system_cursors() {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_SETCURSORS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    };
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_SETCURSORS,
-            0,
-            None,
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-    }
-}
-
-#[cfg(not(windows))]
-pub fn restore_system_cursors() {}
-
-/// RAII guard that hides the Host PC's Windows system cursor ONLY while a remote client is actively connected
-/// so dragging windows/tabs NEVER shows a duplicate host cursor behind the client's instant 0ms cursor!
-/// Automatically restores all standard Windows cursors on Drop (disconnect, timeout, or stop).
-pub struct HostCursorHider {
-    active: bool,
-}
-
-impl HostCursorHider {
-    #[cfg(windows)]
-    pub fn hide() -> Self {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateCursor, SetSystemCursor, SYSTEM_CURSOR_ID,
-        };
-        // All-1 AND mask + All-0 XOR mask = 100% transparent 32x32 cursor
-        let and_mask = [0xFFu8; 128];
-        let xor_mask = [0x00u8; 128];
-        const CURSOR_IDS: &[u32] = &[
-            32512, // OCR_NORMAL
-            32513, // OCR_IBEAM
-            32514, // OCR_WAIT
-            32515, // OCR_CROSS
-            32516, // OCR_UP
-            32642, // OCR_SIZENWSE
-            32643, // OCR_SIZENESW
-            32644, // OCR_SIZEWE
-            32645, // OCR_SIZENS
-            32646, // OCR_SIZEALL
-            32648, // OCR_NO
-            32649, // OCR_HAND
-            32650, // OCR_APPSTARTING
-        ];
-
-        let mut any_ok = false;
-        unsafe {
-            for &id in CURSOR_IDS {
-                if let Ok(hcur) = CreateCursor(
-                    None,
+    pub fn mouse_move(&mut self, to: Move) {
+        match to {
+            Move::By(x, y) => self.mouse(MOUSEEVENTF_MOVE, x, y, 0),
+            Move::To(x, y) => {
+                let (x, y) = self.pixel(x, y);
+                self.at = Some((x, y));
+                let [left, top, width, height] =
+                    [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| unsafe { GetSystemMetrics(m) });
+                self.mouse(
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    to_desktop_units(x - left, width),
+                    to_desktop_units(y - top, height),
                     0,
-                    0,
-                    32,
-                    32,
-                    and_mask.as_ptr() as *const _,
-                    xor_mask.as_ptr() as *const _,
-                ) {
-                    if SetSystemCursor(hcur, SYSTEM_CURSOR_ID(id)).is_ok() {
-                        any_ok = true;
-                    }
-                }
+                );
             }
         }
-        Self { active: any_ok }
     }
 
-    #[cfg(not(windows))]
-    pub fn hide() -> Self {
-        Self { active: false }
+    /// Moves by the way from the last position to this one. A game that has hidden the pointer
+    /// would take a jump to a position for a wild turn of the head.
+    pub fn push(&mut self, x: u16, y: u16) {
+        let to = self.pixel(x, y);
+        let from = self.at.replace(to).unwrap_or(to);
+        if from != to {
+            self.mouse(MOUSEEVENTF_MOVE, to.0 - from.0, to.1 - from.1, 0);
+        }
+    }
+
+    /// Where a pixel of the desktop lies on the shared screen; the way back from [`Move::To`].
+    pub fn at(&self, pixel: (i32, i32)) -> (u16, u16) {
+        let along = |p: i32, from: i32, to: i32| {
+            let size = i64::from(to - from).max(1);
+            ((i64::from(p - from).clamp(0, size - 1) * 65536 + 32768) / size) as u16
+        };
+        (along(pixel.0, self.screen.left, self.screen.right), along(pixel.1, self.screen.top, self.screen.bottom))
+    }
+
+    fn pixel(&self, x: u16, y: u16) -> (i32, i32) {
+        let along = |at: u16, from: i32, to: i32| from + (i64::from(at) * i64::from(to - from) / 65536) as i32;
+        (along(x, self.screen.left, self.screen.right), along(y, self.screen.top, self.screen.bottom))
+    }
+
+    pub fn button(&mut self, button: u8, down: bool) {
+        let (press, release, data) = match button {
+            0 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+            1 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+            2 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+            3 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1),
+            4 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2),
+            _ => return,
+        };
+        self.buttons.retain(|b| *b != button);
+        if down {
+            self.buttons.push(button);
+        }
+        self.mouse(if down { press } else { release }, 0, 0, data.into());
+    }
+
+    /// 120 is one notch.
+    pub fn wheel(&mut self, x: i16, y: i16) {
+        if x != 0 {
+            self.mouse(MOUSEEVENTF_HWHEEL, 0, 0, x.into());
+        }
+        if y != 0 {
+            self.mouse(MOUSEEVENTF_WHEEL, 0, 0, y.into());
+        }
+    }
+
+    pub fn key(&mut self, key: InputKeyEvent) {
+        self.keys.retain(|k| (k.scan_code, k.vk_code, k.extended) != (key.scan_code, key.vk_code, key.extended));
+        if key.pressed {
+            self.keys.push(key);
+        }
+        let mut flags = KEYBD_EVENT_FLAGS(0);
+        for (on, flag) in [
+            (key.scan_code != 0, KEYEVENTF_SCANCODE),
+            (!key.pressed, KEYEVENTF_KEYUP),
+            (key.extended, KEYEVENTF_EXTENDEDKEY),
+        ] {
+            if on {
+                flags |= flag;
+            }
+        }
+        // Games read the physical key (scan code); phones only know the key's meaning.
+        let vk = if key.scan_code != 0 { 0 } else { key.vk_code };
+        let ki = KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: key.scan_code, dwFlags: flags, ..Default::default() };
+        (self.play)(INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } });
+    }
+
+    /// Lets go of everything that is held down.
+    pub fn release(&mut self) {
+        for key in std::mem::take(&mut self.keys) {
+            self.key(InputKeyEvent { pressed: false, ..key });
+        }
+        for button in std::mem::take(&mut self.buttons) {
+            self.button(button, false);
+        }
+        self.gamepad.iter().flatten().for_each(|pad| pad.update(&InputGamepadEvent::default()));
+    }
+
+    /// The virtual gamepad is plugged in when the viewer first uses one. Only that time it can fail.
+    pub fn gamepad(&mut self, state: &InputGamepadEvent) -> Result<()> {
+        if self.gamepad.is_none() {
+            self.gamepad = Some(None);
+            self.gamepad = Some(Some(VirtualPad::plug_in()?));
+        }
+        self.gamepad.iter().flatten().for_each(|pad| pad.update(state));
+        Ok(())
+    }
+
+    pub fn rumble(&self) -> (u8, u8) {
+        self.gamepad.iter().flatten().next().map_or((0, 0), |pad| pad.rumble())
     }
 }
 
-impl Drop for HostCursorHider {
+impl Drop for Injector {
     fn drop(&mut self) {
-        if self.active {
-            restore_system_cursors();
+        self.release();
+    }
+}
+
+/// Windows counts mouse positions in 65536ths of the whole desktop and rounds down.
+fn to_desktop_units(pixel: i32, size: i32) -> i32 {
+    ((pixel as i64 * 65536 + size as i64 - 1) / size.max(1) as i64) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn recorder() -> (Injector, Arc<Mutex<Vec<INPUT>>>) {
+        let played = Arc::new(Mutex::new(vec![]));
+        let to = played.clone();
+        (Injector::new(Box::new(move |i| to.lock().unwrap().push(i))), played)
+    }
+
+    fn key(scan_code: u16, pressed: bool) -> InputKeyEvent {
+        InputKeyEvent { vk_code: 0x41, scan_code, pressed, extended: false }
+    }
+
+    #[test]
+    fn every_pixel_can_be_hit_exactly() {
+        for size in [1366, 1920, 2560, 4480, 7680] {
+            for pixel in 0..size {
+                let units = to_desktop_units(pixel, size) as i64;
+                assert_eq!((units * size as i64 / 65536) as i32, pixel, "{size}");
+            }
         }
+    }
+
+    #[test]
+    fn nothing_stays_pressed_after_the_viewer_is_gone() {
+        let (mut pc, played) = recorder();
+        pc.key(key(30, true));
+        pc.key(key(30, true)); // held down, repeating
+        pc.key(key(42, true));
+        pc.key(key(42, false));
+        pc.button(0, true);
+        pc.button(4, true);
+        pc.button(4, false);
+        played.lock().unwrap().clear();
+        drop(pc);
+        let played = played.lock().unwrap();
+        let ups: Vec<_> = played
+            .iter()
+            .map(|i| unsafe {
+                if i.r#type == INPUT_KEYBOARD {
+                    (i.Anonymous.ki.wScan, i.Anonymous.ki.dwFlags.0)
+                } else {
+                    (0, i.Anonymous.mi.dwFlags.0)
+                }
+            })
+            .collect();
+        assert_eq!(ups, vec![(30, (KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP).0), (0, MOUSEEVENTF_LEFTUP.0)]);
+    }
+
+    #[test]
+    fn the_pointer_is_found_on_the_shared_screen() {
+        let (mut pc, _) = recorder();
+        pc.set_screen(RECT { left: -1366, top: 100, right: 0, bottom: 868 });
+        for (x, y) in [(-1366, 100), (-1000, 500), (-1, 867)] {
+            let at = pc.at((x, y));
+            assert_eq!(pc.pixel(at.0, at.1), (x, y));
+        }
+        assert_eq!(pc.at((5000, -5000)), pc.at((-1, 100)), "on another monitor");
+    }
+
+    #[test]
+    fn a_hidden_pointer_is_pushed_and_never_jumps() {
+        let (mut pc, played) = recorder();
+        pc.set_screen(RECT { left: 100, top: 0, right: 1100, bottom: 500 });
+        pc.push(1000, 1000);
+        assert_eq!(played.lock().unwrap().len(), 0, "from where?");
+        pc.mouse_move(Move::To(32768, 32768));
+        pc.push(32768 + 656, 32768 - 1310); // 10 pixels of 1000, and 10 of 500
+        pc.push(32768 + 656, 32768 - 1310);
+        let played: Vec<_> = played.lock().unwrap().iter().map(|i| unsafe { i.Anonymous.mi }).collect();
+        assert_eq!(played.len(), 2);
+        assert_eq!((played[1].dwFlags, played[1].dx, played[1].dy), (MOUSEEVENTF_MOVE, 10, -10));
+    }
+
+    #[test]
+    fn side_buttons_and_both_wheels_arrive() {
+        let (mut pc, played) = recorder();
+        pc.button(3, true);
+        pc.wheel(-120, 0);
+        pc.wheel(0, 30);
+        let mice: Vec<_> = played.lock().unwrap().iter().map(|i| unsafe { (i.Anonymous.mi.dwFlags, i.Anonymous.mi.mouseData as i32) }).collect();
+        assert_eq!(mice, vec![(MOUSEEVENTF_XDOWN, 1), (MOUSEEVENTF_HWHEEL, -120), (MOUSEEVENTF_WHEEL, 30)]);
     }
 }

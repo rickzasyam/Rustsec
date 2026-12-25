@@ -165,6 +165,7 @@ class GamepadHandler(
         return true
     }
 
+    /** Goes on until the next call, like the motors of a gamepad at the PC. */
     fun triggerRumble(largeMotor: Int, smallMotor: Int) {
         val amplitude = maxOf(largeMotor, smallMotor).coerceIn(0, 255)
         try {
@@ -177,7 +178,7 @@ class GamepadHandler(
                     if (amplitude == 0) {
                         vib.cancel()
                     } else {
-                        vib.vibrate(VibrationEffect.createOneShot(80, amplitude))
+                        vib.vibrate(VibrationEffect.createWaveform(longArrayOf(1_000), intArrayOf(amplitude), 0))
                     }
                     return
                 }
@@ -188,7 +189,7 @@ class GamepadHandler(
                 if (amplitude == 0) {
                     vib.cancel()
                 } else {
-                    vib.vibrate(VibrationEffect.createOneShot(80, amplitude))
+                    vib.vibrate(VibrationEffect.createWaveform(longArrayOf(1_000), intArrayOf(amplitude), 0))
                 }
             }
         } catch (_: Exception) {

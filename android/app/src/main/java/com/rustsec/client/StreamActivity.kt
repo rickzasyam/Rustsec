@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -24,6 +26,8 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import org.json.JSONObject
+import kotlin.math.roundToInt
 
 /**
  * Fullscreen 120Hz Streaming Activity combining:
@@ -43,27 +47,40 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     private lateinit var audioMenuText: TextView
     private lateinit var statsToggleText: TextView
     private lateinit var hiddenToastBanner: TextView
+    private lateinit var statusBanner: TextView
 
+    @Volatile
     private var videoDecoder: HardwareVideoDecoder? = null
+    @Volatile
     private var audioPlayer: LowLatencyAudioPlayer? = null
     private lateinit var gamepadHandler: GamepadHandler
 
     @Volatile
     private var sessionHandle: Long = 0L
+    private var refreshRate = 60f
+    private var soundOn = true
     private var currentZoom = 1.0f
-    private var currentResLabel = "1920x1080"
-    private var lastPath = "Connecting"
-    private var lastRtt = 0f
-    private var lastFps = 0f
-    private var lastLoss = 0f
+    private var statsLine = "Connecting..."
 
     private var menuOpen = false
     private var buttonHidden = false
     private var pinStatsBar = false
     private var quickKeysOpen = false
 
+    /** Rust cannot see for itself that the phone went from Wi-Fi to mobile data. */
+    private val networkWatcher = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            RustsecNative.nativeNetworkChanged(sessionHandle)
+        }
+
+        override fun onLost(network: Network) {
+            RustsecNative.nativeNetworkChanged(sessionHandle)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        RustsecNative.nativeStart(applicationContext)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         lockHighestRefreshRate120Hz()
@@ -85,11 +102,8 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
 
         streamView = ZoomableStreamView(
             context = this,
-            onMouseEvent = { abs, x, y, btns, wheel ->
-                val h = sessionHandle
-                if (h != 0L) {
-                    RustsecNative.nativeSendMouse(h, abs, x, y, btns, wheel)
-                }
+            onMouseEvent = { x, y, btns, wheel ->
+                RustsecNative.nativeSendMouse(sessionHandle, x, y, btns, wheel)
             },
             onZoomChanged = { scale ->
                 currentZoom = scale
@@ -202,11 +216,9 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         })
 
         val (audioRow, audioLabel) = menuRowWithRef("Sound ON") {
-            val p = audioPlayer
-            if (p != null) {
-                p.enabled = !p.enabled
-                updateMenuLabels()
-            }
+            soundOn = !soundOn
+            audioPlayer?.enabled = soundOn
+            updateMenuLabels()
         }
         audioMenuText = audioLabel
         menuList.addView(audioRow)
@@ -298,7 +310,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
 
         // 5. Brief Parsec-style blue info toast when hiding the top-left button
         hiddenToastBanner = TextView(this).apply {
-            text = "Overlay button hidden for this session.\nTap 3 jari atau tombol Back untuk membuka menu lagi."
+            text = "Button hidden for this session.\nTap with 3 fingers or press Back to open the menu."
             textSize = 12f
             setTextColor(Color.WHITE)
             setPadding(dp(16), dp(10), dp(16), dp(10))
@@ -317,16 +329,31 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         }
         root.addView(hiddenToastBanner)
 
+        // What the user should know while there is no picture, or a frozen one
+        statusBanner = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.argb(225, 16, 18, 24))
+                cornerRadius = dp(8).toFloat()
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        root.addView(statusBanner)
+
         setContentView(root)
 
         // 6. Physical EasySMX M15 Gamepad Handler (only auto-switches when a real gamepad button is pressed!)
         gamepadHandler = GamepadHandler(
             context = this,
             onStateChanged = { buttons, lt, rt, lx, ly, rx, ry ->
-                val h = sessionHandle
-                if (h != 0L) {
-                    RustsecNative.nativeSendGamepad(h, buttons, lt, rt, lx, ly, rx, ry)
-                }
+                RustsecNative.nativeSendGamepad(sessionHandle, buttons, lt, rt, lx, ly, rx, ry)
             },
             onGamepadDetected = {
                 runOnUiThread {
@@ -345,7 +372,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
 
         streamView.controlMode = TouchControlMode.TRACKPAD
         updateMenuLabels()
-        audioPlayer = LowLatencyAudioPlayer()
+        (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).registerDefaultNetworkCallback(networkWatcher)
     }
 
     private fun setMenuOpen(open: Boolean) {
@@ -391,7 +418,8 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     }
 
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-        videoDecoder = HardwareVideoDecoder(Surface(st))
+        videoDecoder = HardwareVideoDecoder(Surface(st)) { id -> RustsecNative.nativeShown(sessionHandle, id) }
+        audioPlayer = LowLatencyAudioPlayer().apply { enabled = soundOn }
         startRustsecSession()
     }
 
@@ -405,45 +433,28 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
 
     private fun startRustsecSession() {
-        val type = intent.getStringExtra("connect_type") ?: "direct"
-        val secret = intent.getStringExtra("secret") ?: "rustsec-dev-token"
-        val mode = intent.getIntExtra("mode", 1)
-
-        sessionHandle = if (type == "wan") {
-            val sigUrl = intent.getStringExtra("signaling_url") ?: ""
-            val hostId = intent.getStringExtra("host_id") ?: ""
-            RustsecNative.nativeStartSessionWan(sigUrl, hostId, secret, mode, this)
-        } else {
-            val hostAddr = intent.getStringExtra("host_addr") ?: "192.168.2.200:47960"
-            RustsecNative.nativeStartSessionDirect(hostAddr, secret, mode, this)
+        val pc = intent.getStringExtra("pc") ?: "{}"
+        onStatus("Connecting to ${JSONObject(pc).optString("name", "your PC")}...")
+        sessionHandle = RustsecNative.nativeStartSession(
+            secret = intent.getStringExtra("secret") ?: "",
+            pc = pc,
+            name = Build.MODEL,
+            hz = refreshRate.roundToInt(),
+            hevc = HardwareVideoDecoder.knowsHevc(),
+            smoothFirst = intent.getBooleanExtra("smooth_first", false),
+            callback = this
+        )
+        if (sessionHandle == 0L) {
+            onDisconnected("This PC is no longer on the list")
         }
     }
 
-    // --- StreamCallback invoked from Rust JNI background thread ---
+    // --- StreamCallback, called from threads of Rust ---
 
-    override fun onLog(level: String, message: String) {
-        AppLog.append(level, message)
-    }
-
-    override fun onConnected(pathLabel: String, remoteAddr: String, rttMs: Float) {
-        lastPath = pathLabel
-        lastRtt = rttMs
-        runOnUiThread { refreshStatsText() }
-    }
-
-    override fun onVideoFrame(
-        frameId: Int,
-        codec: Int,
-        width: Int,
-        height: Int,
-        isKeyframe: Boolean,
-        data: ByteArray
-    ) {
-        if (width > 0 && height > 0) {
-            currentResLabel = "${width}x${height}"
-        }
+    override fun onVideoFrame(id: Int, hevc: Boolean, key: Boolean, width: Int, height: Int, data: ByteArray): Boolean {
         streamView.setVideoSize(width, height)
-        videoDecoder?.feedFrame(codec, width, height, isKeyframe, data)
+        // Without a decoder this screen is about to close.
+        return videoDecoder?.feedFrame(id, hevc, key, width, height, data) ?: true
     }
 
     override fun onAudioPcm(pcm16Bytes: ByteArray) {
@@ -454,28 +465,24 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         gamepadHandler.triggerRumble(largeMotor, smallMotor)
     }
 
-    override fun onTelemetry(
-        rttMs: Float,
-        fps: Float,
-        lossPct: Float,
-        fecRecoveries: Long,
-        pathLabel: String
-    ) {
-        lastPath = pathLabel
-        lastRtt = rttMs
-        lastFps = fps
-        lastLoss = lossPct
-        runOnUiThread { refreshStatsText() }
+    override fun onStatus(text: String) {
+        runOnUiThread {
+            statusBanner.text = text
+            statusBanner.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+        }
+    }
+
+    override fun onStats(line: String) {
+        runOnUiThread {
+            statsLine = line
+            refreshStatsText()
+        }
     }
 
     override fun onDisconnected(reason: String) {
-        AppLog.warn("Disconnected: $reason")
+        AppLog.warn(reason)
         runOnUiThread {
-            Toast.makeText(
-                this,
-                "$reason (see Settings -> Activity Logs)",
-                Toast.LENGTH_LONG
-            ).show()
+            Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
             finish()
         }
     }
@@ -509,6 +516,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     }
 
     override fun onDestroy() {
+        (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager).unregisterNetworkCallback(networkWatcher)
         stopSession()
         super.onDestroy()
     }
@@ -519,6 +527,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         if (h != 0L) {
             RustsecNative.nativeStopSession(h)
         }
+        gamepadHandler.triggerRumble(0, 0)
         videoDecoder?.release()
         videoDecoder = null
         audioPlayer?.release()
@@ -535,6 +544,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             }
             val bestMode = disp?.supportedModes?.maxByOrNull { it.refreshRate }
             if (bestMode != null) {
+                refreshRate = bestMode.refreshRate
                 val lp = window.attributes
                 lp.preferredDisplayModeId = bestMode.modeId
                 window.attributes = lp
@@ -557,7 +567,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             TouchControlMode.TOUCH_DIRECT -> "Control: Touch"
             TouchControlMode.GAME_LOCKED -> "Control: Game 120Hz"
         }
-        audioMenuText.text = if (audioPlayer?.enabled != false) "Sound ON" else "Sound OFF"
+        audioMenuText.text = if (soundOn) "Sound ON" else "Sound OFF"
         statsToggleText.text = if (pinStatsBar) "Pin Stats Bar: ON" else "Pin Stats Bar: OFF"
         refreshStatsText()
     }
@@ -568,7 +578,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             TouchControlMode.TOUCH_DIRECT -> "Touch ${"%.1f".format(currentZoom)}x"
             TouchControlMode.GAME_LOCKED -> "Game 120Hz"
         }
-        statsStrip.text = "Path $lastPath   ·   Network ${"%.1f".format(lastRtt)} ms   ·   FPS ${"%.0f".format(lastFps)}   ·   Loss ${"%.1f".format(lastLoss)}%   ·   HEVC $currentResLabel   ·   $modeTag"
+        statsStrip.text = "$statsLine | $modeTag"
     }
 
     private fun menuRow(
@@ -669,6 +679,11 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         KeyEvent.KEYCODE_PERIOD -> 0xBE to false
         KeyEvent.KEYCODE_SLASH -> 0xBF to false
         KeyEvent.KEYCODE_SEMICOLON -> 0xBA to false
+        KeyEvent.KEYCODE_APOSTROPHE -> 0xDE to false
+        KeyEvent.KEYCODE_LEFT_BRACKET -> 0xDB to false
+        KeyEvent.KEYCODE_RIGHT_BRACKET -> 0xDD to false
+        KeyEvent.KEYCODE_BACKSLASH -> 0xDC to false
+        KeyEvent.KEYCODE_GRAVE -> 0xC0 to false
         else -> null
     }
 

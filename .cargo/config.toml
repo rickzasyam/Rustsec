@@ -1,0 +1,3 @@
+[env]
+# A graphics card encodes for only a few programs at once, and many tests need it.
+RUST_TEST_THREADS = "6"

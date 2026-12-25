@@ -1,44 +1,165 @@
-# Rustsec Architecture & Roadmap
+# Cara kerja Rustsec
 
-## Core Design Principles
+Tulisan ini menjelaskan bagaimana dua komputer yang berjauhan bisa tersambung dengan jeda sangat kecil, dan kenapa Rustsec dibuat seperti ini. Semua angkanya hasil mengukur program ini sendiri; keadaannya ditulis di [bagian 9](#9-angka-hasil-ukur).
 
-1. **Zero-VPN Networking (Direct Userspace UDP):**
-   - No Tailscale, no Windows Wintun, no Android `VpnService` conflict with corporate VPNs.
-   - Single multiplexed UDP socket with MTU-safe packets (`<= 1240 bytes`) to eliminate 4G/5G IP fragmentation.
-   - Happy-Eyeballs path selection: `Direct LAN (<1ms)` > `Direct P2P IPv6` > `Direct P2P IPv4 (STUN Hole Punching)` > `Emergency Relay (Jakarta/SG VPS)`.
-2. **Parsec BUD-Style WAN Resilience:**
-   - Delay-gradient + packet-loss `CongestionController` prevents 4G/5G bufferbloat spikes by lowering bitrate immediately when queuing delay exceeds 14 ms.
-   - Inter-shard `PacketPacer` spreads frame bursts evenly across 65% of the frame interval.
-   - Adaptive Reed-Solomon FEC (`0%` on LAN, `10%–35%` on lossy WAN) recovers lost packets in-flight without waiting for TCP retransmits or IDR keyframe freezes.
-3. **Tailored for RTX 3070 + Xiaomi 11T (Dimensity 1200-Ultra) + EasySMX M15:**
-   - **RTX 3070 (Ampere NVENC Gen-7):** Optimal codecs are **HEVC 10-bit** (gaming) and **HEVC/H.264 4:4:4** (office work). Dynamic bitrate reconfigure without restarting sessions.
-   - **Xiaomi 11T (2400×1080 @ 120Hz):** Requires `MediaFormat.KEY_LOW_LATENCY = 1`, MediaTek vendor low-latency flag, `preferredDisplayModeId` 120Hz lock, and OpenGL ES `SurfaceView` renderer for BOTH sub-frame gaming latency and smooth Chrome Remote Desktop-style **pinch-to-zoom & pan**.
+## 1. Dari mana datangnya jeda
 
----
+Anda menekan satu tombol di laptop dan menunggu hurufnya muncul. Di antaranya ada sederet loket, dan waktu tunggu di semua loket dijumlahkan.
 
-## Phased Delivery Roadmap
+| Loket | Cara Rustsec memendekkannya |
+|---|---|
+| Tombol berjalan ke PC rumah | Langsung dikirim, dan selalu didahulukan dari yang lain |
+| PC menggambar hasilnya | Saat ukuran layar diganti, dipilih kecepatan monitor yang tertinggi |
+| Mengambil gambar layar dan mencari yang berubah | Gambarnya tidak pernah keluar dari kartu grafis |
+| Memadatkannya menjadi video | Setelan tercepat, dan kartu grafis dijaga tetap bangun |
+| Gambar berjalan ke laptop | Tidak boleh ada antrean di jalan |
+| Membuka videonya | Dikerjakan kartu grafis laptop |
+| Menampilkannya | Gambar terbaru menggantikan gambar yang masih menunggu |
 
-### Phase 1 (Implemented) — Zero-VPN P2P Core, Crypto, Adaptive FEC & Signaling
-- `rustsec-protocol`: Binary framing, ChaCha20-Poly1305 AEAD + 128-packet replay window, Reed-Solomon FEC, Congestion Controller & Packet Pacer.
-- `rustsec-net`: LAN broadcast discovery, RFC 5389 STUN + Cone/Symmetric NAT detector, concurrent UDP Hole Puncher, UDP Relay Envelope, and optional Apollo/Sunshine Zero-VPN UDP Bridge.
-- `rustsec-signaling`: Standalone WebSocket Signaling + zero-knowledge UDP Relay Server.
+Dari gambar muncul di layar PC, semua loket di dalam kedua komputer bersama-sama butuh 4 ms. Sampai benar-benar menjadi cahaya di monitor, 8,7 ms. Sisanya adalah perjalanan di internet: kalau Network 20 ms, yang terasa kira-kira 30 ms, ditambah waktu PC menggambar.
 
-### Phase 2 (Implemented ✅ — Complete Desktop Engine: `rustsec.exe`)
-- **Done (Phase 2A, 2B & 2C):**
-  1. Single **7.67 MB** native `rustsec.exe` (Host + Client + LAN & WAN Signaling Connect + Zoom/Pan + Full Keyboard/Mouse/Wheel + Telemetry HUD + `diag`/`bench` CLI).
-  2. **Zero-Copy D3D11 DXGI Desktop Duplication (`0.48 ms`)** → **GPU BGRA→NV12 (`0.07 ms`)** → **Hardware NVENC HEVC/H.264 MFT (`3.5–4.8 ms`)** on dedicated OS thread!
-  3. **Live Mid-Stream Dynamic Bitrate Reconfigure** wired directly from WAN `CongestionController` → `HwVideoEncoder::set_bitrate_kbps()`.
-  4. **Multi-Block Striped Adaptive Reed-Solomon FEC** supporting up to ~14 MB IDR keyframes (`0.35–0.65 ms` AEAD+FEC+UDP in release).
-  5. **D3D11 DXVA GPU Hardware Video Decoder** (`IMFDXGIDeviceManager` + `IMFDXGIBuffer` + `GpuNv12ToRgba` — `6.62 ms`, `59/60` frames, `12.16 ms` total local pipeline!).
-  6. **10 ms Zero-Lookahead System Audio Streaming** (Windows WASAPI Loopback Capture → 48 kHz Stereo IMA-ADPCM ~392 kbps → WASAPI Low-Latency Playback with 35 ms anti-drift cap).
-  7. **Active `vigem-rust` ViGEmBus Xbox 360 Virtual Controller + Game Rumble Forwarding** (`PacketType::GamepadRumble`) ready for EasySMX M15!
-- **Next Optional Desktop Enhancement:**
-  1. Direct **Virtual Display Driver (VDD)** automation so PC monitor can stay off while dynamically matching client resolution (2400×1080@120Hz for Xiaomi 11T, 16:10 for office laptop).
-  2. Direct DXGI Flip-Discard swapchain zero-readback presentation on Windows client (eliminating the final staging copy to bring total local latency under ~6 ms).
+Itulah inti program seperti ini. Perjalanannya sendiri tidak bisa dipercepat, jadi semua usaha dipakai supaya tidak ada tambahan apa pun.
 
-### Phase 3 — Native Android Client (Xiaomi 11T + EasySMX M15)
-- Compile `rustsec-protocol` + `rustsec-net` as `librustsec_android.so` via `cargo-ndk` (`aarch64-linux-android`).
-- Kotlin shell + `MediaCodec` (`video/hevc`, `KEY_LOW_LATENCY = 1`, `KEY_OPERATING_RATE = Short.MAX_VALUE`, `vendor.mtk.ext.vdec.low-latency = 1`) -> OpenGL ES `SurfaceView` locked at **120Hz**.
-- **Auto-Switch UX:**
-  - **EasySMX M15 plugged in (USB-C):** Fullscreen 20:9 @ 120Hz Game Mode, raw `InputDevice` polling -> `InputGamepadEvent` packets + haptic rumble feedback.
-  - **Unplugged / Touch Mode:** Chrome Remote Desktop-style **pinch-to-zoom & pan**, trackpad cursor mode, quick keyboard shortcut bar (`Ctrl/Alt/Win/Esc`).
+## 2. Menemukan PC rumah tanpa server sendiri
+
+Alamat internet PC rumah bisa berubah kapan saja. Aplikasi lain menyelesaikannya dengan server akun milik perusahaan. Rustsec memakai papan pengumuman umum dan amplop tersegel.
+
+1. Dari nama dan kata sandi dihitung beberapa kunci. Hitungannya selalu sama, jadi laptop dan PC mendapat kunci yang sama tanpa pernah bertukar kabar. Hitungan itu sengaja dibuat berat, sekitar 0,1 detik dan 64 MB memori, supaya menebak jutaan kata sandi menjadi mahal.
+2. PC rumah menempelkan catatan di papan umum milik n0: "saya ada, begini cara menghubungi saya". Catatan itu ditaruh di bawah nama acak yang hanya bisa dihitung oleh orang yang tahu loginnya. Nama PC di dalamnya disegel.
+3. Laptop menghitung nama acak yang sama, membaca catatannya, dan tahu harus ke mana.
+
+Di dalam satu rumah papan itu tidak dibutuhkan. PC memanggil di jaringan lokal setiap 1,5 detik (UDP 47950), juga dalam amplop tersegel.
+
+Kode: `account.rs`, `directory.rs`, `lan.rs`, `find.rs`.
+
+## 3. Menembus dua router tanpa VPN
+
+Router di rumah itu seperti satpam. Surat keluar selalu boleh lewat. Surat masuk ditolak, kecuali balasan untuk surat yang baru saja keluar. Di kedua ujung ada satpam seperti itu, jadi tidak ada yang bisa memulai.
+
+Triknya bernama *hole punching*. Kedua komputer berkenalan dulu lewat perantara, lalu saling mengirim surat pada saat yang sama. Setiap satpam melihat surat keluar lebih dulu, sehingga surat yang masuk dikira balasannya. Sejak itu jalur langsung terbuka, dan perantaranya tidak dipakai lagi.
+
+- Kalau satpamnya terlalu ketat, data tetap lewat perantara (*relay*). Perantara hanya meneruskan amplop tertutup dan tidak bisa membukanya. Selalu bisa, tetapi memutar: dari rumah ini 34 ms pergi-pulang lewat Singapura.
+- Sambungannya punya nomor sendiri, tidak terikat pada alamat. Kalau laptop pindah dari Wi-Fi ke hotspot HP, sambungan yang sama berjalan terus.
+- Kalau semuanya putus, laptop mencoba terus sampai PC menjawab lagi.
+
+Semua ini dikerjakan oleh pustaka [iroh](https://www.iroh.computer), di atas QUIC. QUIC adalah standar internet modern yang juga dipakai browser, dan terenkripsi sejak paket pertama.
+
+Kode: `link.rs`, `visit.rs`.
+
+## 4. Satu jalan dengan beberapa lajur
+
+Kalau semua kiriman antre di satu lajur, satu gambar besar menahan semua ketikan di belakangnya. Karena itu kirimannya dipisah, dan lajur yang satu tidak pernah menunggu lajur yang lain.
+
+| Lajur | Isinya | Urutan |
+|---|---|---|
+| Control | Tombol, klik, bentuk pointer | Paling dulu |
+| Video | Gambar yang bergerak, dan ketikan yang baru muncul | Kedua |
+| Clipboard | Salin-tempel | Ketiga |
+| Tiles | Potongan persis untuk bagian yang sudah diam | Terakhir |
+
+Di samping itu ada kartu pos: paling cepat, tetapi boleh hilang. Isinya gerakan mouse, suara, dan tanda terima gambar. Kartu pos gerakan mouse selalu menulis jumlah gerakan sejak awal, bukan hanya yang terakhir. Kalau satu hilang, kartu berikutnya sudah membawa semuanya.
+
+Kode: `wire.rs`.
+
+## 5. Jangan pernah ada antrean
+
+Inilah bagian terpenting untuk jarak jauh.
+
+Setiap router punya gudang. Kalau PC mengirim lebih cepat daripada kemampuan internet, kelebihannya tidak ditolak, melainkan ditumpuk di gudang. Gambarnya tetap lengkap, tetapi makin lama makin terlambat. Itulah rasa berat yang sering muncul saat remote.
+
+Rustsec mencegahnya begini:
+
+1. Laptop mengirim tanda terima untuk setiap gambar, jadi PC tahu berapa lama perjalanannya. Perjalanan tersingkat dalam sepuluh detik terakhir dianggap sebagai jalan yang kosong.
+2. Kalau gambar-gambar terus terlambat lebih dari 15 ms dari itu, gudangnya mulai terisi. Kecepatan langsung diturunkan sedikit di bawah yang benar-benar sampai, lalu dinaikkan lagi pelan-pelan.
+3. Kalau gambar sebelumnya belum sampai pada waktunya, gambar berikutnya dilewati. Yang sesudahnya lebih segar. Jadi internet yang lambat mengurangi jumlah gambar, bukan menambah jeda, dan bukan mengaburkan gambar.
+4. Satu paket yang hilang bukan alasan untuk melambat. Cara biasa di internet dibuat untuk mengunduh file, dan ia mengerem setiap kali ada yang hilang. Di Wi-Fi yang kehilangan 3 % paket, itu berarti jeda setengah detik.
+
+Kode: `pace.rs`. Untuk mencobanya sendiri, `line_in_a_box.rs` membuat jalur internet tiruan di dalam tes. Ubah angka di `pictures_stay_fresh_on_good_and_bad_lines` (`visit.rs`), lalu lihat apa yang terjadi:
+
+```powershell
+cargo test -p rustsec-net pictures_stay_fresh -- --nocapture
+```
+
+## 6. Dua cara mengirim gambar
+
+Layar 2560x1440 yang dikirim apa adanya, 60 kali per detik, butuh 7.000 Mbps. Video memadatkannya menjadi sekitar 30 Mbps, tetapi membuang detail kecil, dan itu terlihat pada huruf. Rustsec memakai keduanya.
+
+- Layar dibagi menjadi kotak 64x64 titik. Kartu grafis membandingkan gambar baru dengan gambar sebelumnya dan mencatat kotak yang berubah.
+- **Yang bergerak** (film, game, jendela yang diseret) dikirim sebagai video. Selama bergerak, mata tidak melihat detail kecil yang hilang.
+- **Yang sudah diam 120 ms** dikirim ulang persis, dipadatkan tanpa membuang apa pun. Karena itu teks yang diam sama persis dengan aslinya.
+- **Yang berubah sebentar** (ketikan, menu) langsung dikirim persis, tanpa sempat kabur dulu.
+- **Yang bergerak bersama dikirim bersama.** Kotak yang menempel pada bagian bergerak ikut lewat video. Tanpa aturan ini tepi sebuah jendela bisa tiba lebih dulu daripada isinya.
+
+Lajur bisa saling menyalip, jadi kedua komputer memegang buku yang sama: kotak mana berasal dari gambar yang mana. Potongan yang sudah basi dibuang.
+
+Kode: `scene.rs`, `tiles.rs`, `canvas.rs`; pekerjaan di PC diatur `feed.rs`, di laptop `painter.rs`.
+
+## 7. Kartu grafis yang tetap bangun
+
+Kartu grafis NVIDIA tertidur di sela pekerjaan kecil, dan setiap kali bangun ia lamban. Untuk remote itu terus terjadi: satu gambar, lalu diam 16 ms. Rustsec memintanya tetap siaga, dengan cara yang sama seperti game yang memakai Reflex. Jeda di kedua komputer turun dari 15 menjadi 6 ms. Harganya sekitar 35 sampai 40 watt, hanya selama ada yang tersambung.
+
+Pengode videonya memakai setelan tercepat. Setelan yang lebih teliti menambah 1 sampai 3 ms per gambar, sedangkan bedanya paling banyak 0,2 dB, dan itu tidak terlihat. Kalau pengodenya tidak menjawab selama 3 detik, misalnya karena driver dimulai ulang, ia dilepas dan dibuka lagi.
+
+Kode: `gpu.rs`, `hw_encoder.rs`.
+
+## 8. Yang terjadi di laptop
+
+- Pointer mouse digambar oleh laptop sendiri, jadi mengikuti tangan tanpa jeda sama sekali. PC hanya mengirim bentuknya.
+- Kalau game di PC menyembunyikan dan menahan pointer, laptop berganti mengirim gerakan, bukan posisi.
+- Tombol dikirim sesuai urutan ditekan. Kalau sambungan mati, PC melepas semua tombol, supaya tidak ada yang tersangkut.
+- Jendela layar penuh ditampilkan langsung oleh monitor, tanpa lewat penyusun gambar Windows. Ada tiga kanvas: satu tampil, satu menunggu, satu dilukis. Gambar yang lebih baru menggantikan yang masih menunggu.
+
+Kode: `viewer.rs`, `client.rs`, `input.rs`.
+
+## 9. Angka hasil ukur
+
+Diukur di PC rumah: RTX 3070, i5-14400F, monitor 2560x1440 165 Hz, dengan kedua sisi berjalan di PC yang sama. Artinya semua kerja kedua komputer sudah terhitung, tetapi perjalanan di internet belum. Laptopnya sendiri belum diukur.
+
+| Yang diukur | Hasil |
+|---|---|
+| Dari layar PC sampai diserahkan ke monitor, 60 gambar per detik | 4 ms |
+| Dari layar PC sampai menjadi cahaya, 60 gambar per detik | 8,7 ms; 95 dari 100 gambar di bawah 10,8 ms |
+| Yang sama, 160 gambar per detik | 13 sampai 16 ms; 95 dari 100 di bawah 21 ms |
+| Game ringan | 165 fps, jeda 6 ms, sekitar 31 Mbps |
+| Prosesor dan kartu grafis sama-sama penuh | 113 sampai 118 fps, jeda 8 sampai 9 ms |
+| Memadatkan satu gambar 2560x1440 | 2,3 ms |
+| Dari tersambung sampai gambar pertama | 0,07 sampai 0,17 detik; sekitar 1,2 detik kalau layar berganti ukuran |
+| Lewat internet sungguhan, dari PC ini ke dirinya sendiri | Ditemukan 3,5 detik setelah dibuka, tersambung dalam 0,3 detik |
+
+Perjalanan gambar lewat jalur internet tiruan, sudah termasuk jarak jalurnya sendiri:
+
+| Jalur | Jarak sekali jalan | Separuh gambar tiba dalam | 95 dari 100 tiba dalam |
+|---|---|---|---|
+| 100 Mbps | 5 ms | 12 ms | 18 ms |
+| 30 Mbps | 15 ms | 21 ms | 31 ms |
+| 30 Mbps, 3 % paket hilang | 15 ms | 36 ms | 61 sampai 77 ms |
+| 6 Mbps, router dengan gudang besar, 1 % hilang | 15 ms | 39 sampai 58 ms | 71 sampai 104 ms |
+
+Cara mengulanginya ada di README, bagian "Untuk pengembang". Hasilnya jauh lebih buruk kalau memori kartu grafis dipenuhi program lain, misalnya beberapa render sekaligus. Kartu grafisnya lalu berhenti menjawab semua program, termasuk Rustsec.
+
+## 10. Keamanan
+
+- Sambungan terkunci dengan TLS 1.3. Kunci identitas PC dihitung dari login, jadi laptop tahu bahwa yang menjawab memang PC Anda.
+- Laptop membuktikan bahwa ia tahu loginnya. Bukti itu hanya berlaku untuk satu sambungan, jadi tidak ada gunanya kalau disadap. Siapa pun yang tidak bisa membuktikannya diputus sebelum bisa melakukan apa pun.
+- Yang disimpan di komputer adalah hasil hitungan dari kata sandi, bukan kata sandinya, dan dikunci oleh Windows untuk pengguna itu saja.
+- Setiap kiriman punya batas ukuran, supaya tidak ada yang bisa memenuhi memori.
+- Titik terlemahnya kata sandi yang mudah ditebak. Orang bisa mencoba tebakan di komputernya sendiri, sekitar 0,1 detik per tebakan. Empat kata acak membuatnya sia-sia.
+
+## 11. Peta kode
+
+Hampir setiap file dibuka dengan satu kalimat tentang gunanya.
+
+| Bagian | Isinya |
+|---|---|
+| `crates/rustsec-protocol` | Login dan kuncinya, bahasa antara kedua komputer, pemadatan suara |
+| `crates/rustsec-net` | Menemukan PC, menyambung, menjaga kecepatan |
+| `crates/rustsec-capture` | Semua urusan dengan Windows: layar, video, suara, papan klip, mouse, keyboard, gamepad |
+| `crates/rustsec-app` | `rustsec.exe`: jendela utama, sisi PC (`host.rs`, `feed.rs`), sisi laptop (`client.rs`, `viewer.rs`, `painter.rs`) |
+| `crates/rustsec-android-ffi` dan `android` | Aplikasi HP. Sambungannya memakai kode yang sama dengan laptop |
+
+## 12. Yang sengaja tidak ada
+
+- **Server sendiri.** Layanan umum n0 cukup untuk pemakaian pribadi. Kalau suatu saat berhenti atau terlalu lambat, iroh bisa memakai perantara milik sendiri.
+- **Paket cadangan untuk yang hilang.** Versi lama mengirim sampai 35 % data tambahan. QUIC mengirim ulang hanya yang benar-benar hilang, dan hasilnya terlihat di tabel jalur tiruan.
+- **Layanan Windows.** Dengan itu layar terkunci dan jendela izin bisa ditampilkan, tetapi Rustsec lalu berjalan dengan hak tertinggi di PC. Ini langkah berikutnya yang masuk akal kalau batas itu mengganggu.
+- **Kode khusus NVIDIA untuk video.** Dipakai jalur umum Windows, yang juga ada untuk kartu Intel dan AMD. Yang sudah dicoba sebagai pengirim baru NVIDIA.

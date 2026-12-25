@@ -13,17 +13,16 @@ rustsec-protocol = { path = "../rustsec-protocol" }
 rustsec-net = { path = "../rustsec-net" }
 rustsec-capture = { path = "../rustsec-capture" }
 anyhow.workspace = true
+data-encoding.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-clap.workspace = true
 eframe.workspace = true
 egui.workspace = true
 rand.workspace = true
-lz4_flex.workspace = true
-blake3.workspace = true
+zstd.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true

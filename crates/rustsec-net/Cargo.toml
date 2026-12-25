@@ -7,13 +7,19 @@ license.workspace = true
 [dependencies]
 rustsec-protocol = { path = "../rustsec-protocol" }
 anyhow.workspace = true
-thiserror.workspace = true
-tokio.workspace = true
+iroh.workspace = true
+iroh-dns.workspace = true
+data-encoding.workspace = true
+blake3.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+noq-proto = { version = "1", default-features = false }
+tokio.workspace = true
 tracing.workspace = true
-rand.workspace = true
 socket2.workspace = true
-futures-util.workspace = true
-tokio-tungstenite.workspace = true
-rustls.workspace = true
+
+[dev-dependencies]
+# The tests run over a simulated internet line (src/line_in_a_box.rs).
+iroh = { workspace = true, features = ["unstable-custom-transports"] }
+n0-watcher = "1"
+iroh-base = "1"
+noq-udp = { version = "1", default-features = false }

@@ -1,32 +1,47 @@
 pub mod audio_wasapi;
+pub mod canvas;
 pub mod clipboard;
-pub mod codec;
 pub mod display;
 pub mod dxgi;
+pub mod gpu;
 pub mod gpu_convert;
 pub mod hw_decoder;
 pub mod hw_encoder;
 pub mod input;
-pub mod keyboard_hook;
-pub mod nvenc;
-pub mod profile;
+pub mod scene;
+pub mod tiles;
 pub mod vigem;
 
-/// Upgrades Windows system timer granularity from 15.6 ms -> 1.0 ms (`timeBeginPeriod(1)`),
-/// eliminating hidden +12-15ms sleep overshoots in capture, audio, and pacing loops (Parsec/Moonlight standard).
-#[cfg(windows)]
-pub fn enable_high_res_timer() {
-    static INIT: std::sync::Once = std::sync::Once::new();
-    INIT.call_once(|| unsafe {
-        if let Ok(lib) = libloading::Library::new("winmm.dll") {
-            if let Ok(func) = lib.get::<unsafe extern "system" fn(u32) -> u32>(b"timeBeginPeriod\0") {
-                let _ = func(1);
-            }
-            // Keep winmm.dll loaded for the lifetime of the process so 1ms period remains active.
-            std::mem::forget(lib);
-        }
-    });
+/// Keeps delays short while a game needs every core: Rustsec's small jobs go first, and its threads
+/// can sleep for single milliseconds instead of 15, even while the window is covered.
+pub fn be_quick() {
+    use windows::Win32::Media::timeBeginPeriod;
+    use windows::Win32::System::Threading::*;
+    let exact = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    unsafe {
+        // Without it, a busy processor makes pictures three times as late and drops half of them.
+        let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+        timeBeginPeriod(1);
+        // Fails on Windows 10, which does not take the milliseconds away in the first place.
+        let _ = SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, std::ptr::from_ref(&exact).cast(), size_of_val(&exact) as u32);
+    }
 }
 
-#[cfg(not(windows))]
-pub fn enable_high_res_timer() {}
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetPriorityClass, HIGH_PRIORITY_CLASS};
+
+    #[test]
+    fn it_goes_first_when_a_game_needs_every_core() {
+        super::be_quick();
+        assert_eq!(unsafe { GetPriorityClass(GetCurrentProcess()) }, HIGH_PRIORITY_CLASS.0);
+        let start = Instant::now();
+        (0..20).for_each(|_| std::thread::sleep(Duration::from_millis(1)));
+        assert!(start.elapsed() < Duration::from_millis(100), "a nap of 1 ms takes {:?}", start.elapsed() / 20);
+    }
+}

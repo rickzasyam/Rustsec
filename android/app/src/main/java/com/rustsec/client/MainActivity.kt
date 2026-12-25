@@ -7,14 +7,11 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
+import android.net.wifi.WifiManager
 import android.os.Bundle
-import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
 import android.text.Spanned
-import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
@@ -32,18 +29,10 @@ import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class DiscoveredComputer(
-    val displayName: String,
-    val subtitle: String,
-    val isWan: Boolean,
-    val directAddr: String,
-    val peerId: String
-)
-
 /**
  * Parsec-inspired minimalist Android UI:
- * - Sign In once with Username + Password (automatically pairs with rustsec.exe using the same account!)
- * - Clean "Computers" Home Screen with Search, Reload, VPN warning banner, and 1-tap Connect cards
+ * - Sign in once with the same username and password as on the PC
+ * - "Computers" with Reload and 1-tap Connect cards
  * - Bottom navigation: Computers | Settings | Sign Out
  */
 class MainActivity : AppCompatActivity() {
@@ -51,8 +40,6 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences("rustsec_prefs", MODE_PRIVATE) }
 
     private lateinit var rootContainer: FrameLayout
-    private var allComputers: List<DiscoveredComputer> = emptyList()
-    private var searchFilter: String = ""
     private var activeTab: Int = 0 // 0 = Computers, 1 = Settings
 
     private var computerListView: LinearLayout? = null
@@ -63,11 +50,15 @@ class MainActivity : AppCompatActivity() {
     private var updateBannerBox: LinearLayout? = null
     private var updateStatusLabel: TextView? = null
     private var updateActionBtn: Button? = null
-    @Volatile private var resolvedSignalingUrl: String = ""
+    private var searching = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AppLog.info("Rustsec Android v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) started (VPN=${isAndroidVpnActive()}, Gamepad=${GamepadHandler.hasConnectedGamepad()})")
+        AppLog.info("Rustsec Android v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}) started (Gamepad=${GamepadHandler.hasConnectedGamepad()})")
+        RustsecNative.nativeStart(applicationContext)
+        // Left by versions before 0.3. They sent this secret to a server, so it is not used any more.
+        prefs.edit().remove("account_user").remove("account_secret").remove("signaling_url")
+            .remove("manual_ip").remove("manual_name").remove("stream_mode").apply()
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#111318"))
         }
@@ -94,9 +85,9 @@ class MainActivity : AppCompatActivity() {
             banner.visibility = if (upd != null) View.VISIBLE else View.GONE
         }
         if (upd != null) {
-            updateStatusLabel?.text = "Update baru tersedia: v${upd.versionName} (build ${upd.versionCode}) — tap untuk update langsung tanpa uninstall!"
+            updateStatusLabel?.text = "Version ${upd.versionName} is available. Your settings stay."
             if (!isDownloadingUpdate) {
-                updateActionBtn?.text = "Update ke v${upd.versionName}"
+                updateActionBtn?.text = "Update to ${upd.versionName}"
                 updateActionBtn?.isEnabled = true
             }
         }
@@ -118,10 +109,10 @@ class MainActivity : AppCompatActivity() {
                 isDownloadingUpdate = false
                 if (err != null) {
                     updateStatusLabel?.text = "Update status: $err"
-                    updateActionBtn?.text = "Coba Update Lagi"
+                    updateActionBtn?.text = "Try again"
                     updateActionBtn?.isEnabled = true
                 } else {
-                    updateStatusLabel?.text = "Installer terbuka — tap Update untuk pasang v${upd.versionName}!"
+                    updateStatusLabel?.text = "Android asks whether to install version ${upd.versionName}. Tap Update there."
                     updateActionBtn?.text = "Install v${upd.versionName}"
                     updateActionBtn?.isEnabled = true
                 }
@@ -141,9 +132,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun isSignedIn(): Boolean =
-        !prefs.getString("account_user", "").isNullOrBlank() &&
-            !prefs.getString("account_secret", "").isNullOrBlank()
+    private fun isSignedIn(): Boolean = !prefs.getString("login_secret", "").isNullOrBlank()
 
     private fun renderCurrentScreen() {
         rootContainer.removeAllViews()
@@ -204,15 +193,15 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        val userEdit = cleanInput("Username (e.g. Rickzasyam)", prefs.getString("last_user", "Rickzasyam") ?: "Rickzasyam")
-        val passEdit = cleanInput("Password / Pair PIN", "", password = true)
+        val userEdit = cleanInput("Username", prefs.getString("last_user", "") ?: "")
+        val passEdit = cleanInput("Password", "", password = true)
 
         card.addView(fieldLabel("Username"))
         card.addView(userEdit)
         card.addView(fieldLabel("Password"))
         card.addView(passEdit)
         card.addView(TextView(this).apply {
-            text = "LAN & WAN Signaling configured automatically — just sign in like Parsec."
+            text = "There is no server that knows your account. All your devices need exactly the same username and password, with at least 10 characters."
             textSize = 11.5f
             setTextColor(Color.parseColor("#64748B"))
             setPadding(0, dp(2), 0, dp(6))
@@ -230,20 +219,15 @@ class MainActivity : AppCompatActivity() {
             ).apply { topMargin = dp(10) }
             setOnClickListener {
                 val u = userEdit.text.toString().trim()
-                val p = passEdit.text.toString()
-                if (u.isEmpty() || p.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "Please enter Username & Password", Toast.LENGTH_SHORT).show()
+                val answer = JSONObject(RustsecNative.nativeSignIn(u, passEdit.text.toString()))
+                if (answer.has("error")) {
+                    Toast.makeText(this@MainActivity, answer.getString("error"), Toast.LENGTH_LONG).show()
                     return@setOnClickListener
                 }
-                val derived = try {
-                    RustsecNative.nativeDeriveAccountSecret(u, p)
-                } catch (_: Throwable) {
-                    "$u:$p"
-                }
                 prefs.edit()
-                    .putString("account_user", u)
                     .putString("last_user", u)
-                    .putString("account_secret", derived)
+                    .putString("login_secret", answer.getString("secret"))
+                    .remove("pcs")
                     .apply()
                 activeTab = 0
                 renderCurrentScreen()
@@ -276,9 +260,8 @@ class MainActivity : AppCompatActivity() {
                 marginEnd = dp(8)
             }
         }
-        val userName = prefs.getString("account_user", "User") ?: "User"
         val userLabel = TextView(this).apply {
-            text = userName
+            text = prefs.getString("last_user", "")
             textSize = 14f
             setTextColor(Color.WHITE)
             paint.isFakeBoldText = true
@@ -315,7 +298,7 @@ class MainActivity : AppCompatActivity() {
             renderCurrentScreen()
         })
         bottomBar.addView(navButton("Sign Out", false, "#F87171") {
-            prefs.edit().remove("account_user").remove("account_secret").apply()
+            prefs.edit().remove("login_secret").remove("pcs").apply()
             renderCurrentScreen()
         })
         shell.addView(bottomBar)
@@ -351,62 +334,14 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
-        // Search + Reload row (just like Parsec!)
-        val searchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(16) }
-        }
-        val searchEdit = EditText(this).apply {
-            hint = "Search Computers"
-            setText(searchFilter)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#6B7280"))
-            textSize = 14f
-            setSingleLine(true)
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            background = roundedBg("#121419", "#374151", 6)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(14)
-            }
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    searchFilter = s?.toString()?.trim()?.lowercase() ?: ""
-                    renderComputerCards()
-                }
-                override fun afterTextChanged(s: Editable?) {}
-            })
-        }
-        val reloadBtn = TextView(this).apply {
+        col.addView(TextView(this).apply {
             text = "Reload"
             textSize = 15f
             setTextColor(Color.parseColor("#38BDF8"))
             paint.isFakeBoldText = true
-            setPadding(dp(8), dp(8), dp(4), dp(8))
+            setPadding(0, 0, dp(12), dp(14))
             setOnClickListener { refreshComputers() }
-        }
-        searchRow.addView(searchEdit)
-        searchRow.addView(reloadBtn)
-        col.addView(searchRow)
-
-        // Proactive Android VPN warning banner (saves hours of debugging LAN timeouts!)
-        if (isAndroidVpnActive()) {
-            col.addView(TextView(this).apply {
-                text = "⚠ VPN aktif di HP kamu — sebagian VPN memblokir koneksi LAN lokal. Jika gagal konek, matikan VPN sementara atau aktifkan LAN bypass."
-                textSize = 12f
-                setTextColor(Color.parseColor("#FDE68A"))
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                background = roundedBg("#2B2311", "#854D0E", 8)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(14) }
-            })
-        }
+        })
 
         // 1-Tap In-App Update Banner (only shown when a newer GitHub Release is available!)
         val updBox = LinearLayout(this).apply {
@@ -450,11 +385,10 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
         computerListView = listBox
+        renderComputerCards()
         col.addView(listBox)
 
-        // Subtle footer hint (EasySMX status + manual IP info)
         val hint = TextView(this).apply {
-            text = "Searching your network..."
             textSize = 12f
             setTextColor(Color.parseColor("#6B7280"))
             setPadding(0, dp(10), 0, 0)
@@ -465,113 +399,39 @@ class MainActivity : AppCompatActivity() {
         return col
     }
 
-    private fun resolveEffectiveSignalingUrl(): String {
-        val custom = prefs.getString("signaling_url", "")?.trim() ?: ""
-        // If user entered a permanent self-hosted custom URL (not an ephemeral trycloudflare tunnel), respect it.
-        if (custom.isNotEmpty() && !custom.contains(".trycloudflare.com", ignoreCase = true)) {
-            resolvedSignalingUrl = custom
-            return custom
-        }
-        // Otherwise auto-fetch the live Zero-Config Rustsec signaling server URL!
-        val autoUrl = AppUpdater.fetchAutoSignalingUrl()
-        if (!autoUrl.isNullOrBlank()) {
-            if (resolvedSignalingUrl != autoUrl) {
-                AppLog.info("Auto-Signaling ready: $autoUrl")
-            }
-            resolvedSignalingUrl = autoUrl
-            return autoUrl
-        }
-        // Offline / fallback to cached URL if GitHub is momentarily unreachable
-        val fallback = resolvedSignalingUrl.ifEmpty { custom }
-        return fallback
-    }
-
     private fun refreshComputers() {
-        statusHintView?.text = "Scanning LAN (<1ms) & WAN..."
-        val secret = prefs.getString("account_secret", "") ?: ""
-
+        val secret = prefs.getString("login_secret", "") ?: ""
+        if (secret.isEmpty()) return
+        statusHintView?.text = "Looking for your PCs..."
+        if (searching) return
+        searching = true
         Thread {
-            val sigUrl = resolveEffectiveSignalingUrl()
-            val discovered = mutableListOf<DiscoveredComputer>()
-
-            // 1. Auto-discover LAN PCs (<1ms)
-            try {
-                val lanArr = JSONArray(RustsecNative.nativeDiscoverLanHosts(1500))
-                AppLog.info("LAN scan found ${lanArr.length()} host(s) (VPN=${isAndroidVpnActive()})")
-                for (i in 0 until lanArr.length()) {
-                    val o = lanArr.getJSONObject(i)
-                    val name = o.optString("display_name", "PC Rumah")
-                    val addr = o.optString("addr", "")
-                    val gpu = o.optString("gpu_name", "RTX GPU")
-                    if (addr.isNotEmpty()) {
-                        discovered.add(
-                            DiscoveredComputer(
-                                displayName = name,
-                                subtitle = "Your Computer · Direct LAN ($gpu)",
-                                isWan = false,
-                                directAddr = addr,
-                                peerId = o.optString("peer_id", "")
-                            )
-                        )
-                    }
-                }
-            } catch (e: Throwable) {
-                AppLog.err("LAN scan exception: ${e.message}")
+            // Without this many phones do not hear what a PC on the same Wi-Fi calls out.
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val ears = wifi?.createMulticastLock("rustsec")
+            ears?.acquire()
+            val found = try {
+                JSONObject(RustsecNative.nativeFindPcs(secret, prefs.getString("pcs", "[]") ?: "[]"))
+            } finally {
+                ears?.release()
             }
-
-            // 2. Auto-fetch Online WAN PCs if Signaling URL configured
-            if (sigUrl.isNotEmpty()) {
-                try {
-                    val raw = RustsecNative.nativeFetchWanHosts(sigUrl, secret)
-                    val resp = JSONObject(raw)
-                    val err = resp.optString("error", "")
-                    if (err.isNotEmpty() && err != "null") {
-                        AppLog.err("WAN Signaling ($sigUrl) error: $err")
-                    }
-                    val wanArr = resp.optJSONArray("hosts") ?: JSONArray()
-                    AppLog.info("WAN Signaling ($sigUrl) returned ${wanArr.length()} online host(s)")
-                    for (i in 0 until wanArr.length()) {
-                        val o = wanArr.getJSONObject(i)
-                        val pid = o.optString("peer_id", "")
-                        if (discovered.none { it.peerId == pid }) {
-                            val name = o.optString("display_name", "Remote PC")
-                            val nat = o.optString("nat_type", "P2P")
-                            discovered.add(
-                                DiscoveredComputer(
-                                    displayName = name,
-                                    subtitle = "Your Computer · WAN Zero-VPN ($nat)",
-                                    isWan = true,
-                                    directAddr = "",
-                                    peerId = pid
-                                )
-                            )
-                        }
-                    }
-                } catch (e: Throwable) {
-                    AppLog.err("WAN Signaling exception: ${e.message}")
-                }
-            }
-
-            // 3. Fallback card for saved Manual PC IP (if router isolates UDP broadcast)
-            val savedIp = prefs.getString("manual_ip", "192.168.2.200:47960")?.trim() ?: ""
-            if (discovered.isEmpty() && savedIp.contains(":")) {
-                discovered.add(
-                    DiscoveredComputer(
-                        displayName = prefs.getString("manual_name", "PC-RUMAH-RTX3070") ?: "PC-RUMAH-RTX3070",
-                        subtitle = "Your Computer · Direct ($savedIp)",
-                        isWan = false,
-                        directAddr = savedIp,
-                        peerId = "saved-manual"
-                    )
-                )
-            }
-
             runOnUiThread {
-                allComputers = discovered
-                renderComputerCards()
-                val pad = if (GamepadHandler.hasConnectedGamepad()) " · EasySMX M15 Ready" else ""
-                val modeName = modeLabel(prefs.getInt("stream_mode", 1))
-                statusHintView?.text = "Profile: $modeName$pad · Tap Settings to change IP or Profile"
+                searching = false
+                if (secret != prefs.getString("login_secret", "")) {
+                    // Someone else has signed in meanwhile.
+                    refreshComputers()
+                } else {
+                    val pcs = found.getJSONArray("pcs")
+                    prefs.edit().putString("pcs", pcs.toString()).apply()
+                    renderComputerCards()
+                    val code = found.getString("code")
+                    val trouble = found.getString("trouble")
+                    statusHintView?.text = when {
+                        trouble.isNotEmpty() -> trouble
+                        pcs.length() == 0 -> "No PC yet. Open Rustsec there and sign in with the same username and password; it must show the login code $code."
+                        else -> "Login code $code. Your PCs show the same one."
+                    }
+                }
             }
         }.start()
     }
@@ -580,11 +440,9 @@ class MainActivity : AppCompatActivity() {
         val box = computerListView ?: return
         box.removeAllViews()
 
-        val filtered = allComputers.filter {
-            searchFilter.isEmpty() || it.displayName.lowercase().contains(searchFilter)
-        }
-
-        for (pc in filtered) {
+        val pcs = JSONArray(prefs.getString("pcs", "[]") ?: "[]")
+        for (i in 0 until pcs.length()) {
+            val pc = pcs.getJSONObject(i)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -611,13 +469,17 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             infoCol.addView(TextView(this).apply {
-                text = pc.displayName
+                text = pc.getString("name")
                 textSize = 15f
                 setTextColor(Color.WHITE)
                 paint.isFakeBoldText = true
             })
             infoCol.addView(TextView(this).apply {
-                text = pc.subtitle
+                text = when {
+                    !pc.isNull("near") -> "On this network"
+                    pc.getBoolean("online") -> "Online"
+                    else -> "Offline"
+                }
                 textSize = 12f
                 setTextColor(Color.parseColor("#9CA3AF"))
                 setPadding(0, dp(2), 0, 0)
@@ -643,25 +505,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun connectToComputer(pc: DiscoveredComputer) {
-        val secret = prefs.getString("account_secret", "") ?: ""
-        val mode = prefs.getInt("stream_mode", 1)
-        val intent = Intent(this, StreamActivity::class.java).apply {
-            if (pc.isWan) {
-                val activeSig = resolvedSignalingUrl.ifEmpty {
-                    prefs.getString("signaling_url", "")?.trim() ?: ""
-                }
-                putExtra("connect_type", "wan")
-                putExtra("signaling_url", activeSig)
-                putExtra("host_id", pc.peerId)
-            } else {
-                putExtra("connect_type", "direct")
-                putExtra("host_addr", pc.directAddr)
-            }
-            putExtra("secret", secret)
-            putExtra("mode", mode)
-        }
-        startActivity(intent)
+    private fun connectToComputer(pc: JSONObject) {
+        startActivity(Intent(this, StreamActivity::class.java).apply {
+            putExtra("secret", prefs.getString("login_secret", ""))
+            putExtra("pc", pc.toString())
+            putExtra("smooth_first", prefs.getBoolean("smooth_first", false))
+        })
     }
 
     // ==================== 4. CLEAN SETTINGS TAB ====================
@@ -689,63 +538,16 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(14) }
         }
-        profileCard.addView(fieldLabel("Streaming Profile"))
-        val savedMode = prefs.getInt("stream_mode", 1)
+        profileCard.addView(fieldLabel("When the internet is slow"))
         val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
-        group.addView(settingRadio("Game LAN 120Hz (Ultra-Low Latency Wi-Fi)", 1, savedMode == 1))
-        group.addView(settingRadio("Game WAN 4G/5G (Adaptive Bitrate + FEC)", 2, savedMode == 2))
-        group.addView(settingRadio("Work 4:4:4 (Sharp Text & Desktop Zoom)", 0, savedMode == 0))
+        val smooth = prefs.getBoolean("smooth_first", false)
+        group.addView(settingRadio("Keep it sharp (work and most games)", 1, !smooth))
+        group.addView(settingRadio("Keep it smooth (fast games)", 2, smooth))
         group.setOnCheckedChangeListener { _, checkedId ->
-            prefs.edit().putInt("stream_mode", checkedId).apply()
+            prefs.edit().putBoolean("smooth_first", checkedId == 2).apply()
         }
         profileCard.addView(group)
         col.addView(profileCard)
-
-        // Network & Fallback Card
-        val netCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-            background = roundedBg("#1F232B", "#323846", 10)
-        }
-        netCard.addView(fieldLabel("Fallback Direct PC Address (LAN IP:Port)"))
-        val ipEdit = cleanInput("192.168.2.200:47960", prefs.getString("manual_ip", "192.168.2.200:47960") ?: "192.168.2.200:47960")
-        netCard.addView(ipEdit)
-
-        netCard.addView(fieldLabel("Custom Signaling Server (Optional — leave blank for Auto)"))
-        val savedSig = prefs.getString("signaling_url", "")?.trim() ?: ""
-        val displayCustomSig = if (savedSig.contains(".trycloudflare.com", ignoreCase = true)) "" else savedSig
-        val sigEdit = cleanInput("Auto (Zero-Config Parsec Mode)", displayCustomSig)
-        netCard.addView(sigEdit)
-        if (resolvedSignalingUrl.isNotEmpty()) {
-            netCard.addView(TextView(this).apply {
-                text = "Active WAN Signaling: $resolvedSignalingUrl"
-                textSize = 11f
-                setTextColor(Color.parseColor("#38BDF8"))
-                setPadding(0, 0, 0, dp(8))
-            })
-        }
-
-        val saveBtn = Button(this).apply {
-            text = "Save Settings"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            background = roundedBg("#2563EB", "#3B82F6", 8)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(44)
-            ).apply { topMargin = dp(8) }
-            setOnClickListener {
-                prefs.edit()
-                    .putString("manual_ip", ipEdit.text.toString().trim())
-                    .putString("signaling_url", sigEdit.text.toString().trim())
-                    .apply()
-                Toast.makeText(this@MainActivity, "Settings saved!", Toast.LENGTH_SHORT).show()
-                activeTab = 0
-                renderCurrentScreen()
-            }
-        }
-        netCard.addView(saveBtn)
-        col.addView(netCard)
 
         // ==================== APP VERSION & IN-APP OTA UPDATER ====================
         val updateCard = LinearLayout(this).apply {
@@ -757,11 +559,11 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(14) }
         }
-        updateCard.addView(fieldLabel("App Version & In-App Auto-Update"))
+        updateCard.addView(fieldLabel("Version"))
         val verStatus = TextView(this).apply {
             text = availableUpdate?.let {
-                "Versi sekarang: v${BuildConfig.VERSION_NAME} · Tersedia v${it.versionName}!"
-            } ?: "Versi sekarang: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
+                "This is version ${BuildConfig.VERSION_NAME}. Version ${it.versionName} is available."
+            } ?: "This is version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})."
             textSize = 13f
             setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(0, 0, 0, dp(10))
@@ -770,7 +572,7 @@ class MainActivity : AppCompatActivity() {
         updateCard.addView(verStatus)
 
         val checkUpdBtn = Button(this).apply {
-            text = availableUpdate?.let { "Update ke v${it.versionName}" } ?: "Check for Updates"
+            text = availableUpdate?.let { "Update to ${it.versionName}" } ?: "Check for Updates"
             isAllCaps = false
             setTextColor(Color.WHITE)
             background = roundedBg("#0284C7", "#38BDF8", 8)
@@ -790,16 +592,14 @@ class MainActivity : AppCompatActivity() {
                             isEnabled = true
                             if (info != null) {
                                 availableUpdate = info
-                                verStatus.text = "Update baru ditemukan: v${info.versionName} (build ${info.versionCode})!"
-                                text = "Update ke v${info.versionName}"
-                                Toast.makeText(this@MainActivity, "Rustsec v${info.versionName} siap diupdate!", Toast.LENGTH_SHORT).show()
+                                verStatus.text = "Version ${info.versionName} is available."
+                                text = "Update to ${info.versionName}"
                             } else if (err != null) {
-                                verStatus.text = "Gagal cek update: $err"
+                                verStatus.text = "Could not check for updates: $err"
                                 text = "Check for Updates"
                             } else {
-                                verStatus.text = "Sudah versi paling baru (v${BuildConfig.VERSION_NAME}, build ${BuildConfig.VERSION_CODE})."
+                                verStatus.text = "Version ${BuildConfig.VERSION_NAME} is the newest."
                                 text = "Check for Updates"
-                                Toast.makeText(this@MainActivity, "Rustsec sudah versi terbaru!", Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
@@ -820,7 +620,7 @@ class MainActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { topMargin = dp(14) }
         }
-        logCard.addView(fieldLabel("Activity & Error Logs (Auto-Captured)"))
+        logCard.addView(fieldLabel("Log"))
 
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -830,29 +630,9 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(10) }
         }
 
-        val probeBtn = smallActionBtn("Test STUN/NAT", "#0F766E") {
-            AppLog.info("Running STUN / NAT probe from this phone...")
-            Thread {
-                val raw = try {
-                    RustsecNative.nativeProbeNetwork()
-                } catch (e: Throwable) {
-                    """{"nat_type":"Error","verdict":"${e.message}"}"""
-                }
-                try {
-                    val j = JSONObject(raw)
-                    AppLog.info("Phone LAN IP : ${j.optString("lan_ip", "-")}")
-                    AppLog.info("Public STUN  : ${j.optString("public_addr", "Unreachable")} (RTT ${j.optDouble("stun_rtt_ms", 0.0).toInt()} ms)")
-                    AppLog.info("NAT Type     : ${j.optString("nat_type", "Unknown")}")
-                    AppLog.info("Verdict      : ${j.optString("verdict", "-")}")
-                } catch (_: Throwable) {
-                    AppLog.info("Probe raw: $raw")
-                }
-            }.start()
-        }
-
         val copyBtn = smallActionBtn("Copy Logs", "#2563EB") {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            cm?.setPrimaryClip(ClipData.newPlainText("Rustsec Logs", AppLog.exportText()))
+            cm?.setPrimaryClip(ClipData.newPlainText("Rustsec Logs", AppLog.exportText() + "\n" + RustsecNative.nativeLog()))
             Toast.makeText(this, "Logs copied to clipboard!", Toast.LENGTH_SHORT).show()
         }
 
@@ -861,7 +641,6 @@ class MainActivity : AppCompatActivity() {
             AppLog.info("Logs cleared.")
         }
 
-        actionRow.addView(probeBtn)
         actionRow.addView(copyBtn)
         actionRow.addView(clearBtn)
         logCard.addView(actionRow)
@@ -888,10 +667,6 @@ class MainActivity : AppCompatActivity() {
     private fun refreshLogConsole() {
         val tv = logConsoleView ?: return
         val entries = AppLog.snapshot()
-        if (entries.isEmpty()) {
-            tv.text = "No activity logged yet."
-            return
-        }
         val sb = SpannableStringBuilder()
         // Show newest logs at top so errors are immediately visible without scrolling!
         for (entry in entries.asReversed().take(80)) {
@@ -905,6 +680,7 @@ class MainActivity : AppCompatActivity() {
             }
             sb.setSpan(ForegroundColorSpan(color), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
+        sb.append(RustsecNative.nativeLog())
         tv.text = sb
     }
 
@@ -925,23 +701,6 @@ class MainActivity : AppCompatActivity() {
         }
 
     // ==================== HELPERS ====================
-
-    private fun isAndroidVpnActive(): Boolean {
-        return try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-            val net = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(net) ?: return false
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun modeLabel(mode: Int): String = when (mode) {
-        0 -> "Work 4:4:4"
-        2 -> "Game WAN 4G/5G"
-        else -> "Game LAN 120Hz"
-    }
 
     private fun navButton(label: String, active: Boolean, colorHex: String, onClick: () -> Unit): TextView =
         TextView(this).apply {
