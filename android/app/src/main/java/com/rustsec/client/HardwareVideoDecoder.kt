@@ -36,8 +36,9 @@ class HardwareVideoDecoder(private val surface: Surface, private val onShown: (i
             }
             val mc = codec ?: return false
             try {
-                // Better late than left out: every picture builds on the one before it.
-                val input = mc.dequeueInputBuffer(100_000)
+                // Better late than left out: every picture builds on the one before it. A decoder may
+                // need a moment to get going, and starting it again would take even longer.
+                val input = mc.dequeueInputBuffer(2_000_000)
                 val buffer = if (input >= 0) mc.getInputBuffer(input) else null
                 if (buffer != null && data.size <= buffer.capacity()) {
                     buffer.clear()
