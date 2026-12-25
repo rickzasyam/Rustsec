@@ -4,7 +4,7 @@
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use iroh::endpoint::{
-    presets, Connection, ConnectionError, Controller, ControllerFactory, ControllerMetrics, Incoming, QuicTransportConfig,
+    presets, Accepting, Connection, ConnectionError, Controller, ControllerFactory, ControllerMetrics, QuicTransportConfig,
     RecvStream, RelayMode, RttEstimator, SendStream,
 };
 use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
@@ -178,9 +178,11 @@ impl Host {
                     incoming.refuse();
                     continue;
                 };
+                // Late answers to the PC's own questions about its address end up here, too.
+                let Ok(visitor) = incoming.accept() else { continue };
                 let (login, tx) = (login.clone(), tx.clone());
                 tokio::spawn(async move {
-                    match timeout(LOGIN_TIME, check_login(incoming, &login)).await {
+                    match timeout(LOGIN_TIME, check_login(visitor, &login)).await {
                         Ok(Ok(link)) => drop(tx.send(link).await),
                         Ok(Err(e)) => tracing::warn!("refused a connection: {e:#}"),
                         Err(_) => tracing::warn!("refused a connection: no login in time"),
@@ -245,8 +247,8 @@ fn channel_id(conn: &Connection) -> Result<[u8; 32]> {
 }
 
 /// Dropping the connection on any error hangs up, so a refused device learns nothing.
-async fn check_login(incoming: Incoming, account: &Account) -> Result<Link> {
-    let conn = incoming.accept()?.await?;
+async fn check_login(visitor: Accepting, account: &Account) -> Result<Link> {
+    let conn = visitor.await?;
     let mut control = conn.accept_uni().await?;
     let mut hello = [0; 33];
     control.read_exact(&mut hello).await?;

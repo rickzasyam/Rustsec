@@ -95,7 +95,7 @@ Nyalakan **Show stats** di menu. Contohnya:
 
 ## Android
 
-[`rustsec-android.apk`](https://github.com/rickzasyam/Rustsec/releases/tag/android-latest) menampilkan PC di HP, dengan perbesaran dua jari dan gamepad. Versi 0.3-nya belum pernah dicoba di HP sungguhan. Salin-tempel belum ada, dan game yang menahan mouse belum bisa dikendalikan dengan sentuhan.
+[`rustsec-android.apk`](https://github.com/rickzasyam/Rustsec/releases/tag/android-latest) menampilkan PC di HP, dengan perbesaran dua jari dan gamepad. Setiap versi baru dicoba dulu di HP emulator sebelum terbit (`android/try_app.py`): memperbarui, masuk, menyambung, melihat, mengetuk, dan mengetik. Salin-tempel belum ada, dan game yang menahan mouse belum bisa dikendalikan dengan sentuhan.
 
 ## Untuk pengembang
 
@@ -113,4 +113,4 @@ cargo test -p rustsec-app the_window_in_use -- --ignored --nocapture            
 cargo test --release -p rustsec-app the_way_to_the_eyes -- --ignored --nocapture   # jeda sampai cahaya di monitor
 ```
 
-Menerbitkan versi baru: naikkan `CURRENT_VERSION_CODE` dan `CURRENT_VERSION_NAME` di `crates/rustsec-app/src/updater.rs`, lalu push ke `main`. GitHub membangun dan menerbitkannya, dan semua Rustsec yang terpasang menawarkannya lewat tombol **Update**.
+Menerbitkan versi baru: naikkan `CURRENT_VERSION_CODE` dan `CURRENT_VERSION_NAME` di `crates/rustsec-app/src/updater.rs`, untuk HP `versionCode` dan `versionName` di `android/app/build.gradle.kts`, lalu push ke `main`. GitHub membangun dan menerbitkannya, dan semua Rustsec yang terpasang menawarkannya lewat tombol **Update**.

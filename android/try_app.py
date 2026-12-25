@@ -87,8 +87,9 @@ def try_app(published, new):
     # Android refuses an update that is signed with another key or is not newer.
     adb("install", "-r", new)
 
-    # Android explains full screen once, right on top of the picture.
+    # Android puts these on top of the app: how full screen works, and that the emulator is slow.
     adb("shell", "settings", "put", "secure", "immersive_mode_confirmations", "confirmed")
+    adb("shell", "settings", "put", "global", "hide_error_dialogs", "1")
     adb("shell", "am", "start", "-W", "-n", f"{APP}/.MainActivity")
     for i, text in enumerate(["try", PASSWORD]):
         fields = until("the sign-in page", lambda: [view for view in views() if view[1].endswith("EditText")])

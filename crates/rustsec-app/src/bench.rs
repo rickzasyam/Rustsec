@@ -149,6 +149,55 @@ async fn this_pc_in_use() {
     unsafe { SetCursorPos(was.0, was.1).unwrap() };
 }
 
+/// Shares a painted PC over the internet under a login made up for this, so that the phone app can be
+/// tried from another network without showing this screen or touching the mouse.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "waits for the phone app"]
+async fn a_painted_pc_for_the_phone() {
+    rustsec_capture::be_quick();
+    let _ = tracing_subscriber::fmt().with_env_filter("warn,rustsec=info,rustsec_net=info").with_ansi(false).try_init();
+    let secret = rustsec_protocol::account::sign_in("try", &std::env::var("TRY_PASSWORD").unwrap()).unwrap();
+    // The port that the firewall and the router know.
+    let mut host = Host::bind(Account::from_secret(&secret), &[2; 16], 47960, Reach::Internet).await.unwrap();
+    host.announce("Test PC").unwrap();
+    let pc = || Pc {
+        screen: Box::new(|_, _| {
+            let h = setting("TRY_HEIGHT", 1440);
+            let w = h * 16 / 9;
+            let mut picture = Picture { grid: Grid { width: w, height: h }, pixels: vec![255; (w * h * 4) as usize] };
+            for (i, pixel) in picture.pixels.chunks_mut(4).enumerate() {
+                let (x, y) = (i as u32 % w, i as u32 / w);
+                pixel[..3].copy_from_slice(&match (y < h / 2, x < w / 2) {
+                    (true, true) => [0, 0, 255],
+                    (true, false) => [0, 255, 0],
+                    (false, true) => [255, 0, 0],
+                    (false, false) => [255, 255, 255],
+                });
+            }
+            let (screen, show) = Painted::new(&picture);
+            // Ten seconds of movement, ten seconds of rest.
+            std::thread::spawn(move || {
+                let mut random: rand::rngs::StdRng = rand::SeedableRng::seed_from_u64(1);
+                for i in 0u32.. {
+                    if i / 600 % 2 == 0 {
+                        picture.write(&mut random, (i * 14) % (w - 800), h / 2 - 8, 800);
+                        if show.send(picture.clone()).is_err() {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_micros(16_600));
+                }
+            });
+            Ok((screen, RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }))
+        }),
+        injector: Injector::new(Box::new(|input| println!("{}", describe(input)))),
+        pointer: Box::new(|| Some((0, 0))),
+        board: None,
+        sound: false,
+    };
+    share(host, pc, |text| println!("{text}"), sleep(time())).await;
+}
+
 /// The viewer's side as on the laptop: the window covers the screen, and mouse and keys go through
 /// Windows. The PC is a painted one that writes down what reaches it.
 #[tokio::test(flavor = "multi_thread")]
