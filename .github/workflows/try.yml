@@ -1,0 +1,59 @@
+name: Try the phone app
+
+on:
+  push:
+    branches: [ gambar-tajam ]
+    paths:
+      - 'android/try_app.py'
+      - '.github/workflows/try.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  try-in-emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch the published app and the new one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download android-latest -p rustsec-android.apk -D published
+          gh run download 51745358929 -n rustsec-android-arm64-apk -D new
+
+      - name: Start a phone
+        run: |
+          sudo chmod 666 /dev/kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          phone="system-images;android-34;google_apis;x86_64"
+          "$tools/sdkmanager" platform-tools emulator "$phone" < <(yes) > /dev/null
+          echo no | "$tools/avdmanager" create avd -n phone -d pixel_6 -k "$phone"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the PC for it
+        run: cargo test --no-run -p rustsec-android-ffi
+
+      - name: Try the app
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          python3 android/try_app.py published/rustsec-android.apk new/rustsec-android.apk
+
+      - name: Upload what the phone showed
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shown
+          path: |
+            shown
+            emulator.log

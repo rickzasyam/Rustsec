@@ -249,6 +249,7 @@ impl io::Write for Log {
 mod tests {
     use super::*;
     use rustsec_net::link::{Event, Host, Lane, Link};
+    use rustsec_protocol::account::sign_in;
     use rustsec_protocol::audio::encode_stereo_adpcm;
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
@@ -330,7 +331,11 @@ mod tests {
     }
 
     /// Listens until something fits.
-    async fn hear<T>(pc: &mut Link, what: &str, mut fits: impl FnMut(Option<ToHost>, Option<Quick>) -> Option<T>) -> T {
+    async fn hear<T>(pc: &mut Link, what: &str, fits: impl FnMut(Option<ToHost>, Option<Quick>) -> Option<T>) -> T {
+        hear_for(3000 * MS, pc, what, fits).await
+    }
+
+    async fn hear_for<T>(time: Duration, pc: &mut Link, what: &str, mut fits: impl FnMut(Option<ToHost>, Option<Quick>) -> Option<T>) -> T {
         let listen = async {
             loop {
                 let found = match pc.recv().await.expect("the phone hung up") {
@@ -343,7 +348,7 @@ mod tests {
                 }
             }
         };
-        timeout(3000 * MS, listen).await.unwrap_or_else(|_| panic!("{what}"))
+        timeout(time, listen).await.unwrap_or_else(|_| panic!("{what}"))
     }
 
     async fn receipt(pc: &mut Link, video: u32, shown: u32) {
@@ -451,6 +456,62 @@ mod tests {
         receipt(&mut pc, 1, 1).await;
         pc.tx.close("another device took over");
         robot.until("ended The connection to home ended: another device took over").await;
+    }
+
+    /// Plays the app in an emulator what the encoder of a real PC recorded, and listens to its
+    /// fingers. `android/try_app.py` starts it and does the rest.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "waits for the app"]
+    async fn a_pc_for_the_app() {
+        const PATIENCE: Duration = Duration::from_secs(90);
+        let secret = sign_in("try", &std::env::var("TRY_PASSWORD").unwrap()).unwrap();
+        let mut host = Host::bind(Account::from_secret(&secret), &[1; 16], 0, Reach::Internet).await.unwrap();
+        host.announce("Test PC").unwrap();
+        let mut pc = timeout(5 * PATIENCE, host.accept()).await.expect("nobody came").unwrap();
+        println!("\nthe phone is here");
+        pc.tx.send(Lane::Control, &[&encode(&ToClient::Rumble { large: 200, small: 0 })]).await.unwrap();
+        let (start, mut id) = (Instant::now(), 0);
+        for (codec, film) in [(Codec::H264, &include_bytes!("../films/h264")[..]), (Codec::Hevc, include_bytes!("../films/hevc"))] {
+            let film: Vec<Vec<u8>> = decode(film).unwrap();
+            let (tx, first) = (pc.tx.clone(), id + 1);
+            id += film.len() as u32;
+            tokio::spawn(async move {
+                for (id, picture) in (first..).zip(film) {
+                    let load = Load::Video { codec, key: id == first, width: 1280, height: 720, changed: vec![] };
+                    let head = Head { id, scene: id, sent: start.elapsed().as_micros() as u32, age: 0, load };
+                    tx.send(Lane::Video, &[&encode(&head), &picture]).await.unwrap();
+                    tx.send_datagram(encode(&Quick::Sound(encode_stereo_adpcm(&[500; 960]))));
+                    sleep(16 * MS).await;
+                }
+            });
+            hear_for(PATIENCE, &mut pc, "the film never ended", |act, quick| {
+                assert_ne!(act, Some(ToHost::Refresh), "the decoder lost its place");
+                matches!(quick, Some(Quick::Got(got)) if got.shown == id).then_some(())
+            })
+            .await;
+            println!("\n{codec:?} is on the screen");
+            if codec == Codec::H264 {
+                let click = |act: Option<ToHost>, _: Option<Quick>| match act? {
+                    ToHost::Button { button, down, motion } => Some((button, down, motion.at)),
+                    _ => None,
+                };
+                for down in [true, false] {
+                    assert_eq!(hear_for(PATIENCE, &mut pc, "no tap", click).await, (0, down, (32768, 32768)));
+                }
+            }
+        }
+        let mut keys = vec![];
+        let typed = |act: Option<ToHost>, _: Option<Quick>| match act? {
+            ToHost::Key(key) => {
+                keys.extend(key.pressed.then_some(key.vk_code));
+                (key.vk_code == 0x53 && !key.pressed).then_some(())
+            }
+            _ => None,
+        };
+        hear_for(PATIENCE, &mut pc, "nothing typed", typed).await;
+        assert_eq!(keys, [0x49, 0x54, 0xDE, 0x53], "it's");
+        println!("\nthe text is here");
+        timeout(PATIENCE, async { while pc.recv().await.is_some() {} }).await.expect("the phone never left");
     }
 
     #[test]
