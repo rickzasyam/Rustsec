@@ -27,13 +27,19 @@ jobs:
           gh run download 51745358929 -n rustsec-android-arm64-apk -D new
 
       - name: Start a phone
+        env:
+          # Without it the phone is made in one folder and looked for in another.
+          ANDROID_AVD_HOME: ${{ github.workspace }}/phones
         run: |
+          mkdir "$ANDROID_AVD_HOME"
           sudo chmod 666 /dev/kvm
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
           phone="system-images;android-34;google_apis;x86_64"
           "$tools/sdkmanager" platform-tools emulator "$phone" < <(yes) > /dev/null
           echo no | "$tools/avdmanager" create avd -n phone -d pixel_6 -k "$phone"
           nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          sleep 5
+          if ! kill -0 $!; then cat emulator.log; exit 1; fi
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable

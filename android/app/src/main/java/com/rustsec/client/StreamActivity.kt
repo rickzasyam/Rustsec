@@ -679,6 +679,11 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         KeyEvent.KEYCODE_PERIOD -> 0xBE to false
         KeyEvent.KEYCODE_SLASH -> 0xBF to false
         KeyEvent.KEYCODE_SEMICOLON -> 0xBA to false
+        KeyEvent.KEYCODE_APOSTROPHE -> 0xDE to false
+        KeyEvent.KEYCODE_LEFT_BRACKET -> 0xDB to false
+        KeyEvent.KEYCODE_RIGHT_BRACKET -> 0xDD to false
+        KeyEvent.KEYCODE_BACKSLASH -> 0xDC to false
+        KeyEvent.KEYCODE_GRAVE -> 0xC0 to false
         else -> null
     }
 

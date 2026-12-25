@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-android-apk:
@@ -97,11 +97,81 @@ jobs:
             rustsec-android.apk
             version.json
 
-      - name: Publish APK & version.json to GitHub Release (android-latest)
-        # A run on another branch only builds.
-        if: github.ref == 'refs/heads/main'
+  try-in-emulator:
+    needs: build-android-apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch the new app
+        uses: actions/download-artifact@v4
+        with:
+          name: rustsec-android-arm64-apk
+          path: new
+
+      - name: Fetch the published app
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download android-latest -p rustsec-android.apk -D published
+
+      - name: Start a phone
+        env:
+          # Without it the phone is made in one folder and looked for in another.
+          ANDROID_AVD_HOME: ${{ github.workspace }}/phones
+        run: |
+          mkdir "$ANDROID_AVD_HOME"
+          sudo chmod 666 /dev/kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          # This one also runs apps made for ARM.
+          phone="system-images;android-34;google_apis;x86_64"
+          "$tools/sdkmanager" platform-tools emulator "$phone" < <(yes) > /dev/null
+          echo no | "$tools/avdmanager" create avd -n phone -d pixel_6 -k "$phone"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
+          sleep 5
+          if ! kill -0 $!; then cat emulator.log; exit 1; fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the PC for it
+        run: cargo test --no-run -p rustsec-android-ffi
+
+      - name: Try the app
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          python3 android/try_app.py published/rustsec-android.apk new/rustsec-android.apk
+
+      - name: Upload what the phone showed
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shown
+          path: |
+            shown
+            emulator.log
+
+  publish:
+    needs: try-in-emulator
+    # A run on another branch only builds and tries.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch the new app
+        uses: actions/download-artifact@v4
+        with:
+          name: rustsec-android-arm64-apk
+
+      - name: Publish APK & version.json to GitHub Release (android-latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if gh release view android-latest >/dev/null 2>&1; then
             gh release upload android-latest rustsec-android.apk version.json --clobber

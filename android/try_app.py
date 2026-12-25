@@ -81,8 +81,8 @@ def try_app(published, new):
         until(text, lambda: any(text in line for line in heard) or pc.poll() and sys.exit("the PC gave up"), 90)
 
     threading.Thread(target=listen, daemon=True).start()
-    adb("wait-for-device")
-    until("the phone has started", lambda: adb("shell", "getprop", "sys.boot_completed").strip() == b"1", 300)
+    started = ["adb", "shell", "getprop", "sys.boot_completed"]
+    until("the phone has started", lambda: subprocess.run(started, capture_output=True).stdout.strip() == b"1", 300)
     adb("install", published)
     # Android refuses an update that is signed with another key or is not newer.
     adb("install", "-r", new)
