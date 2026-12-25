@@ -116,6 +116,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release download android-latest -p rustsec-android.apk -D published
 
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build the PC for it
+        run: cargo test --no-run -p rustsec-android-ffi
+
+      # Not while something is being built: Android gets so slow then that it complains.
       - name: Start a phone
         env:
           # Without it the phone is made in one folder and looked for in another.
@@ -131,15 +141,6 @@ jobs:
           nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > emulator.log 2>&1 &
           sleep 5
           if ! kill -0 $!; then cat emulator.log; exit 1; fi
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build the PC for it
-        run: cargo test --no-run -p rustsec-android-ffi
 
       - name: Try the app
         run: |
