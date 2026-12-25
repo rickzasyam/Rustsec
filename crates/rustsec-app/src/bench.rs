@@ -1,226 +1,470 @@
+//! Measurements and trials on this PC, one at a time and only when asked for:
+//! `cargo test --release -p rustsec-app the_real_screen -- --ignored --nocapture`
+
+use crate::client::watch;
+use crate::clip::tests::Paper;
+use crate::host::tests::describe;
+use crate::host::{share, this_pc, Pc};
+use crate::painted::{Painted, Picture};
+use crate::saved::{Prefs, Size};
+use crate::viewer::tests::Hidden;
+use crate::viewer::{Order, Shared};
 use anyhow::Result;
-use rustsec_protocol::congestion::CongestionController;
-use rustsec_protocol::crypto::{PeerRole, SessionCipher};
-use rustsec_protocol::fec::{encode_frame_shards, FecFrameCollector};
-use rustsec_protocol::packet::{AckFeedback, PacketHeader, PacketType, StreamMode};
-use std::time::Instant;
-use tokio::net::UdpSocket;
+use rustsec_capture::dxgi::{Capturer, News, Screen};
+use rustsec_capture::gpu::{compile, Gpu};
+use rustsec_capture::input::Injector;
+use rustsec_capture::scene::Grid;
+use rustsec_capture::tiles::Tiles;
+use rustsec_net::find::Listed;
+use rustsec_net::link::{Client, Host, Reach};
+use rustsec_protocol::account::Account;
+use rustsec_protocol::wire::{InputKeyEvent, Move};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
+use windows::core::{s, w, Interface};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::{Common::*, *};
+use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F24};
+use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// Benchmarks the REAL Phase 2B Full-1080p Zero-Copy GPU NVENC Pipeline end-to-end:
-/// DXGI VRAM -> D3D11 VideoProcessor (BGRA->NV12) -> Hardware NVENC MFT (with live bitrate reconfigure) ->
-/// ChaCha20-Poly1305 AEAD -> Adaptive RS-FEC (under simulated WAN loss) -> UDP Socket ->
-/// Hardware Media Foundation Decoder MFT!
-pub async fn run_pipeline_benchmark(frames: u32, sim_loss_percent: f32) -> Result<()> {
-    println!("============================================================");
-    println!(
-        "  RUSTSEC HARDWARE NVENC + DXVA BENCHMARK ({frames} frames, sim WAN loss = {sim_loss_percent:.1}%)"
-    );
-    println!("============================================================");
+fn setting(name: &str, usual: u32) -> u32 {
+    std::env::var(name).map_or(usual, |s| s.parse().unwrap())
+}
 
-    #[cfg(not(windows))]
-    {
-        return Err(anyhow!("Hardware NVENC MFT benchmark requires Windows"));
-    }
+fn time() -> Duration {
+    Duration::from_secs(setting("BENCH_SECONDS", 10).into())
+}
 
-    #[cfg(windows)]
-    {
-        use rustsec_capture::dxgi::DxgiCapturer;
-        use rustsec_capture::gpu_convert::GpuBgraToNv12;
-        use rustsec_capture::hw_decoder::HwVideoDecoder;
-        use rustsec_capture::hw_encoder::HwVideoEncoder;
-
-        let mut capturer = DxgiCapturer::new(0)?;
-        let width = capturer.width;
-        let height = capturer.height;
-
-        // Grab a live desktop GPU texture (or create a crisp 1080p GPU test texture if screen is completely idle)
-        let mut live_tex = None;
-        let mut capture_ms = 0.0f32;
-        for _ in 0..4 {
-            if let Ok(Some((tex, cap_us))) = capturer.capture_gpu_texture(80) {
-                live_tex = Some(tex);
-                capture_ms = cap_us as f32 / 1000.0;
-                break;
-            }
+/// Shares a PC and visits it from this one. The window stays hidden unless it is `seen`.
+async fn visit<S: Screen + 'static>(pc: impl Fn() -> Pc<S> + Send + 'static, seen: bool, prefs: Prefs) -> (isize, Arc<Shared>, JoinHandle<Result<()>>) {
+    rustsec_capture::be_quick();
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap() };
+    let (id, login) = ([9; 16], || Account::from_secret("mine"));
+    let host = Host::bind(login(), &id, 0, Reach::ThisNetwork).await.unwrap();
+    let near = Some(([127, 0, 0, 1], host.port()).into());
+    tokio::spawn(share(host, pc, |text| println!("{text}"), std::future::pending::<()>()));
+    let Hidden { viewer, hands } = Hidden::new();
+    viewer.shared.saved.lock().unwrap().prefs = prefs;
+    let (window, shared) = (viewer.window, viewer.shared.clone());
+    // As in the app it outlives the visit, or it could not say goodbye.
+    let client: &Client = Box::leak(Box::new(Client::new(login(), Reach::ThisNetwork).await.unwrap()));
+    let watching = tokio::spawn(async move {
+        let pc = Listed { id, name: "here".into(), online: true, near };
+        let link = client.connect(&pc.id, pc.near.as_slice()).await?;
+        if seen {
+            viewer.tell(Order::Show);
         }
+        watch(client, &pc, link, &viewer, hands, || Box::new(Paper::default())).await
+    });
+    (window, shared, watching)
+}
 
-        let gpu_bgra = if let Some(t) = live_tex {
-            println!("  Source Surface          -> LIVE DXGI VRAM {width}x{height} (captured in {capture_ms:.2} ms)");
-            t
-        } else {
-            let t = capturer.create_test_bgra_texture()?;
-            println!("  Source Surface          -> Synthetic VRAM {width}x{height} (desktop was idle)");
-            t
-        };
-
-        let gpu_conv = GpuBgraToNv12::new(
-            capturer.device(),
-            capturer.context(),
-            width,
-            height,
-            width,
-            height,
-        )?;
-        let mut hw_enc = HwVideoEncoder::new(
-            capturer.device(),
-            gpu_conv.out_width,
-            gpu_conv.out_height,
-            60,
-            18_000,
-            true,
-        )?;
-        let mut hw_dec = HwVideoDecoder::new(hw_enc.codec, gpu_conv.out_width, gpu_conv.out_height)?;
-
-        println!(
-            "  Active Hardware Encoder -> {} ({:?}, hw={})",
-            hw_enc.encoder_name, hw_enc.codec, hw_enc.is_hardware
-        );
-        println!(
-            "  Active Video Decoder    -> {} (DXVA GPU={})",
-            hw_dec.decoder_name, hw_dec.is_dxva_gpu
-        );
-
-        let tx_sock = UdpSocket::bind("127.0.0.1:0").await?;
-        let rx_sock = UdpSocket::bind("127.0.0.1:0").await?;
-        let rx_addr = rx_sock.local_addr()?;
-
-        let host_cipher = SessionCipher::from_shared_secret("bench-secret", 999, PeerRole::Host);
-        let mut client_cipher =
-            SessionCipher::from_shared_secret("bench-secret", 999, PeerRole::Client);
-        let mut fec_collector = FecFrameCollector::default();
-        let mut cc = CongestionController::new(StreamMode::GameWan);
-
-        let sim_ack = AckFeedback {
-            echoed_send_ts_us: 100_000,
-            loss_permille: (sim_loss_percent * 10.0) as u16,
-            jitter_us: 4_000,
-            ..Default::default()
-        };
-        let snap = cc.on_feedback(128_000, &sim_ack);
-        // Exercise live mid-stream NVENC bitrate reconfigure!
-        hw_enc.set_bitrate_kbps(snap.target_bitrate_kbps);
-        hw_enc.force_keyframe();
-
-        println!(
-            "  WAN Congestion Adapt    -> live NVENC bitrate={} kbps, FEC={:.0}%, RTT={:.1} ms",
-            hw_enc.current_bitrate_kbps,
-            snap.fec_ratio * 100.0,
-            snap.rtt_ms
-        );
-
-        let fec_ratio = (sim_loss_percent / 100.0 * 2.5 + 0.12).clamp(0.15, 0.35);
-        let drop_stride = if sim_loss_percent > 0.1 {
-            (100.0 / sim_loss_percent).round().max(6.0) as usize
-        } else {
-            usize::MAX
-        };
-
-        let mut total_conv_us = 0u64;
-        let mut total_enc_us = 0u64;
-        let mut total_net_us = 0u64;
-        let mut total_dec_us = 0u64;
-        let mut encoded_count = 0u32;
-        let mut decoded_count = 0u32;
-        let mut recovered_count = 0u32;
-        let mut total_bitstream_bytes = 0usize;
-        let mut seq = 1u64;
-        let mut buf = [0u8; 4096];
-
-        // Prime + encode `frames` frames
-        for f in 1..=(frames + 2) {
-            // Grab fresh live desktop frame if desktop updated, else re-encode current VRAM frame
-            let src_tex = match capturer.capture_gpu_texture(0) {
-                Ok(Some((fresh, _))) => fresh,
-                _ => gpu_bgra.clone(),
-            };
-
-            let t_conv = Instant::now();
-            let nv12_tex = gpu_conv.convert(&src_tex)?;
-            total_conv_us += t_conv.elapsed().as_micros() as u64;
-
-            let Some(bitstream) = hw_enc.encode_nv12_texture(&nv12_tex, f as u64)? else {
-                continue;
-            };
-            encoded_count += 1;
-            total_enc_us += bitstream.encode_us as u64;
-            total_bitstream_bytes += bitstream.data.len();
-
-            // Mid-run test of dynamic bitrate reconfiguration without restarting NVENC
-            if encoded_count == frames / 2 {
-                hw_enc.set_bitrate_kbps(12_000);
-            }
-
-            let t_net = Instant::now();
-            let shards = encode_frame_shards(
-                encoded_count,
-                bitstream.codec,
-                width as u16,
-                height as u16,
-                &bitstream.data,
-                fec_ratio,
-            )?;
-
-            let mut reassembled_opt = None;
-            for (i, shard) in shards.iter().enumerate() {
-                // Only drop when there are enough parity shards to recover
-                if drop_stride != usize::MAX
-                    && shards.len() >= 4
-                    && (i + encoded_count as usize) % drop_stride == 0
-                {
-                    continue;
-                }
-                seq += 1;
-                let ptype = if shard.is_parity {
-                    PacketType::VideoFec
-                } else {
-                    PacketType::VideoData
-                };
-                let hdr = PacketHeader::new(ptype, 0, 999, seq, 0, 0);
-                let wire = host_cipher.seal_packet(hdr, &shard.payload)?;
-                tx_sock.send_to(&wire, rx_addr).await?;
-
-                let (n, _) = rx_sock.recv_from(&mut buf).await?;
-                let (_rhdr, plain) = client_cipher.open_packet(&buf[..n])?;
-                if let Some(reassembled) = fec_collector.push_shard(&plain)? {
-                    reassembled_opt = Some(reassembled);
-                    break;
-                }
-            }
-            total_net_us += t_net.elapsed().as_micros() as u64;
-
-            if let Some(frame) = reassembled_opt {
-                if frame.recovered_with_fec {
-                    recovered_count += 1;
-                }
-                if let Ok(Some(dec_frame)) = hw_dec.decode_frame(&frame.data) {
-                    decoded_count += 1;
-                    total_dec_us += dec_frame.decode_us as u64;
-                }
-            }
-
-            if encoded_count >= frames {
-                break;
-            }
-        }
-
-        let n_enc = encoded_count.max(1) as f64;
-        let n_dec = decoded_count.max(1) as f64;
-        let avg_conv = (total_conv_us as f64 / n_enc) / 1000.0;
-        let avg_enc = (total_enc_us as f64 / n_enc) / 1000.0;
-        let avg_net = (total_net_us as f64 / n_enc) / 1000.0;
-        let avg_dec = (total_dec_us as f64 / n_dec) / 1000.0;
-        let avg_kb = (total_bitstream_bytes as f64 / n_enc) / 1024.0;
-        let est_total = avg_conv + avg_enc + avg_net + avg_dec;
-
-        println!("\n  [FULL-RES {width}x{height} END-TO-END RESULTS]");
-        println!("  Frames Encoded / Decoded: {} / {} (FEC recovered: {})", encoded_count, decoded_count, recovered_count);
-        println!("  Avg GPU BGRA->NV12 Time : {:.2} ms (Zero-Copy VRAM)", avg_conv);
-        println!("  Avg Hardware NVENC Time : {:.2} ms", avg_enc);
-        println!("  Avg AEAD+FEC+UDP Time   : {:.2} ms", avg_net);
-        println!("  Avg HW Decode+RGBA Time : {:.2} ms", avg_dec);
-        println!("  Total Pipeline Latency  : {:.2} ms (excluding WAN wire RTT)", est_total);
-        println!("  Avg Compressed Frame    : {:.1} KB (raw 1080p = 8100 KB -> {:.0}x compression!)", avg_kb, 8100.0 / avg_kb.max(0.1));
-        println!("============================================================\n");
-        Ok(())
+async fn until(what: &str, ready: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+        sleep(Duration::from_millis(5)).await;
     }
 }
+
+/// Puts the window in front of all others, once it covers the screen: doing that costs it its place.
+async fn in_front(window: isize) {
+    let window = HWND(window as _);
+    let covers = || unsafe {
+        let mut at = RECT::default();
+        GetWindowRect(window, &mut at).unwrap();
+        IsWindowVisible(window).as_bool() && (at.right, at.bottom) == (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    until("the window does not cover the screen", covers).await;
+    unsafe { SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE).unwrap() };
+}
+
+/// Host and viewer are both real, only the window is hidden. Nothing is touched or played.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "looks at the real screen"]
+async fn the_real_screen_from_end_to_end() {
+    let pc = || Pc {
+        screen: Box::new(|monitor, _| {
+            let screen = Capturer::new(monitor, |_| false)?;
+            let place = screen.place;
+            Ok((screen, place))
+        }),
+        injector: Injector::new(Box::new(|_| {})),
+        pointer: Box::new(|| Some((0, 0))),
+        board: None,
+        sound: false,
+    };
+    let (_, shared, _watching) = visit(pc, false, Prefs::default()).await;
+    for _ in 0..time().as_secs() {
+        sleep(Duration::from_secs(1)).await;
+        println!("{:?} {} {}", shared.picture.lock().unwrap(), shared.stats.lock().unwrap(), shared.status.lock().unwrap());
+    }
+}
+
+fn pointer() -> (i32, i32) {
+    let mut at = POINT::default();
+    unsafe { GetCursorPos(&mut at).unwrap() };
+    (at.x, at.y)
+}
+
+/// The PC's side as at home: its monitor takes the size of a laptop, the mouse moves and a key goes down.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "changes the size of the desktop and moves the mouse for a moment"]
+async fn this_pc_in_use() {
+    let mode = || unsafe {
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode).unwrap();
+        (mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency)
+    };
+    let (before, start) = (mode(), Instant::now());
+    // Without sound, or the speakers would hear themselves.
+    let prefs = Prefs { size: Size::Fixed(1920, 1080), sound: false, ..Default::default() };
+    let (window, shared, watching) = visit(this_pc, false, prefs).await;
+    until("no picture", || *shared.picture.lock().unwrap() == (1920, 1080)).await;
+    println!("from {before:?} to {:?}, first picture after {:?}", mode(), start.elapsed());
+    assert_eq!((mode().0, mode().1), (1920, 1080));
+
+    let send = |message, w, l| unsafe { PostMessageW(HWND(window as _), message, WPARAM(w), LPARAM(l)).unwrap() };
+    let was = pointer();
+    for (l, there) in [(5000 | 5000 << 16, (1919, 1079)), (0, (0, 0))] {
+        send(WM_MOUSEMOVE, 0, l);
+        until("the mouse did not move", || pointer() == there).await;
+    }
+    // No program does anything with this key.
+    let down = || unsafe { GetAsyncKeyState(VK_F24.0.into()) } < 0;
+    send(WM_KEYDOWN, VK_F24.0.into(), 1 | 0x76 << 16);
+    until("the key did not go down", down).await;
+    sleep(Duration::from_secs(2)).await;
+    println!("{}", shared.stats.lock().unwrap());
+    send(WM_CLOSE, 0, 0);
+    watching.await.unwrap().unwrap();
+    until("the monitor kept the size of the laptop", || mode() == before).await;
+    until("the key stayed down", || !down()).await;
+    unsafe { SetCursorPos(was.0, was.1).unwrap() };
+}
+
+/// The viewer's side as on the laptop: the window covers the screen, and mouse and keys go through
+/// Windows. The PC is a painted one that writes down what reaches it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "covers the screen and uses mouse and keyboard for a moment"]
+async fn the_window_in_use() {
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let theirs = Arc::new(Mutex::new(Some((5, 5))));
+    let (played, at) = (log.clone(), theirs.clone());
+    let pc = move || {
+        let (played, at) = (played.clone(), at.clone());
+        // Dropping it would switch the screen off.
+        let mut _switch = None;
+        Pc {
+            screen: Box::new(move |_, size| {
+                let (w, h) = size.unwrap();
+                let (screen, show) = Painted::new(&Picture::desktop(w.into(), h.into()));
+                _switch = Some(show);
+                Ok((screen, RECT { left: 0, top: 0, right: w.into(), bottom: h.into() }))
+            }),
+            injector: Injector::new(Box::new(move |input| played.lock().unwrap().push(describe(input)))),
+            pointer: Box::new(move || *at.lock().unwrap()),
+            board: None,
+            sound: false,
+        }
+    };
+    let was = pointer();
+    let (window, shared, watching) = visit(pc, true, Prefs { sound: false, ..Default::default() }).await;
+    in_front(window).await;
+    let window = HWND(window as _);
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    until("no picture", || *shared.picture.lock().unwrap() == (w as u32, h as u32)).await;
+    let heard = |line: &str| log.lock().unwrap().iter().any(|l| l == line);
+
+    // Windows lets only a program in use have the keyboard, so click on it like a user.
+    let mut me = Injector::default();
+    me.set_screen(RECT { left: 0, top: 0, right: w, bottom: h });
+    let to = |me: &mut Injector, x, y| {
+        let at = me.at((x, y));
+        me.mouse_move(Move::To(at.0, at.1));
+    };
+    to(&mut me, w / 2, h / 2);
+    me.button(0, true);
+    me.button(0, false);
+    until("the click did not arrive", || heard("left up")).await;
+    assert_eq!(unsafe { GetForegroundWindow() }, window, "the window is not in use");
+
+    // Pixel by pixel what the PC shows, apart from the strip at the top left.
+    let want = Picture::desktop(w as u32, h as u32);
+    let photo = || {
+        let mut screen = Capturer::new(0, |_| false).unwrap();
+        while screen.next(Duration::from_millis(50)).unwrap().picture.is_none() {}
+        screen.gpu().pixels(screen.now()).unwrap()
+    };
+    let wrong = || {
+        let pixels = photo();
+        let strip = |i: usize| i % (w as usize) < 1000 && i / (w as usize) < 80;
+        pixels.chunks(4).zip(want.pixels.chunks(4)).enumerate().filter(|(i, (a, b))| a[..3] != b[..3] && !strip(*i)).count()
+    };
+    let start = Instant::now();
+    until("the picture is not exact", || wrong() == 0).await;
+    println!("every pixel is right, seen after {:?}", start.elapsed());
+
+    for (x, y) in [(0, 0), (w - 1, h - 1), (1234, 567), (w / 2 + 1, 99)] {
+        to(&mut me, x, y);
+        until(&format!("the mouse is not at {x},{y}"), || heard(&format!("to {x},{y}"))).await;
+    }
+
+    let press = |me: &mut Injector, keys: &[(u16, bool)]| {
+        let key = |(scan_code, extended): (u16, bool), pressed| InputKeyEvent { vk_code: 0, scan_code, pressed, extended };
+        keys.iter().for_each(|k| me.key(key(*k, true)));
+        keys.iter().rev().for_each(|k| me.key(key(*k, false)));
+    };
+    let (ctrl, alt, shift) = ((0x1D, false), (0x38, false), (0x2A, false));
+    // The letter A, then what Windows would take for itself: Windows, Print, Alt+Tab and Ctrl+Esc.
+    for keys in [&[(0x1E, false)][..], &[(0x5B, true)], &[(0x37, true)], &[alt, (0x0F, false)], &[ctrl, (0x01, false)]] {
+        log.lock().unwrap().clear();
+        press(&mut me, keys);
+        let line = |k: &(u16, bool), way| format!("key {} {way}", k.0);
+        let wanted: Vec<_> = keys.iter().map(|k| line(k, "down")).chain(keys.iter().rev().map(|k| line(k, "up"))).collect();
+        until(&format!("not {wanted:?}"), || *log.lock().unwrap() == wanted).await;
+        assert_eq!(unsafe { GetForegroundWindow() }, window, "{wanted:?} did something here");
+    }
+
+    // A game hides the pointer and wants movement instead of positions.
+    *theirs.lock().unwrap() = None;
+    to(&mut me, w / 2, h / 2);
+    sleep(Duration::from_millis(200)).await;
+    let hidden = || unsafe {
+        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        GetCursorInfo(&mut info).unwrap();
+        info.flags.0 == 0
+    };
+    assert!(hidden(), "the pointer is still there");
+    log.lock().unwrap().clear();
+    // Further than the screen is wide, where positions would stop.
+    (0..100).for_each(|_| me.mouse_move(Move::By(50, -1)));
+    let way = || {
+        let log = log.lock().unwrap();
+        let steps = log.iter().filter_map(|l| l.strip_prefix("by ")?.split_once(','));
+        steps.fold((0, 0), |sum, (x, y)| (sum.0 + x.parse::<i32>().unwrap(), sum.1 + y.parse::<i32>().unwrap()))
+    };
+    until("the game did not get all of the movement", || way() == (5000, -100)).await;
+    *theirs.lock().unwrap() = Some((w / 2 + 100, h / 2));
+    until("the pointer did not come back", || pointer() == (w / 2 + 100, h / 2)).await;
+
+    press(&mut me, &[ctrl, shift, (0x32, false)]);
+    let menu = || unsafe { FindWindowW(w!("#32768"), None) }.is_ok_and(|menu| unsafe { IsWindowVisible(menu) }.as_bool());
+    until("no menu", menu).await;
+    press(&mut me, &[(0x01, false)]);
+    until("the menu stays", || !menu()).await;
+
+    press(&mut me, &[ctrl, alt, (0x29, false)]);
+    watching.await.unwrap().unwrap();
+    until("the window stays", || !unsafe { IsWindow(window) }.as_bool()).await;
+    unsafe { SetCursorPos(was.0, was.1).unwrap() };
+}
+
+/// A screen that shows another number `hz` times a second, as eight black or white tiles, and a
+/// moving picture below.
+struct Ticking {
+    gpu: Gpu,
+    grid: Grid,
+    pictures: [ID3D11Texture2D; 2],
+    motif: Arc<Picture>,
+    hz: u32,
+    start: Instant,
+    /// When each number appeared.
+    shown: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Ticking {
+    /// The tiles with the number.
+    fn number(grid: Grid) -> Vec<usize> {
+        (0..8).map(|i| (3 * grid.cols() + 3 + i) as usize).collect()
+    }
+}
+
+impl Screen for Ticking {
+    fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+    fn grid(&self) -> Grid {
+        self.grid
+    }
+    fn next(&mut self, timeout: Duration) -> Result<News> {
+        let mut shown = self.shown.lock().unwrap().len() as u32;
+        let wait = (self.start + Duration::from_secs(1) * shown / self.hz).saturating_duration_since(Instant::now());
+        std::thread::sleep(wait.min(timeout));
+        if wait > timeout {
+            return Ok(News::default());
+        }
+        self.pictures.swap(0, 1);
+        let [now, before] = &self.pictures;
+        let paint = |(left, top, width, height): (u32, u32, u32, u32), pixels: &[u8], row: u32| unsafe {
+            let area = D3D11_BOX { left, top, right: left + width, bottom: top + height, front: 0, back: 1 };
+            self.gpu.context.UpdateSubresource(now, 0, Some(&area), pixels.as_ptr().cast(), row, 0);
+        };
+        unsafe { self.gpu.context.CopyResource(now, before) };
+        let from = (shown * 7 % 700 * self.grid.width + shown * 11 % 1200) as usize * 4;
+        paint((200, 300, 1280, 720), &self.motif.pixels[from..], self.grid.width * 4);
+        for tile in Self::number(self.grid) {
+            let colour = if shown & 1 == 1 { 255 } else { 0 };
+            paint(self.grid.rect(tile), &[colour; 64 * 64 * 4], 64 * 4);
+            shown >>= 1;
+        }
+        let at = Instant::now();
+        self.shown.lock().unwrap().push(at);
+        Ok(News { picture: Some(at), ..Default::default() })
+    }
+    fn now(&self) -> &ID3D11Texture2D {
+        &self.pictures[0]
+    }
+    fn before(&self) -> &ID3D11Texture2D {
+        &self.pictures[1]
+    }
+}
+
+/// From the PC's screen to the light of this one: the window covers the screen and is watched there.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "covers the screen"]
+async fn the_way_to_the_eyes() {
+    let shown = Arc::new(Mutex::new(vec![]));
+    let (hz, seen) = (setting("BENCH_HZ", 60), shown.clone());
+    let pc = move || {
+        let shown = shown.clone();
+        Pc {
+            screen: Box::new(move |_, size| {
+                let (width, height) = size.map(|(w, h)| (w.into(), h.into())).unwrap();
+                let motif = Arc::new(Picture::desktop(width, height));
+                let gpu = Gpu::new()?;
+                let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                let picture = || gpu.texture((width, height), DXGI_FORMAT_B8G8R8A8_UNORM, bind, Some(&motif.pixels));
+                let pictures = [picture()?, picture()?];
+                let (grid, start) = (motif.grid, Instant::now());
+                shown.lock().unwrap().clear();
+                let place = RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 };
+                Ok((Ticking { gpu, grid, pictures, motif, hz, start, shown: shown.clone() }, place))
+            }),
+            injector: Injector::new(Box::new(|_| {})),
+            pointer: Box::new(|| Some((0, 0))),
+            board: None,
+            sound: false,
+        }
+    };
+    let (window, shared, _watching) = visit(pc, true, Prefs { sound: false, ..Default::default() }).await;
+    in_front(window).await;
+    until("no picture", || shared.picture.lock().unwrap().0 > 0).await;
+    sleep(Duration::from_secs(2)).await;
+
+    let mut screen = Capturer::new(0, |_| false).unwrap();
+    let tiles = Tiles::new(screen.gpu(), screen.grid()).unwrap();
+    let (start, first) = (Instant::now(), seen.lock().unwrap().len());
+    let (mut late, mut last, mut mixed) = (vec![], 0, 0);
+    while start.elapsed() < time() {
+        let Some(at) = screen.next(Duration::from_millis(50)).unwrap().picture else { continue };
+        let number = tiles.read(screen.now(), &Ticking::number(screen.grid())).unwrap();
+        let number = number.iter().enumerate().map(|(i, tile)| usize::from(tile[64 * 32 * 4 + 32 * 4] > 127) << i).sum::<usize>();
+        let seen = seen.lock().unwrap();
+        // The newest one that ends on these eight bits. Tiles of two pictures give a number that is long gone.
+        let newest = seen.len() - 1;
+        let Some(number) = newest.checked_sub(newest.wrapping_sub(number) & 0xFF).filter(|n| *n >= last) else {
+            mixed += 1;
+            continue;
+        };
+        if number > last {
+            late.push(at.saturating_duration_since(seen[number]).as_secs_f64() * 1e3);
+            last = number;
+        }
+    }
+    let sent = seen.lock().unwrap().len() - first;
+    late.sort_by(f64::total_cmp);
+    let at = |p: usize| late[late.len() * p / 100];
+    println!("{sent} pictures, {} seen, {mixed} times a mixture of two", late.len());
+    println!("the stats say: {} {}", shared.stats.lock().unwrap(), shared.status.lock().unwrap());
+    println!("late by {:.1} ms, 95 % within {:.1}, 99 % within {:.1}", at(50), at(95), at(99));
+}
+
+/// A game in a small window, to run next to the measurement above. Each frame draws a hidden
+/// picture `BENCH_DRAWS` times, `BENCH_LOOPS` long each, and `BENCH_THREADS` threads never rest.
+#[test]
+#[ignore = "shows a window and keeps the PC busy"]
+fn a_game() {
+    let (draws, loops) = (setting("BENCH_DRAWS", 0), setting("BENCH_LOOPS", 60));
+    for _ in 0..setting("BENCH_THREADS", 0) {
+        std::thread::spawn(|| loop {
+            std::hint::spin_loop();
+        });
+    }
+    let gpu = Gpu::new().unwrap();
+    let shader = |entry, target| compile(GAME, entry, target).unwrap();
+    let (width, height) = (1280, 720);
+    let far = gpu.texture((2560, 1440), DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET, None).unwrap();
+    unsafe {
+        // A game does not ask to go first.
+        gpu.device.cast::<IDXGIDevice>().unwrap().SetGPUThreadPriority(0).unwrap();
+        let style = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        let window = CreateWindowExW(style, w!("STATIC"), w!("game"), WS_POPUP | WS_VISIBLE, 40, 40, width, height, None, None, None, None).unwrap();
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 3,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
+        let factory: IDXGIFactory2 = gpu.device.cast::<IDXGIDevice>().unwrap().GetAdapter().unwrap().GetParent().unwrap();
+        let swap = factory.CreateSwapChainForHwnd(&gpu.device, window, &desc, None, None).unwrap();
+        let (mut vs, mut near, mut heavy, mut numbers) = (None, None, None, None);
+        gpu.device.CreateVertexShader(&shader(s!("corner"), s!("vs_5_0")), None, Some(&mut vs)).unwrap();
+        gpu.device.CreatePixelShader(&shader(s!("scene"), s!("ps_5_0")), None, Some(&mut near)).unwrap();
+        gpu.device.CreatePixelShader(&shader(s!("work"), s!("ps_5_0")), None, Some(&mut heavy)).unwrap();
+        let desc = D3D11_BUFFER_DESC { ByteWidth: 16, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+        gpu.device.CreateBuffer(&desc, None, Some(&mut numbers)).unwrap();
+        let numbers = numbers.unwrap();
+        let c = &gpu.context;
+        c.VSSetShader(vs.as_ref(), None);
+        c.PSSetConstantBuffers(0, Some(&[Some(numbers.clone())]));
+        c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        let draw = |target: &ID3D11Texture2D, shader: &Option<ID3D11PixelShader>, size: (i32, i32), times| {
+            let mut view = None;
+            gpu.device.CreateRenderTargetView(target, None, Some(&mut view)).unwrap();
+            c.OMSetRenderTargets(Some(&[view]), None);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: size.0 as f32, Height: size.1 as f32, MaxDepth: 1.0, ..Default::default() }]));
+            c.PSSetShader(shader.as_ref(), None);
+            (0..times).for_each(|_| c.Draw(3, 0));
+        };
+        let (start, mut frames) = (Instant::now(), 0);
+        while start.elapsed() < time() {
+            let mut message = MSG::default();
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+            c.UpdateSubresource(&numbers, 0, None, [start.elapsed().as_secs_f32(), loops as f32, 0.0, 0.0].as_ptr().cast(), 0, 0);
+            draw(&far, &heavy, (2560, 1440), draws);
+            draw(&swap.GetBuffer(0).unwrap(), &near, (width, height), 1);
+            // Without anything to do it would only fill the queue.
+            swap.Present(u32::from(draws == 0), DXGI_PRESENT(0)).ok().unwrap();
+            frames += 1;
+        }
+        println!("the game ran at {:.0} fps", frames as f64 / start.elapsed().as_secs_f64());
+        DestroyWindow(window).unwrap();
+    }
+}
+
+const GAME: &str = "
+float time;
+float loops;
+float4 corner(uint i : SV_VertexID) : SV_Position { return float4(i == 2 ? 3 : -1, i == 1 ? 3 : -1, 0, 1); }
+float4 scene(float4 at : SV_Position) : SV_Target {
+    float2 p = at.xy + time * float2(300, 90);
+    float2 cell = floor(p / 24);
+    float shade = frac(sin(dot(cell, float2(12.9898, 78.233))) * 43758.5453);
+    return float4(shade, 0.5 + 0.5 * sin(p.x / 70), 0.5 + 0.5 * sin(p.y / 50), 1) * (0.7 + 0.3 * sin(p.x) * sin(p.y));
+}
+float4 work(float4 at : SV_Position) : SV_Target {
+    float2 z = at.xy / 1000;
+    for (int i = 0; i < loops; i++) z = sin(z.yx * 1.7 + z * z);
+    return z.xyxy;
+}";

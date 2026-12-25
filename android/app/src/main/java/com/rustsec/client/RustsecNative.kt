@@ -1,25 +1,17 @@
 package com.rustsec.client
 
+import android.content.Context
+
+/** What Rust tells the app, from threads of its own. */
 interface StreamCallback {
-    fun onLog(level: String, message: String)
-    fun onConnected(pathLabel: String, remoteAddr: String, rttMs: Float)
-    fun onVideoFrame(
-        frameId: Int,
-        codec: Int,
-        width: Int,
-        height: Int,
-        isKeyframe: Boolean,
-        data: ByteArray
-    )
+    /** False if the decoder can only go on with a picture that stands on its own. */
+    fun onVideoFrame(id: Int, hevc: Boolean, key: Boolean, width: Int, height: Int, data: ByteArray): Boolean
     fun onAudioPcm(pcm16Bytes: ByteArray)
+    /** Holds until the next call. */
     fun onGamepadRumble(largeMotor: Int, smallMotor: Int)
-    fun onTelemetry(
-        rttMs: Float,
-        fps: Float,
-        lossPct: Float,
-        fecRecoveries: Long,
-        pathLabel: String
-    )
+    /** Something the user should know, or nothing any more. */
+    fun onStatus(text: String)
+    fun onStats(line: String)
     fun onDisconnected(reason: String)
 }
 
@@ -28,42 +20,30 @@ object RustsecNative {
         System.loadLibrary("rustsec_android")
     }
 
-    external fun nativeDeriveAccountSecret(username: String, password: String): String
-    external fun nativeProbeNetwork(): String
-    external fun nativeDiscoverLanHosts(timeoutMs: Int): String
-    external fun nativeFetchWanHosts(signalingUrl: String, token: String): String
+    /** Before anything else. */
+    external fun nativeStart(context: Context)
+    external fun nativeLog(): String
 
-    external fun nativeStartSessionDirect(
-        hostAddr: String,
+    /** {"secret"} to keep, or {"error"} to show. */
+    external fun nativeSignIn(username: String, password: String): String
+
+    /** {"code", "pcs", "trouble"}. Takes a few seconds; `known` is the last list of "pcs". */
+    external fun nativeFindPcs(secret: String, known: String): String
+
+    /** `pc` is one of the "pcs". All calls with a handle may also come after the end. */
+    external fun nativeStartSession(
         secret: String,
-        mode: Int,
+        pc: String,
+        name: String,
+        hz: Int,
+        hevc: Boolean,
+        smoothFirst: Boolean,
         callback: StreamCallback
     ): Long
 
-    external fun nativeStartSessionWan(
-        signalingUrl: String,
-        hostId: String,
-        secret: String,
-        mode: Int,
-        callback: StreamCallback
-    ): Long
-
-    external fun nativeSendMouse(
-        handle: Long,
-        absolute: Boolean,
-        x: Int,
-        y: Int,
-        buttons: Int,
-        wheelDelta: Int
-    )
-
-    external fun nativeSendKey(
-        handle: Long,
-        vkCode: Int,
-        pressed: Boolean,
-        extended: Boolean
-    )
-
+    /** Zero to 65535 across the screen of the PC, and a bit for every button that is down. */
+    external fun nativeSendMouse(handle: Long, x: Int, y: Int, buttons: Int, wheelDelta: Int)
+    external fun nativeSendKey(handle: Long, vkCode: Int, pressed: Boolean, extended: Boolean)
     external fun nativeSendGamepad(
         handle: Long,
         buttons: Int,
@@ -75,5 +55,8 @@ object RustsecNative {
         ry: Int
     )
 
+    /** This picture is on the screen. */
+    external fun nativeShown(handle: Long, id: Int)
+    external fun nativeNetworkChanged(handle: Long)
     external fun nativeStopSession(handle: Long)
 }

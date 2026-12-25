@@ -1,116 +1,83 @@
+//! Finds the user's PCs on the same home network, without the internet.
+
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use rustsec_protocol::account::{Account, DeviceId};
+use rustsec_protocol::wire;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 pub const LAN_DISCOVERY_PORT: u16 = 47950;
-const DISCOVERY_MAGIC: &str = "RUSTSEC_LAN_V1";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LanBeacon {
-    pub magic: String,
-    pub peer_id: String,
-    pub display_name: String,
-    pub stream_port: u16,
-    pub gpu_name: String,
-    pub supports_hevc_10bit: bool,
-    pub supports_chroma_444: bool,
+/// Device, name and port. Sealed with the login, so nobody else on the same Wi-Fi can read or fake it.
+type Beacon = (DeviceId, String, u16);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Near {
+    pub id: DeviceId,
+    pub name: String,
+    pub addr: SocketAddr,
 }
 
-#[derive(Debug, Clone)]
-pub struct DiscoveredLanHost {
-    pub beacon: LanBeacon,
-    pub lan_addr: SocketAddr,
-    pub discovered_at: Instant,
+fn beacon(account: &Account, id: &DeviceId, name: &str, port: u16) -> Vec<u8> {
+    account.seal(&wire::encode::<Beacon>(&(*id, name.into(), port)))
 }
 
-/// Detects the machine's active LAN IPv4 address using OS routing table lookup (no packet actually sent).
-pub fn detect_local_lan_ipv4() -> Option<IpAddr> {
-    let sock = StdUdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    let addr = sock.local_addr().ok()?;
-    if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
-        Some(addr.ip())
-    } else {
-        None
-    }
+/// The PC behind a beacon, if it belongs to this account.
+fn read(account: &Account, bytes: &[u8], from: IpAddr) -> Option<Near> {
+    let (id, name, port) = wire::decode::<Beacon>(&account.open(bytes)?)?;
+    Some(Near { id, name, addr: (from, port).into() })
 }
 
-/// Broadcasts this Host's availability on LAN so phones (Xiaomi 11T) and laptops find it with <1ms latency.
-pub async fn run_lan_advertiser(beacon: LanBeacon) -> Result<()> {
+/// Calls out every 1.5 seconds, for as long as it runs.
+pub async fn announce(account: Account, id: DeviceId, name: String, port: u16) -> Result<()> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.set_broadcast(true)?;
-    let broadcast_target = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), LAN_DISCOVERY_PORT);
-
-    let payload = serde_json::to_vec(&beacon)?;
+    let call = beacon(&account, &id, &name, port);
     loop {
-        let _ = socket.send_to(&payload, broadcast_target).await;
+        // Fails while the network is away; the next try may work.
+        let _ = socket.send_to(&call, (Ipv4Addr::BROADCAST, LAN_DISCOVERY_PORT)).await;
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
 }
 
-/// Listens on the LAN discovery port for Rustsec hosts broadcasting on the same Wi-Fi/Ethernet.
-pub async fn discover_lan_hosts(scan_duration: Duration) -> Result<Vec<DiscoveredLanHost>> {
+pub async fn listen(account: &Account, time: Duration) -> Result<Vec<Near>> {
     use socket2::{Domain, Protocol, Socket, Type};
-
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_reuse_address(true)?;
-    sock.set_nonblocking(true)?;
-    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), LAN_DISCOVERY_PORT);
-    sock.bind(&bind_addr.into())?;
-
-    let std_sock: StdUdpSocket = sock.into();
-    let udp = UdpSocket::from_std(std_sock)?;
-
-    let mut found: HashMap<String, DiscoveredLanHost> = HashMap::new();
-    let mut buf = [0u8; 2048];
-    let deadline = Instant::now() + scan_duration;
-
-    while Instant::now() < deadline {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        match timeout(rem, udp.recv_from(&mut buf)).await {
-            Ok(Ok((n, src))) => {
-                if let Ok(beacon) = serde_json::from_slice::<LanBeacon>(&buf[..n]) {
-                    if beacon.magic == DISCOVERY_MAGIC {
-                        let stream_addr = SocketAddr::new(src.ip(), beacon.stream_port);
-                        found.insert(
-                            beacon.peer_id.clone(),
-                            DiscoveredLanHost {
-                                beacon,
-                                lan_addr: stream_addr,
-                                discovered_at: Instant::now(),
-                            },
-                        );
-                    }
-                }
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, LAN_DISCOVERY_PORT)).into())?;
+    let socket = UdpSocket::from_std(StdUdpSocket::from(socket))?;
+    let mut found = BTreeMap::new();
+    let mut buf = [0; 2048];
+    let _ = timeout(time, async {
+        loop {
+            // Windows reports earlier unreachable targets here; that is not the end.
+            let Ok((n, from)) = socket.recv_from(&mut buf).await else { continue };
+            if let Some(pc) = read(account, &buf[..n], from.ip()) {
+                found.insert(pc.id, pc);
             }
-            _ => break,
         }
-    }
-
+    })
+    .await;
     Ok(found.into_values().collect())
 }
 
-impl LanBeacon {
-    pub fn new(
-        peer_id: String,
-        display_name: String,
-        stream_port: u16,
-        gpu_name: String,
-        supports_hevc_10bit: bool,
-        supports_chroma_444: bool,
-    ) -> Self {
-        Self {
-            magic: DISCOVERY_MAGIC.to_string(),
-            peer_id,
-            display_name,
-            stream_port,
-            gpu_name,
-            supports_hevc_10bit,
-            supports_chroma_444,
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_my_own_pcs_are_listed() {
+        let (mine, other) = (Account::from_secret("mine"), Account::from_secret("neighbour"));
+        let home = IpAddr::from([192, 168, 2, 9]);
+        let call = beacon(&mine, &[5; 16], "PC rumah", 47960);
+        assert_eq!(read(&mine, &call, home), Some(Near { id: [5; 16], name: "PC rumah".into(), addr: (home, 47960).into() }));
+        assert_eq!(read(&other, &call, home), None);
+        assert!(!call.windows(8).any(|bytes| bytes == b"PC rumah"), "everybody on the same Wi-Fi can read the name");
+        assert_eq!(read(&mine, b"nonsense from another program", home), None);
+        assert_eq!(read(&mine, &call[..call.len() - 1], home), None);
     }
 }

@@ -33,7 +33,7 @@ enum class TouchControlMode {
  */
 class ZoomableStreamView(
     context: Context,
-    private val onMouseEvent: (absolute: Boolean, x: Int, y: Int, buttons: Int, wheelDelta: Int) -> Unit,
+    private val onMouseEvent: (x: Int, y: Int, buttons: Int, wheelDelta: Int) -> Unit,
     private val onZoomChanged: (scale: Float) -> Unit,
     private val onCursorVisualUpdate: (screenX: Float, screenY: Float, visible: Boolean) -> Unit,
     private val onThreeFingerMenuToggle: () -> Unit = {}
@@ -115,8 +115,8 @@ class ZoomableStreamView(
                 } else {
                     mapViewPointToDesktop(e.x, e.y)
                 }
-                onMouseEvent(true, nx, ny, 0x01, 0)
-                postDelayed({ onMouseEvent(true, nx, ny, 0x00, 0) }, 35)
+                onMouseEvent(nx, ny, 0x01, 0)
+                postDelayed({ onMouseEvent(nx, ny, 0x00, 0) }, 35)
                 return true
             }
 
@@ -127,13 +127,13 @@ class ZoomableStreamView(
                     val nx = cursorNormX.roundToInt().coerceIn(0, 65535)
                     val ny = cursorNormY.roundToInt().coerceIn(0, 65535)
                     isTrackpadDragging = true
-                    onMouseEvent(true, nx, ny, 0x01, 0)
+                    onMouseEvent(nx, ny, 0x01, 0)
                     emitCursorVisual()
                 } else {
                     // Direct Touch Long-Press = Right Click
                     val (nx, ny) = mapViewPointToDesktop(e.x, e.y)
-                    onMouseEvent(true, nx, ny, 0x02, 0)
-                    postDelayed({ onMouseEvent(true, nx, ny, 0x00, 0) }, 45)
+                    onMouseEvent(nx, ny, 0x02, 0)
+                    postDelayed({ onMouseEvent(nx, ny, 0x00, 0) }, 45)
                 }
             }
         }
@@ -250,9 +250,8 @@ class ZoomableStreamView(
 
     private fun emitCursorVisual() {
         if (width <= 0 || height <= 0) return
-        // Hide local overlay cursor while actively holding/dragging a window so Windows' live dragged cursor
-        // doesn't appear doubled on screen; seamlessly reappears on finger release!
-        val visible = controlMode == TouchControlMode.TRACKPAD && !isTrackpadDragging
+        // The picture never contains the pointer of the PC, so this is the only one.
+        val visible = controlMode == TouchControlMode.TRACKPAD
         val (sx, sy) = mapDesktopToScreen(cursorNormX, cursorNormY)
         onCursorVisualUpdate(sx, sy, visible)
     }
@@ -290,11 +289,11 @@ class ZoomableStreamView(
                     if (isDraggingDirect) {
                         isDraggingDirect = false
                         val (nx, ny) = mapViewPointToDesktop(lastTouchX, lastTouchY)
-                        onMouseEvent(true, nx, ny, 0x00, 0)
+                        onMouseEvent(nx, ny, 0x00, 0)
                     }
                     if (isTrackpadDragging) {
                         isTrackpadDragging = false
-                        onMouseEvent(true, cursorNormX.roundToInt(), cursorNormY.roundToInt(), 0x00, 0)
+                        onMouseEvent(cursorNormX.roundToInt(), cursorNormY.roundToInt(), 0x00, 0)
                         emitCursorVisual()
                     }
                 }
@@ -321,7 +320,7 @@ class ZoomableStreamView(
                             val wheel = (dy * 3.5f).roundToInt().coerceIn(-360, 360)
                             val nx = cursorNormX.roundToInt().coerceIn(0, 65535)
                             val ny = cursorNormY.roundToInt().coerceIn(0, 65535)
-                            onMouseEvent(true, nx, ny, 0x00, wheel)
+                            onMouseEvent(nx, ny, 0x00, wheel)
                         }
                     }
                 } else if (!isTwoFingerGesture && event.pointerCount == 1) {
@@ -340,7 +339,7 @@ class ZoomableStreamView(
                         cursorNormY = (cursorNormY + dy * sensY).coerceIn(0f, 65535f)
 
                         val btns = if (isTrackpadDragging) 0x01 else 0x00
-                        onMouseEvent(true, cursorNormX.roundToInt(), cursorNormY.roundToInt(), btns, 0)
+                        onMouseEvent(cursorNormX.roundToInt(), cursorNormY.roundToInt(), btns, 0)
 
                         if (zoomScale > 1.02f) {
                             // Keep cursor locked at center while PC desktop glides underneath!
@@ -354,7 +353,7 @@ class ZoomableStreamView(
                         if (isDraggingDirect || totalDist > touchSlop) {
                             isDraggingDirect = true
                             val (nx, ny) = mapViewPointToDesktop(event.x, event.y)
-                            onMouseEvent(true, nx, ny, 0x01, 0)
+                            onMouseEvent(nx, ny, 0x01, 0)
                         }
                     }
                 }
@@ -368,8 +367,8 @@ class ZoomableStreamView(
                 ) {
                     val nx = cursorNormX.roundToInt().coerceIn(0, 65535)
                     val ny = cursorNormY.roundToInt().coerceIn(0, 65535)
-                    onMouseEvent(true, nx, ny, 0x02, 0)
-                    postDelayed({ onMouseEvent(true, nx, ny, 0x00, 0) }, 40)
+                    onMouseEvent(nx, ny, 0x02, 0)
+                    postDelayed({ onMouseEvent(nx, ny, 0x00, 0) }, 40)
                 }
             }
 
@@ -377,11 +376,11 @@ class ZoomableStreamView(
                 if (isDraggingDirect) {
                     isDraggingDirect = false
                     val (nx, ny) = mapViewPointToDesktop(event.x, event.y)
-                    onMouseEvent(true, nx, ny, 0x00, 0)
+                    onMouseEvent(nx, ny, 0x00, 0)
                 }
                 if (isTrackpadDragging) {
                     isTrackpadDragging = false
-                    onMouseEvent(true, cursorNormX.roundToInt(), cursorNormY.roundToInt(), 0x00, 0)
+                    onMouseEvent(cursorNormX.roundToInt(), cursorNormY.roundToInt(), 0x00, 0)
                     emitCursorVisual()
                 }
                 isTwoFingerGesture = false

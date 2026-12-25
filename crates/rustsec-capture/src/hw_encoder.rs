@@ -1,11 +1,13 @@
+//! Video encoding on the graphics card (Media Foundation), one picture in and one picture out.
+
 #[cfg(windows)]
 use anyhow::{anyhow, Result};
 #[cfg(windows)]
-use rustsec_protocol::packet::VideoCodec;
+use rustsec_protocol::wire::Codec;
 #[cfg(windows)]
-use std::sync::Once;
+use std::sync::{mpsc, Arc, Mutex, Once};
 #[cfg(windows)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 static MF_INIT: Once = Once::new();
@@ -30,7 +32,7 @@ pub struct HardwareMftInfo {
 
 #[derive(Debug, Clone)]
 pub struct EncodedBitstream {
-    pub codec: VideoCodec,
+    pub codec: Codec,
     pub data: Vec<u8>,
     pub is_keyframe: bool,
     pub encode_us: u32,
@@ -165,6 +167,31 @@ unsafe fn update_live_bitrate(
     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
 }
 
+/// An encoder needs a few milliseconds for a picture. One that takes this long never answers again,
+/// as after a new start of the graphics driver.
+#[cfg(windows)]
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// Ends the wait for an encoder that has gone silent since `busy`. Otherwise nobody could see this
+/// PC any more until Rustsec is started anew. Goes on until the answer is dropped.
+#[cfg(windows)]
+fn watch_over(encoder: windows::Win32::Media::MediaFoundation::IMFShutdown, busy: Arc<Mutex<Option<Instant>>>) -> Result<mpsc::Sender<()>> {
+    struct Stop(windows::Win32::Media::MediaFoundation::IMFShutdown);
+    // SAFETY: encoders that work on their own can be used from every thread.
+    unsafe impl Send for Stop {}
+    let (stop, (watched, end)) = (Stop(encoder), mpsc::channel());
+    std::thread::Builder::new().name("encoder watch".into()).spawn(move || {
+        let stop = stop;
+        while end.recv_timeout(Duration::from_millis(500)) == Err(mpsc::RecvTimeoutError::Timeout) {
+            if busy.lock().unwrap().is_some_and(|since| since.elapsed() > PATIENCE) {
+                let _ = unsafe { stop.0.Shutdown() };
+                return;
+            }
+        }
+    })?;
+    Ok(watched)
+}
+
 /// Zero-Copy D3D11 -> Hardware NVENC Video Encoder via Windows Media Foundation MFT.
 /// Automatically prefers Hardware HEVC -> Hardware H.264 -> Software H.264, supports
 /// Ultra-Low-Latency (0 B-frames) and LIVE dynamic bitrate updates driven by Rustsec WAN congestion control.
@@ -175,7 +202,7 @@ pub struct HwVideoEncoder {
     codec_api: Option<windows::Win32::Media::MediaFoundation::ICodecAPI>,
     _dxgi_manager: Option<windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
     pub encoder_name: String,
-    pub codec: VideoCodec,
+    pub codec: Codec,
     pub is_hardware: bool,
     pub width: u32,
     pub height: u32,
@@ -184,6 +211,9 @@ pub struct HwVideoEncoder {
     provides_samples: bool,
     output_buf_size: u32,
     pending_need_input: usize,
+    /// Since when it works on a picture.
+    busy: Arc<Mutex<Option<Instant>>>,
+    _watch: Option<mpsc::Sender<()>>,
 }
 
 #[cfg(windows)]
@@ -204,7 +234,7 @@ impl HwVideoEncoder {
             MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
             MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, CODECAPI_AVEncCommonQualityVsSpeed,
             CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncH264CABACEnable,
-            CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVLowLatencyMode,
+            CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
             MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
             MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
             MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
@@ -224,13 +254,13 @@ impl HwVideoEncoder {
 
         let mut search_order = Vec::new();
         if prefer_hevc {
-            search_order.push((VideoCodec::Hevc10Bit, MFVideoFormat_HEVC, true));
+            search_order.push((Codec::Hevc, MFVideoFormat_HEVC, true));
         }
-        search_order.push((VideoCodec::H264, MFVideoFormat_H264, true));
+        search_order.push((Codec::H264, MFVideoFormat_H264, true));
         if !prefer_hevc {
-            search_order.push((VideoCodec::Hevc10Bit, MFVideoFormat_HEVC, true));
+            search_order.push((Codec::Hevc, MFVideoFormat_HEVC, true));
         }
-        search_order.push((VideoCodec::H264, MFVideoFormat_H264, false));
+        search_order.push((Codec::H264, MFVideoFormat_H264, false));
 
         let mut last_err = anyhow!("no Media Foundation video encoder available");
 
@@ -310,11 +340,9 @@ impl HwVideoEncoder {
                         if let Some(api) = &codec_api {
                             let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                             let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &VARIANT::from(true));
-                            // Parsec-grade high-sharpness NVENC P4/P5 (52/100) + CABAC: ~3.5-4.5ms encode & razor-sharp text!
-                            let _ = api.SetValue(
-                                &CODECAPI_AVEncCommonQualityVsSpeed,
-                                &VARIANT::from(52u32),
-                            );
+                            // The fastest: half the time of the middle setting (3.0 instead of 5.6 ms at 1440p on
+                            // an RTX 3070), and at the same bitrate the pictures were only 0.2 dB worse.
+                            let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
                             let _ = api.SetValue(
                                 &CODECAPI_AVEncH264CABACEnable,
                                 &VARIANT::from(true),
@@ -323,6 +351,9 @@ impl HwVideoEncoder {
                                 &CODECAPI_AVEncMPVDefaultBPictureCount,
                                 &VARIANT::from(0u32),
                             );
+                            // Nothing gets lost on the way, so whole pictures are only sent on request.
+                            // This is the longest distance that every maker's encoder can store.
+                            let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(65_535u32));
                             // 0 = CBR (eAVEncCommonRateControlMode_CBR) + tight MaxBitRate & VBV buffer
                             apply_initial_rate_control(api, initial_bitrate_kbps);
                         }
@@ -338,7 +369,7 @@ impl HwVideoEncoder {
                         )?;
                         out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u32_pair(w, h))?;
                         out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u32_pair(fps, 1))?;
-                        if codec == VideoCodec::H264 {
+                        if codec == Codec::H264 {
                             // H.264 High Profile unlocks 8x8 DCT + CABAC (+25% text & edge sharpness at same bitrate!)
                             let _ = out_mt.SetUINT32(
                                 &MF_MT_MPEG2_PROFILE,
@@ -386,7 +417,12 @@ impl HwVideoEncoder {
                             None
                         };
 
+                        let busy = Arc::new(Mutex::new(None));
+                        let _watch = if is_async { Some(watch_over(mft.cast()?, busy.clone())?) } else { None };
+
                         Ok(Self {
+                            busy,
+                            _watch,
                             mft,
                             event_gen,
                             codec_api,
@@ -450,6 +486,17 @@ impl HwVideoEncoder {
     /// Encodes a GPU VRAM `NV12` `ID3D11Texture2D` directly through Hardware NVENC (Zero-Copy!).
     /// May return `Ok(None)` on the very first priming frame if the encoder requests 1 extra frame.
     pub fn encode_nv12_texture(
+        &mut self,
+        nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+        frame_index: u64,
+    ) -> Result<Option<EncodedBitstream>> {
+        *self.busy.lock().unwrap() = Some(Instant::now());
+        let encoded = self.encode(nv12_tex, frame_index);
+        *self.busy.lock().unwrap() = None;
+        encoded
+    }
+
+    fn encode(
         &mut self,
         nv12_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
         frame_index: u64,
@@ -590,85 +637,74 @@ impl HwVideoEncoder {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu_convert::GpuBgraToNv12;
+    use crate::gpu::Gpu;
+    use crate::gpu_convert::Converter;
+    use std::time::Duration;
+    use windows::Win32::Graphics::Direct3D11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    use windows::Win32::Media::MediaFoundation::MF_EVENT_FLAG_NO_WAIT;
+
+    /// Encodes pictures numbered from 1, asks for a key picture before number `ask`.
+    fn encode(hevc: bool, count: u64, ask: u64) -> Option<(String, Vec<Option<EncodedBitstream>>)> {
+        let gpu = Gpu::new().ok()?;
+        let (w, h) = (1920, 1080);
+        let mut to_nv12 = Converter::to_nv12(&gpu, (w, h)).unwrap();
+        let mut encoder = HwVideoEncoder::new(&gpu.device, w, h, 60, 8_000, hevc).unwrap();
+        let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        let pictures = [40, 90, 140].map(|light| {
+            gpu.texture((w, h), DXGI_FORMAT_B8G8R8A8_UNORM, bind, Some(&vec![light; (w * h * 4) as usize])).unwrap()
+        });
+        let encoded = (1..=count).map(|i| {
+            if i == ask {
+                encoder.force_keyframe();
+            }
+            encoder.encode_nv12_texture(to_nv12.convert(&pictures[i as usize % 3], 0).unwrap(), i).unwrap()
+        });
+        let encoded = encoded.collect();
+        Some((encoder.encoder_name.clone(), encoded))
+    }
 
     #[test]
-    fn encodes_h264_high_profile_frames_on_gpu() {
-        use windows::Win32::Graphics::Direct3D::{
-            D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0,
-        };
-        use windows::Win32::Graphics::Direct3D11::{
-            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_BIND_RENDER_TARGET,
-            D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_SUBRESOURCE_DATA,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-        };
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    fn every_picture_comes_out_before_the_next_goes_in() {
+        for hevc in [false, true] {
+            let Some((name, encoded)) = encode(hevc, 20, 0) else { return };
+            assert!(encoded.iter().all(|e| e.is_some()), "{name} holds pictures back");
+        }
+    }
 
-        unsafe {
-            let levels = [D3D_FEATURE_LEVEL_11_0];
-            let mut dev: Option<ID3D11Device> = None;
-            let mut ctx: Option<ID3D11DeviceContext> = None;
-            if D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                windows::Win32::Foundation::HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&mut dev),
-                None,
-                Some(&mut ctx),
-            )
-            .is_err()
-            {
-                return; // headless CI without GPU
-            }
-            let dev = dev.unwrap();
-            let ctx = ctx.unwrap();
-            let w = 1920u32;
-            let h = 1080u32;
-            let pixels = vec![128u8; (w * h * 4) as usize];
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
-            };
-            let init = D3D11_SUBRESOURCE_DATA {
-                pSysMem: pixels.as_ptr() as *const _,
-                SysMemPitch: w * 4,
-                SysMemSlicePitch: 0,
-            };
-            let mut tex = None;
-            dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex))
-                .unwrap();
-            let tex = tex.unwrap();
+    #[test]
+    fn a_silent_encoder_is_given_up() {
+        let encoding = std::thread::spawn(|| {
+            let Ok(gpu) = Gpu::new() else { return };
+            let mut to_nv12 = Converter::to_nv12(&gpu, (1280, 720)).unwrap();
+            let mut encoder = HwVideoEncoder::new(&gpu.device, 1280, 720, 60, 8_000, true).unwrap();
+            let Some(events) = &encoder.event_gen else { return };
+            // Takes away its wish for a picture. It says nothing more until it gets one, just as it
+            // may never answer again when the graphics driver starts over.
+            std::thread::sleep(Duration::from_millis(100));
+            while unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) }.is_ok() {}
+            let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            let picture = gpu.texture((1280, 720), DXGI_FORMAT_B8G8R8A8_UNORM, bind, Some(&vec![90; 1280 * 720 * 4])).unwrap();
+            assert!(encoder.encode_nv12_texture(to_nv12.convert(&picture, 0).unwrap(), 1).is_err());
+        });
+        let start = Instant::now();
+        while !encoding.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5), "it waits forever");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        encoding.join().unwrap();
+    }
 
-            let conv = GpuBgraToNv12::new(&dev, &ctx, w, h, w, h).unwrap();
-            let mut enc = HwVideoEncoder::new(&dev, w, h, 60, 8_000, false).unwrap();
-            enc.force_keyframe();
-            let mut emitted = 0usize;
-            for i in 1..=5u64 {
-                let nv12 = conv.convert(&tex).unwrap();
-                if let Some(bs) = enc.encode_nv12_texture(&nv12, i).unwrap() {
-                    assert!(!bs.data.is_empty());
-                    emitted += 1;
-                }
-            }
-            assert!(emitted >= 1, "H.264 High Profile encoder must emit frames!");
+    #[test]
+    fn a_whole_picture_is_only_sent_when_asked() {
+        // They are many times bigger than the others, so each one is a hiccup on a slow line.
+        for hevc in [false, true] {
+            let Some((name, encoded)) = encode(hevc, 400, 250) else { return };
+            let keys: Vec<_> = (1..).zip(&encoded).filter(|(_, e)| e.as_ref().is_some_and(|e| e.is_keyframe)).map(|(i, _)| i).collect();
+            assert_eq!(keys, [1, 250], "{name}");
         }
     }
 }

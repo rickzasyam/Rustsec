@@ -1,109 +1,70 @@
+//! Rustsec: your PC from anywhere, for work and for games.
+
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
 mod bench;
-mod diag;
-mod engine;
+mod client;
+mod clip;
+mod feed;
 mod gui;
+mod home;
+mod host;
+mod log;
+mod pad;
+#[cfg(test)]
+mod painted;
+mod painter;
+mod saved;
+mod sound;
 mod updater;
+mod viewer;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Result};
+use windows::core::{w, Owned, HSTRING};
+use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONERROR, SW_RESTORE};
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "rustsec",
-    about = "Rustsec: Unified Ultra-Light Remote Gaming & Desktop App (Zero-VPN P2P)"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Commands>,
+fn main() {
+    if let Err(e) = start() {
+        tracing::error!("{e:#}");
+        unsafe { MessageBoxW(None, &HSTRING::from(format!("{e:#}")), w!("Rustsec"), MB_ICONERROR) };
+    }
 }
 
-#[derive(Subcommand, Debug)]
-enum Commands {
-    /// Run RTX 3070 NVENC, DXGI Desktop Duplication, ViGEmBus, and STUN NAT diagnostics
-    Diag,
-    /// Run a live end-to-end DXGI -> Compress -> AEAD -> Adaptive FEC -> UDP P2P benchmark
-    Bench {
-        /// Number of live frames to benchmark
-        #[arg(long, default_value_t = 30)]
-        frames: u32,
-        /// Simulate WAN packet loss percentage (e.g., 5.0 for 5% 4G/5G loss recovery test)
-        #[arg(long, default_value_t = 5.0)]
-        sim_loss: f32,
-    },
-    /// Run headless Host mode (LAN auto-discovery + optional Signaling WAN P2P)
-    Host {
-        #[arg(long, default_value = "PC-Rumah-RTX3070")]
-        name: String,
-        #[arg(long, default_value_t = 47960)]
-        port: u16,
-        #[arg(long, default_value = "rustsec-dev-token")]
-        secret: String,
-        #[arg(long)]
-        signaling: Option<String>,
-    },
-    /// Connect directly to a Host over LAN or P2P WAN from CLI (diagnostic stream test)
-    Connect {
-        #[arg(long)]
-        addr: String,
-        #[arg(long, default_value = "rustsec-dev-token")]
-        secret: String,
-    },
-}
-
-fn main() -> Result<()> {
-    // Attach parent console ONLY when invoked with CLI subcommands (diag/bench/host/connect)
-    // so double-clicking rustsec.exe opens cleanly with ZERO ugly black CMD window!
-    #[cfg(windows)]
-    if std::env::args().len() > 1 {
-        unsafe {
-            let _ = windows::Win32::System::Console::AttachConsole(
-                windows::Win32::System::Console::ATTACH_PARENT_PROCESS,
-            );
-        }
+fn start() -> Result<()> {
+    let Some(only) = only_one()? else { return Ok(()) };
+    log::start(&saved::folder()?)?;
+    tracing::info!("Rustsec {} starts", updater::CURRENT_VERSION_NAME);
+    updater::clean_up();
+    // Windows counts in real pixels from here on. It has to, before anything asks for a size.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)? };
+    rustsec_capture::be_quick();
+    rustsec_capture::display::restore_all();
+    if gui::run(std::env::args().any(|a| a == "--minimized"))? {
+        drop(only);
+        updater::restart()?;
     }
-    updater::cleanup_old_binary();
-    // Upgrade Windows timer resolution from 15.6ms -> 1.0ms (Parsec/Moonlight standard!)
-    rustsec_capture::enable_high_res_timer();
-    // Safety net: ensure Windows system cursors & native display resolution are always restored on startup
-    rustsec_capture::input::restore_system_cursors();
-    rustsec_capture::display::restore_default_display_mode();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "rustsec_app=info,rustsec_net=info".into()),
-        )
-        .init();
-
-    let cli = Cli::parse();
-
-    match cli.command {
-        Some(Commands::Diag) => {
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(diag::run_diagnostics())?;
-        }
-        Some(Commands::Bench { frames, sim_loss }) => {
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(bench::run_pipeline_benchmark(frames, sim_loss))?;
-        }
-        Some(Commands::Host {
-            name,
-            port,
-            secret,
-            signaling,
-        }) => {
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(engine::run_headless_host(name, port, secret, signaling))?;
-        }
-        Some(Commands::Connect { addr, secret }) => {
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(engine::run_headless_client_test(addr, secret))?;
-        }
-        None => {
-            gui::launch_gui()?;
-        }
-    }
-
     Ok(())
+}
+
+/// Two of them would fight over the port and the screen, so the second one only shows the first.
+fn only_one() -> Result<Option<Owned<HANDLE>>> {
+    unsafe {
+        let mutex = Owned::new(CreateMutexW(None, false, w!("Rustsec"))?);
+        // One without a window is just saying goodbye.
+        for _ in 0..80 {
+            if WaitForSingleObject(*mutex, 100) != WAIT_TIMEOUT {
+                return Ok(Some(mutex));
+            }
+            if let Ok(window) = FindWindowW(w!("Window Class"), w!("Rustsec")) {
+                let _ = ShowWindow(window, SW_RESTORE);
+                let _ = SetForegroundWindow(window);
+                return Ok(None);
+            }
+        }
+    }
+    bail!("Rustsec is already running, but does not react. End it in the Task Manager and try again.")
 }

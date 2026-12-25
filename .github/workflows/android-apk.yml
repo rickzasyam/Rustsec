@@ -98,6 +98,8 @@ jobs:
             version.json
 
       - name: Publish APK & version.json to GitHub Release (android-latest)
+        # A run on another branch only builds.
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

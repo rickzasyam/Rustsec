@@ -1,109 +1,88 @@
-use rustsec_protocol::packet::InputGamepadEvent;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::Arc;
+//! A gamepad that only exists in software. Games take it for a real one. Needs the driver ViGEmBus.
 
-/// Active Virtual Xbox 360 Controller backed directly by the Windows ViGEmBus driver (`vigem-rust`).
-/// Translates EasySMX M15 / Android gamepad packets into native XInput + forwards game rumble feedback!
-pub struct ActiveVirtualGamepad {
-    #[cfg(windows)]
-    pad: Option<vigem_rust::TargetHandle<vigem_rust::Xbox360, vigem_rust::Ready>>,
-    #[cfg(windows)]
-    _client: Option<vigem_rust::Client>,
-    rumble_state: Arc<AtomicU16>,
-    pub active: bool,
-    pub status_message: String,
+use anyhow::{Context, Result};
+use rustsec_protocol::wire::InputGamepadEvent;
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::Arc;
+use vigem_rust::{Client, Ready, TargetHandle, X360Button, X360Report, Xbox360};
+
+pub struct VirtualPad {
+    pad: TargetHandle<Xbox360, Ready>,
+    _bus: Client,
+    rumble: Arc<AtomicU16>,
 }
 
-impl ActiveVirtualGamepad {
-    /// Connects to ViGEmBus and plugs in a virtual Xbox 360 gamepad if driver is installed.
-    pub fn connect_or_fallback() -> Self {
-        let rumble_state = Arc::new(AtomicU16::new(0));
-
-        #[cfg(windows)]
-        {
-            match vigem_rust::Client::connect() {
-                Ok(client) => match client.new_x360_target().plug() {
-                    Ok(plugged) => match plugged.wait_for_ready() {
-                        Ok(pad) => {
-                            if let Ok(notifications) = pad.register_notification() {
-                                let rumble_clone = Arc::clone(&rumble_state);
-                                std::thread::spawn(move || {
-                                    while let Ok(n) = notifications.recv() {
-                                        let packed =
-                                            ((n.large_motor as u16) << 8) | (n.small_motor as u16);
-                                        rumble_clone.store(packed, Ordering::Relaxed);
-                                    }
-                                });
-                            }
-                            return Self {
-                                pad: Some(pad),
-                                _client: Some(client),
-                                rumble_state,
-                                active: true,
-                                status_message:
-                                    "Virtual Xbox 360 Controller PLUGGED IN via ViGEmBus (EasySMX M15 Ready!)"
-                                        .into(),
-                            };
-                        }
-                        Err(e) => {
-                            return Self {
-                                pad: None,
-                                _client: None,
-                                rumble_state,
-                                active: false,
-                                status_message: format!("ViGEmBus ready wait failed: {e}"),
-                            };
-                        }
-                    },
-                    Err(e) => {
-                        return Self {
-                            pad: None,
-                            _client: None,
-                            rumble_state,
-                            active: false,
-                            status_message: format!("ViGEmBus plug failed: {e}"),
-                        };
-                    }
-                },
-                Err(e) => {
-                    return Self {
-                        pad: None,
-                        _client: None,
-                        rumble_state,
-                        active: false,
-                        status_message: format!("ViGEmBus connect unavailable: {e}"),
-                    };
-                }
+impl VirtualPad {
+    pub fn plug_in() -> Result<Self> {
+        let bus = Client::connect().context("the driver ViGEmBus is missing")?;
+        let pad = bus.new_x360_target().plug()?.wait_for_ready()?;
+        let (news, rumble) = (pad.register_notification()?, Arc::new(AtomicU16::new(0)));
+        let now = rumble.clone();
+        std::thread::spawn(move || {
+            while let Ok(n) = news.recv() {
+                now.store(u16::from_be_bytes([n.large_motor, n.small_motor]), Relaxed);
             }
-        }
-
-        #[cfg(not(windows))]
-        Self {
-            rumble_state,
-            active: false,
-            status_message: "ViGEmBus is Windows-only".into(),
-        }
+        });
+        Ok(Self { pad, _bus: bus, rumble })
     }
 
-    /// Pushes an incoming EasySMX M15 / XInput state packet straight to Windows games.
-    pub fn update(&self, ev: &InputGamepadEvent) {
-        #[cfg(windows)]
-        if let Some(pad) = &self.pad {
-            let mut report = vigem_rust::X360Report::default();
-            report.buttons = vigem_rust::X360Button::from_bits_truncate(ev.buttons);
-            report.left_trigger = ev.left_trigger;
-            report.right_trigger = ev.right_trigger;
-            report.thumb_lx = ev.thumb_lx;
-            report.thumb_ly = ev.thumb_ly;
-            report.thumb_rx = ev.thumb_rx;
-            report.thumb_ry = ev.thumb_ry;
-            let _ = pad.update(&report);
-        }
+    pub fn update(&self, state: &InputGamepadEvent) {
+        let mut report = X360Report::default();
+        report.buttons = X360Button::from_bits_truncate(state.buttons);
+        (report.left_trigger, report.right_trigger) = (state.left_trigger, state.right_trigger);
+        (report.thumb_lx, report.thumb_ly) = (state.thumb_lx, state.thumb_ly);
+        (report.thumb_rx, report.thumb_ry) = (state.thumb_rx, state.thumb_ry);
+        let _ = self.pad.update(&report);
     }
 
-    /// Returns latest Windows game haptic rumble `(large_motor, small_motor)` to forward to EasySMX M15.
-    pub fn current_rumble(&self) -> (u8, u8) {
-        let packed = self.rumble_state.load(Ordering::Relaxed);
-        ((packed >> 8) as u8, (packed & 0xFF) as u8)
+    /// How strongly the game wants it to shake: the large and the small motor.
+    pub fn rumble(&self) -> (u8, u8) {
+        self.rumble.load(Relaxed).to_be_bytes().into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::Injector;
+    use std::thread::sleep;
+    use std::time::{Duration, Instant};
+    use windows::Win32::UI::Input::XboxController::*;
+
+    /// Run it by hand: `cargo test -p rustsec-capture -- --ignored gamepad`
+    #[test]
+    #[ignore = "plugs a gamepad into this PC for a moment"]
+    fn games_see_the_gamepad_and_can_shake_it() {
+        let state = |slot| {
+            let mut state = XINPUT_STATE::default();
+            (unsafe { XInputGetState(slot, &mut state) } == 0).then_some(state.Gamepad)
+        };
+        let taken: Vec<u32> = (0..4).filter(|s| state(*s).is_some()).collect();
+        let mut pc = Injector::new(Box::new(|_| ()));
+        let start = Instant::now();
+        let held = InputGamepadEvent { buttons: 0x1000, left_trigger: 77, thumb_rx: -12345, ..Default::default() };
+        pc.gamepad(&held).unwrap();
+        println!("plugged in after {:?}", start.elapsed());
+        let wait = |ready: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ready() && start.elapsed() < Duration::from_secs(3) {
+                sleep(Duration::from_millis(1));
+            }
+            println!("seen after {:?}", start.elapsed());
+        };
+        let new = || (0..4).filter(|s| !taken.contains(s)).find_map(|s| Some((s, state(s)?)));
+        wait(&|| new().is_some());
+        // Games only look at the state of a pad that has been there for a moment.
+        wait(&|| new().is_some_and(|(_, g)| g.bLeftTrigger == 77));
+        let (slot, seen) = new().expect("no game would see a gamepad");
+        assert_eq!((seen.wButtons.0, seen.bLeftTrigger, seen.sThumbRX), (0x1000, 77, -12345));
+        unsafe { XInputSetState(slot, &XINPUT_VIBRATION { wLeftMotorSpeed: 65535, wRightMotorSpeed: 0 }) };
+        wait(&|| pc.rumble().0 == 255);
+        assert_eq!(pc.rumble(), (255, 0));
+        // The line is dead.
+        pc.release();
+        wait(&|| state(slot).is_some_and(|g| g.bLeftTrigger == 0));
+        let left = state(slot).unwrap();
+        assert_eq!((left.wButtons.0, left.bLeftTrigger, left.sThumbRX), (0, 0, 0), "the player runs on");
     }
 }

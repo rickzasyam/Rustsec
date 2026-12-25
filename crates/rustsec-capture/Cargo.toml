@@ -7,12 +7,14 @@ license.workspace = true
 [dependencies]
 rustsec-protocol = { path = "../rustsec-protocol" }
 anyhow.workspace = true
-thiserror.workspace = true
-serde.workspace = true
-lz4_flex.workspace = true
-libloading.workspace = true
-blake3.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+rand.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
 vigem-rust = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_System_StationsAndDesktops"] }
