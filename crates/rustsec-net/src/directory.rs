@@ -11,7 +11,10 @@ use iroh_dns::IROH_TXT_NAME;
 use rustsec_protocol::account::{Account, DeviceId};
 use std::error::Error;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::timeout;
 
+/// The board usually answers within a second. A question that got lost would be waited for forever.
+const PATIENCE: Duration = Duration::from_secs(8);
 /// A PC announces itself every five minutes (iroh does this), so an older sign of life means off.
 const ALIVE: Duration = Duration::from_secs(7 * 60);
 /// What fits in one note.
@@ -44,7 +47,7 @@ impl Directory {
     /// The PCs on the list, newest first, and when it was written.
     async fn read(&self) -> Result<(Vec<(DeviceId, String)>, SystemTime)> {
         let list = SecretKey::from_bytes(&self.account.list_key()).public();
-        let note = match self.board.resolve(list).await {
+        let note = match timeout(PATIENCE, self.board.resolve(list)).await.context("the PC list does not answer")? {
             Ok(note) => note,
             // Only a clear "not here" means an empty list. Any other trouble must not wipe it.
             Err(e) if is_missing(&e) => return Ok((vec![], UNIX_EPOCH)),
@@ -63,7 +66,8 @@ impl Directory {
             let (board, key) = (self.board.clone(), SecretKey::from_bytes(&self.account.host_key(&id)).public());
             tokio::spawn(async move {
                 // While it starts, a PC has a note without a way to reach it.
-                let online = board.resolve(key).await.is_ok_and(|n| written(&n) + ALIVE > SystemTime::now() && !n.txt_records(IROH_TXT_NAME).is_empty());
+                let alive = |n: SignedPacket| written(&n) + ALIVE > SystemTime::now() && !n.txt_records(IROH_TXT_NAME).is_empty();
+                let online = timeout(PATIENCE, board.resolve(key)).await.is_ok_and(|n| n.is_ok_and(alive));
                 Pc { id, name, online }
             })
         }).collect();
@@ -88,7 +92,7 @@ impl Directory {
         let key = SecretKey::from_bytes(&self.account.list_key());
         let entries = pcs.iter().map(|(id, name)| BASE64URL_NOPAD.encode(&self.account.seal(&[id, name.as_bytes()].concat())));
         let note = SignedPacket::from_txt_strings(&key, NAME, entries, 300)?;
-        Ok(self.board.publish(&note).await?)
+        Ok(timeout(PATIENCE, self.board.publish(&note)).await.context("the PC list does not answer")??)
     }
 }
 
@@ -211,5 +215,15 @@ mod tests {
         assert!(mine.add(&[2; 16], "PC kantor").await.is_err());
         *broken.lock().unwrap() = false;
         assert_eq!(mine.list().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_question_that_got_lost_is_not_waited_for_forever() {
+        // Takes the question, but never answers.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mine = directory(&format!("http://{}/pkarr", silent.local_addr().unwrap()), "mine").await;
+        let both = async { tokio::join!(mine.list(), mine.add(&[1; 16], "PC rumah")) };
+        let (list, add) = tokio::time::timeout(Duration::from_secs(12), both).await.expect("still waiting");
+        assert!(list.is_err() && add.is_err());
     }
 }
