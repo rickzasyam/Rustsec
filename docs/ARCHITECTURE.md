@@ -38,7 +38,7 @@ Router di rumah itu seperti satpam. Surat keluar selalu boleh lewat. Surat masuk
 
 Triknya bernama *hole punching*. Kedua komputer berkenalan dulu lewat perantara, lalu saling mengirim surat pada saat yang sama. Setiap satpam melihat surat keluar lebih dulu, sehingga surat yang masuk dikira balasannya. Sejak itu jalur langsung terbuka, dan perantaranya tidak dipakai lagi.
 
-- Kalau satpamnya terlalu ketat, data tetap lewat perantara (*relay*). Perantara hanya meneruskan amplop tertutup dan tidak bisa membukanya. Selalu bisa, tetapi memutar: dari rumah ini 34 ms pergi-pulang lewat Singapura.
+- Kalau satpamnya terlalu ketat, data tetap lewat perantara (*relay*). Perantara hanya meneruskan amplop tertutup dan tidak bisa membukanya. Selalu bisa, tetapi memutar (dari rumah ini 34 ms pergi-pulang lewat Singapura) dan sempit: perantara gratis ini hanya melewatkan sekitar 0,35 Mbps (diukur 25 Desember 2026).
 - Sambungannya punya nomor sendiri, tidak terikat pada alamat. Kalau laptop pindah dari Wi-Fi ke hotspot HP, sambungan yang sama berjalan terus.
 - Kalau semuanya putus, laptop mencoba terus sampai PC menjawab lagi.
 

@@ -58,7 +58,7 @@ Nyalakan **Show stats** di menu. Contohnya:
 
 `Direct over the internet | Network 18 ms | Delay 27 ms (max 35) | 60 fps | 22.4 Mbps | H.265`
 
-- **Direct over the internet** atau **Same network** berarti jalurnya langsung. **Over a relay** berarti lewat perantara, jadi lebih lambat.
+- **Direct over the internet** atau **Same network** berarti jalurnya langsung. **Over a relay** berarti lewat perantara gratis, yang hanya melewatkan sekitar 0,35 Mbps: cukup untuk klik dan membaca, tidak untuk game.
 - **Network** adalah waktu pergi-pulang di internet. Tidak ada program yang bisa mempercepatnya.
 - **Delay** adalah waktu dari gambar muncul di layar PC sampai tampil di laptop. Separuh Network sudah termasuk; sisanya kerja kedua komputer.
 - **fps** hanya menghitung gambar baru. Layar yang diam tidak mengirim apa-apa, jadi angka kecil di situ wajar.
