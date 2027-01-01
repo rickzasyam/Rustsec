@@ -1,5 +1,7 @@
 //! The window that shows the PC and passes on mouse and keyboard.
 
+use crate::gui::{dark_frame, ORANGE, RED, WHITE};
+use crate::menu::{self, Entry, Row};
 use crate::pad;
 use crate::painter::{self, Bar, Paint};
 use crate::saved::{computer_name, Prefs, Saved, Size, CODECS, MBPS, SIZES};
@@ -307,6 +309,7 @@ impl Window {
             let (style, auto) = (WS_OVERLAPPEDWINDOW, CW_USEDEFAULT);
             let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("RustsecViewer"), title, style, auto, auto, 1280, 760, None, None, instance, None)?;
             WINDOW.with(|window| window.set(new(hwnd)).ok().context("this thread has a window already"))?;
+            dark_frame(hwnd);
             SetTimer(hwnd, 1, 250, None);
             Ok(hwnd.0 as isize)
         }
@@ -353,11 +356,15 @@ impl Window {
             }
             WM_SIZE => {
                 let _ = self.paint.send(Paint::Redraw);
+                self.tick();
                 if self.holding.get() {
                     self.lock_in();
                 }
             }
             WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_MEASUREITEM => menu::measure(l),
+            WM_DRAWITEM => menu::paint(l),
+            WM_ENTERIDLE => menu::trim(HWND(l.0 as _)),
             WM_TIMER => self.tick(),
             WM_DESTROY => {
                 self.focused.set(false);
@@ -377,7 +384,7 @@ impl Window {
                 // A film has to keep the screen on although nobody touches the keyboard.
                 SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
                 self.cover_screen(self.prefs(|p| p.fullscreen));
-                self.toast("Ctrl+Shift+M: menu     Ctrl+Shift+W: window or full screen");
+                self.toast("Ctrl+Shift+M: menu | Ctrl+Shift+W: window or full screen");
             },
             Order::Cursor(cursor) => {
                 self.visible.set(cursor.visible);
@@ -619,7 +626,7 @@ impl Window {
         } else if text.is_empty() && pinned {
             text = self.shared.stats.lock().unwrap().clone();
         }
-        let bar = Bar { button, text, dpi: unsafe { GetDpiForWindow(self.hwnd) } };
+        let bar = Bar { button, text, dpi: unsafe { GetDpiForWindow(self.hwnd) }, width: self.inside().0 as i32 };
         if std::mem::replace(&mut *self.shared.bar.lock().unwrap(), bar.clone()) != bar {
             let _ = self.paint.send(Paint::Redraw);
         }
@@ -664,8 +671,14 @@ impl Window {
                     format!("{name}: {}", if *on { "on" } else { "off" })
                 };
                 match choice {
-                    Choice::Button => on("Menu button (Ctrl+Shift+M still opens it)", &mut p.button),
-                    Choice::Immersive => on("Alt+Tab and the Windows key go to the PC", &mut p.immersive),
+                    Choice::Button => {
+                        p.button = !p.button;
+                        if p.button { String::new() } else { "Ctrl+Shift+M opens the menu".into() }
+                    }
+                    Choice::Immersive => {
+                        p.immersive = !p.immersive;
+                        format!("Alt+Tab and the Windows key {}", if p.immersive { "go to the PC" } else { "stay here" })
+                    }
                     Choice::LockBitrate => on("Lock bitrate", &mut p.lock_bitrate),
                     Choice::SmoothFirst => on("Constant FPS", &mut p.smooth_first),
                     Choice::Stats => on("Stats", &mut p.stats),
@@ -702,86 +715,63 @@ impl Window {
         // The menu needs the mouse and its own pointer.
         let focused = self.focused.replace(false);
         self.settle();
-        let mut choices = vec![];
-        let [left, _, _, bottom] = self.shared.bar.lock().unwrap().button();
-        let picked = unsafe {
-            let mut corner = POINT { x: left, y: bottom };
-            let _ = ClientToScreen(self.hwnd, &mut corner);
-            build(self.entries(), &mut choices).map(|menu| {
-                let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, corner.x, corner.y, 0, self.hwnd, None).0;
-                let _ = DestroyMenu(menu);
-                picked as usize
-            })
-        };
+        let bar = self.shared.bar.lock().unwrap().clone();
+        let [_, top, right, _] = bar.button();
+        let mut corner = POINT { x: right + bar.scale(6), y: top };
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut corner) };
+        let picked = menu::open(self.hwnd, (corner.x, corner.y), self.entries());
         self.focused.set(focused && unsafe { GetForegroundWindow() } == self.hwnd);
         self.settle();
         match picked {
-            Ok(picked) => choices.get(picked.wrapping_sub(1)).into_iter().for_each(|c| self.run(*c)),
+            Ok(picked) => picked.into_iter().for_each(|choice| self.run(choice)),
             Err(e) => tracing::warn!("no menu: {e}"),
         }
     }
 
-    fn entries(&self) -> Vec<Entry> {
+    /// The names are the same as in the settings of the main window.
+    fn entries(&self) -> Vec<Entry<Choice>> {
         let p = self.prefs(|p| p.clone());
         let (w, h, _) = screen(self.hwnd);
-        let full = is_some(&self.full);
-        let one = |text: &str, ticked, choice| Entry::One(text.into(), ticked, choice);
+        let row = |icon, text: &str, keys| Row { icon, text: text.into(), keys, on: None, colour: WHITE };
+        let one = |icon, text, keys, choice| Entry::One(row(icon, text, keys), choice);
+        let switch = |icon, text, keys, on, choice| Entry::One(Row { on: Some(on), ..row(icon, text, keys) }, choice);
+        let pick = |text: &str, chosen, choice| {
+            let (icon, colour) = if chosen { ("\u{E73E}", ORANGE) } else { ("", WHITE) };
+            Entry::One(Row { colour, ..row(icon, text, "") }, choice)
+        };
         let sizes = SIZES.map(|size| {
             let here = if size == Size::Viewer { format!(" ({w} x {h})") } else { String::new() };
-            one(&(size.text() + &here), p.size == size, Choice::Size(size))
+            pick(&(size.text() + &here), p.size == size, Choice::Size(size))
         });
-        let speeds = MBPS.map(|mbps| one(&format!("{mbps} Mbps"), p.max_kbps == mbps * 1000, Choice::Speed(mbps * 1000)));
-        let codecs = CODECS.map(|(text, codec)| one(text, p.codec == codec, Choice::Codec(codec)));
+        let speeds = MBPS.map(|mbps| pick(&format!("{mbps} Mbps"), p.max_kbps == mbps * 1000, Choice::Speed(mbps * 1000)));
+        let codecs = CODECS.map(|(text, codec)| pick(text, p.codec == codec, Choice::Codec(codec)));
+        let (button_icon, button) = if p.button { ("\u{ED1A}", "Hide button") } else { ("\u{E7B3}", "Show button") };
+        let (size_icon, size) = if is_some(&self.full) { ("\u{E73F}", "Window") } else { ("\u{E740}", "Full screen") };
         vec![
-            one("Hide menu button\tCtrl+Shift+M opens the menu", !p.button, Choice::Button),
-            one(if full { "Window\tCtrl+Shift+W" } else { "Full screen\tCtrl+Shift+W" }, false, Choice::Fullscreen),
-            one("Alt+Tab and Windows key go to the PC\tCtrl+Shift+I", p.immersive, Choice::Immersive),
+            one(button_icon, button, "", Choice::Button),
+            one(size_icon, size, "Ctrl+Shift+W", Choice::Fullscreen),
+            switch("\u{E765}", "Immersive mode", "Ctrl+Shift+I", p.immersive, Choice::Immersive),
+            switch(if p.sound { "\u{E767}" } else { "\u{E74F}" }, "Sound", "", p.sound, Choice::Sound),
+            switch("\u{E77F}", "Shared clipboard", "", p.clipboard, Choice::Clipboard),
             Entry::Line,
-            Entry::More("Resolution".into(), sizes.into()),
-            Entry::More("Speed limit".into(), speeds.into()),
-            Entry::More("Codec".into(), codecs.into()),
-            one("Lock bitrate: always use the whole speed limit", p.lock_bitrate, Choice::LockBitrate),
-            one("Constant FPS: rather less sharp than less smooth", p.smooth_first, Choice::SmoothFirst),
+            Entry::More(row("\u{E950}", "Codec", ""), codecs.into()),
+            Entry::More(row("\u{E7F4}", "Resolution", ""), sizes.into()),
+            Entry::More(row("\u{E701}", "Bandwidth limit", ""), speeds.into()),
+            switch("\u{E72E}", "Lock bitrate", "", p.lock_bitrate, Choice::LockBitrate),
+            switch("\u{EC4A}", "Constant FPS", "", p.smooth_first, Choice::SmoothFirst),
             Entry::Line,
-            one("Next monitor\tCtrl+Shift+D", false, Choice::Monitor),
-            one("Task manager on the PC", false, Choice::TaskManager),
+            one("\u{E97C}", "Switch display", "Ctrl+Shift+D", Choice::Monitor),
+            one("\u{E9D9}", "Task manager on the PC", "", Choice::TaskManager),
+            switch("\u{E9D2}", "Stats", "", p.stats, Choice::Stats),
+            one("\u{E8C8}", "Copy stats", "", Choice::CopyStats),
             Entry::Line,
-            one("Sound", p.sound, Choice::Sound),
-            one("Shared clipboard", p.clipboard, Choice::Clipboard),
-            one("Show stats", p.stats, Choice::Stats),
-            one("Copy stats", false, Choice::CopyStats),
-            Entry::Line,
-            one("Disconnect\tCtrl+Alt+`", false, Choice::Close),
+            Entry::One(Row { colour: RED, ..row("\u{F3B1}", "Disconnect", "Ctrl+Alt+`") }, Choice::Close),
         ]
     }
 }
 
 fn is_some<T: Copy>(cell: &Cell<Option<T>>) -> bool {
     cell.get().is_some()
-}
-
-enum Entry {
-    Line,
-    One(String, bool, Choice),
-    More(String, Vec<Entry>),
-}
-
-/// Windows answers with the number of the entry, counted from 1.
-fn build(entries: Vec<Entry>, choices: &mut Vec<Choice>) -> Result<HMENU> {
-    unsafe {
-        let menu = CreatePopupMenu()?;
-        for entry in entries {
-            match entry {
-                Entry::Line => AppendMenuW(menu, MF_SEPARATOR, 0, None)?,
-                Entry::More(text, inside) => AppendMenuW(menu, MF_POPUP, build(inside, choices)?.0 as usize, &HSTRING::from(text))?,
-                Entry::One(text, ticked, choice) => {
-                    choices.push(choice);
-                    AppendMenuW(menu, if ticked { MF_CHECKED } else { MF_UNCHECKED }, choices.len(), &HSTRING::from(text))?;
-                }
-            }
-        }
-        Ok(menu)
-    }
 }
 
 #[cfg(test)]

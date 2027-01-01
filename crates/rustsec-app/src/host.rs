@@ -22,7 +22,7 @@ use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_D
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, GetSystemMetrics, CURSORINFO, SM_MOUSEPRESENT};
 
 /// Opens a monitor, in the best size for the viewer's screen, and tells where it is.
-type Open<S> = Box<dyn FnMut(u32, Option<(u16, u16)>) -> Result<(S, RECT)> + Send>;
+type Open<S> = Box<dyn FnMut(&Wish) -> Result<(S, RECT)> + Send>;
 /// Where the pointer is, if it can be seen.
 type Pointer = Box<dyn Fn() -> Option<(i32, i32)> + Send>;
 
@@ -43,8 +43,8 @@ pub fn this_pc() -> Pc<Capturer> {
         injector.mouse_move(Move::By(x, 0));
     }
     Pc {
-        screen: Box::new(move |monitor, within| {
-            let screen = Capturer::new(monitor, |name| size.resize(name, within))?;
+        screen: Box::new(move |wish| {
+            let screen = Capturer::new(wish.monitor, |name| size.resize(name, wish.settings.size, wish.hz))?;
             let place = screen.place;
             Ok((screen, place))
         }),
@@ -178,7 +178,7 @@ impl On {
                 Some(Quick::Motion(motion)) => self.moved(motion),
                 Some(Quick::Got(got)) => {
                     let mut pace = self.control.pace.lock().unwrap();
-                    pace.arrived(got, Instant::now());
+                    pace.arrived(got, host.way(), Instant::now());
                     host.pace(&pace);
                 }
                 _ => {}
@@ -196,7 +196,9 @@ impl On {
                 }
                 Some(ToHost::Report(line)) => {
                     let line: String = line.chars().filter(|c| !c.is_control()).take(300).collect();
-                    tracing::info!("the viewer sees: {line}");
+                    let pace = self.control.pace.lock().unwrap();
+                    let (full, longer) = pace.doubts;
+                    tracing::info!("the viewer sees: {line} | line {} kbps, {full}x full, {longer}x only a longer way", pace.target_kbps());
                 }
                 Some(ToHost::Hello(_)) | None => {}
             },
@@ -294,7 +296,7 @@ fn show<S: Screen>(
     loop {
         let Some(wish) = control.wish.lock().unwrap().clone() else { return };
         let begun = Instant::now();
-        let shown = open(wish.monitor, wish.settings.size).and_then(|(mut screen, place)| {
+        let shown = open(&wish).and_then(|(mut screen, place)| {
             injector.lock().unwrap().set_screen(place);
             feed.share(&mut screen)
         });
@@ -383,9 +385,9 @@ pub mod tests {
             // Dropping the last one would switch the screen off.
             let mut _switch = None;
             Pc {
-                screen: Box::new(move |monitor, size| {
+                screen: Box::new(move |wish| {
                     let pc = &guard.0;
-                    pc.write(&format!("monitor {monitor} for {size:?}"));
+                    pc.write(&format!("monitor {} for {:?}", wish.monitor, wish.settings.size));
                     anyhow::ensure!(!pc.dark.load(Ordering::Relaxed), "it is locked");
                     let (screen, show) = Painted::new(&Picture::desktop(640, 360));
                     _switch = Some(show);

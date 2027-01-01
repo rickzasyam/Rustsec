@@ -99,7 +99,7 @@ def try_app(published, new):
     if b"mInputShown=true" in adb("shell", "dumpsys", "input_method"):
         adb("shell", "input", "keyevent", "BACK")
     snap("1-sign-in")
-    press("Sign In")
+    press("Sign in")
 
     listed = lambda: {"Online", "On this network"} & {view[0] for view in views()}
     until("the PC is on the list", lambda: listed() or press("Reload"), 120)

@@ -23,3 +23,4 @@ iroh = { workspace = true, features = ["unstable-custom-transports"] }
 n0-watcher = "1"
 iroh-base = "1"
 noq-udp = { version = "1", default-features = false }
+rand.workspace = true

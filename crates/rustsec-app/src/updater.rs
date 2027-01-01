@@ -6,8 +6,8 @@ use std::io::Write;
 use std::process::Command;
 use windows::core::{w, HSTRING, PCWSTR};
 
-pub const CURRENT_VERSION_CODE: u32 = 20;
-pub const CURRENT_VERSION_NAME: &str = "0.3.0";
+pub const CURRENT_VERSION_CODE: u32 = 21;
+pub const CURRENT_VERSION_NAME: &str = "0.3.1";
 
 const NEWS: &str = "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/version-win.json";
 

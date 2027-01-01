@@ -125,7 +125,7 @@ impl Screen for Capturer {
 
     fn next(&mut self, timeout: Duration) -> Result<News> {
         let (mut info, mut desktop) = (DXGI_OUTDUPL_FRAME_INFO::default(), None);
-        match unsafe { self.duplication.AcquireNextFrame(timeout.as_millis() as u32, &mut info, &mut desktop) } {
+        match unsafe { self.duplication.AcquireNextFrame(timeout.as_micros().div_ceil(1000) as u32, &mut info, &mut desktop) } {
             Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                 if self.waiting_since.is_some_and(|t| t.elapsed() > Duration::from_millis(100)) {
                     // A screen where nothing moves sends no picture, so ask all windows to draw again.
