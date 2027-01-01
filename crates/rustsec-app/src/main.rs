@@ -11,6 +11,7 @@ mod gui;
 mod home;
 mod host;
 mod log;
+mod menu;
 mod pad;
 #[cfg(test)]
 mod painted;

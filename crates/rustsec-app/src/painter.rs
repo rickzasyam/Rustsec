@@ -1,5 +1,6 @@
 //! The viewer's side of the picture: decodes video, unpacks exact tiles and puts them together.
 
+use crate::gui::{gdi, DARK, LOGO, WHITE};
 use crate::viewer::Shared;
 use anyhow::{bail, Context, Result};
 use rustsec_capture::canvas::Canvas;
@@ -13,13 +14,14 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc::WeakUnboundedSender, watch};
-use windows::core::{w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
+use windows::core::{w, Interface, HSTRING};
+use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11ShaderResourceView, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE};
+use windows::Win32::Graphics::Dwm::{DwmGetCompositionTimingInfo, DWM_TIMING_INFO};
 use windows::Win32::Graphics::Dxgi::{Common::*, *};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, GetClientRect, IsWindow, LoadImageW, DI_NORMAL, HICON, IMAGE_ICON, LR_SHARED};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindow};
 
 pub struct Painter {
     gpu: Gpu,
@@ -88,12 +90,15 @@ pub enum Paint {
     Redraw,
 }
 
-/// The strip at the top left: the button that opens the menu, and a line of text.
+/// What lies over the picture: the button that opens the menu, and a line of text at the top.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Bar {
     pub button: bool,
+    /// Its parts are separated by " | ".
     pub text: String,
     pub dpi: u32,
+    /// Of the window.
+    pub width: i32,
 }
 
 impl Bar {
@@ -129,6 +134,56 @@ pub fn run(mut gpu: Gpu, window: isize, work: Receiver<Paint>, acts: WeakUnbound
     }
 }
 
+/// Gives every picture a refresh of the screen for itself. Of two that come between the same two
+/// refreshes one is never seen, and the next refresh has nothing new: that looks like stutter.
+/// Remembers how long the last pictures had to wait, one after the other without a break.
+#[derive(Default)]
+struct Turns(Vec<Duration>);
+
+impl Turns {
+    /// Waits for the turn of a picture that takes `work` to paint. As long as the one before it is
+    /// not on the screen, `next` tells how long it is until the next refresh.
+    fn wait(&mut self, work: Duration, mut next: impl FnMut() -> Option<Duration>, mut sleep: impl FnMut(Duration)) {
+        // Windows takes what is ready 4 ms before a refresh. All of them came so early that one
+        // refresh sooner would have done as well.
+        let early = self.0.len() >= 30 && self.0.drain(..).all(|w| w > work + Duration::from_millis(5));
+        let mut waited = Duration::ZERO;
+        // The one before may have missed a refresh, but not two. A hidden window never shows it.
+        for _ in 0..if early { 0 } else { 2 } {
+            let Some(next) = next() else { break };
+            // Windows needs a moment to tell that it is on the screen.
+            let time = next + Duration::from_micros(600);
+            sleep(time);
+            waited += time;
+        }
+        if waited.is_zero() {
+            self.0.clear();
+        } else {
+            self.0.push(waited);
+        }
+    }
+}
+
+/// Whether the last picture is not on the screen yet.
+fn waiting(swap: &IDXGISwapChain1) -> bool {
+    let mut seen = DXGI_FRAME_STATISTICS::default();
+    unsafe { swap.GetFrameStatistics(&mut seen).is_ok() && swap.GetLastPresentCount().is_ok_and(|last| seen.PresentCount < last) }
+}
+
+/// How long until the screen refreshes again.
+fn next_refresh() -> Option<Duration> {
+    let mut timing = DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    let (mut now, mut per_second) = (0, 0);
+    unsafe {
+        DwmGetCompositionTimingInfo(None, &mut timing).ok()?;
+        QueryPerformanceCounter(&mut now).ok()?;
+        QueryPerformanceFrequency(&mut per_second).ok()?;
+    }
+    let (last, every) = (timing.qpcVBlank as i64, timing.qpcRefreshPeriod as i64);
+    let ticks = every - (now - last).checked_rem_euclid(every)?;
+    Some(Duration::from_secs_f64(ticks as f64 / per_second as f64))
+}
+
 fn ask(acts: &WeakUnboundedSender<ToHost>, what: ToHost) {
     if let Some(acts) = acts.upgrade() {
         let _ = acts.send(what);
@@ -141,6 +196,7 @@ struct Stage {
     swap: IDXGISwapChain1,
     size: (u32, u32),
     painter: Painter,
+    turns: Turns,
     /// Shown until there is a picture.
     blank: Canvas,
     bar: Bar,
@@ -161,7 +217,8 @@ impl Stage {
         };
         let swap = unsafe {
             let device: IDXGIDevice1 = gpu.device.cast()?;
-            device.SetMaximumFrameLatency(1)?;
+            // One on screen and one waiting. With only 1, every picture would wait for the screen here.
+            device.SetMaximumFrameLatency(2)?;
             let factory: IDXGIFactory2 = device.GetAdapter()?.GetParent()?;
             let swap = factory.CreateSwapChainForHwnd(&gpu.device, window, &desc, None, None)?;
             factory.MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES)?;
@@ -173,6 +230,7 @@ impl Stage {
             swap,
             size: (0, 0),
             painter: Painter::new(gpu)?,
+            turns: Turns::default(),
             blank: Canvas::new(gpu, Grid { width: 64, height: 64 }, 0)?,
             bar: Bar::default(),
             label: None,
@@ -182,11 +240,18 @@ impl Stage {
     fn work(&mut self, work: &Receiver<Paint>, shown: &mut watch::Sender<u32>, acts: &WeakUnboundedSender<ToHost>, shared: &Shared) -> Result<()> {
         // Asked for a new start already.
         let mut lost = false;
+        let mut took = Duration::ZERO;
         while let Ok(first) = work.recv() {
+            let mut batch: Vec<_> = std::iter::once(first).chain(work.try_iter()).collect();
+            if batch.iter().any(|paint| matches!(paint, Paint::Message(Lane::Video, ..))) {
+                self.turns.wait(took, || waiting(&self.swap).then(next_refresh).flatten(), std::thread::sleep);
+                batch.extend(work.try_iter());
+            }
+            let begun = Instant::now();
             // The PC waits for its pictures to be shown, or to be of no use.
             let (mut newest, mut done) = (None, None);
             // Everything has to be decoded, but only the last picture is worth showing.
-            for paint in std::iter::once(first).chain(work.try_iter()) {
+            for paint in batch {
                 match paint {
                     Paint::Redraw => {}
                     Paint::Fresh(report) => {
@@ -229,6 +294,7 @@ impl Stage {
             }
             if let Some(since) = newest {
                 shared.counts.lock().unwrap().add(since);
+                took = begun.elapsed();
             }
         }
         Ok(())
@@ -260,8 +326,7 @@ impl Stage {
             let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
             let canvas = self.painter.canvas.as_mut().unwrap_or(&mut self.blank);
             canvas.draw()?;
-            let [left, top, ..] = self.bar.button();
-            canvas.show(&back, self.label.as_ref().map(|l| (l, (left, top))))?;
+            canvas.show(&back, self.label.as_ref().map(|l| (l, (0, 0))))?;
             // Without waiting: this one replaces a picture that is not on screen yet.
             self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
         }
@@ -269,43 +334,81 @@ impl Stage {
     }
 }
 
-/// The strip as a picture: its size and BGRA pixels. Nothing if it is empty.
+/// The bar as a picture that is as wide as the window: its size and BGRA pixels, see-through where
+/// there is nothing. Nothing at all if there is neither button nor text.
 fn draw(bar: &Bar) -> Result<Option<((u32, u32), Vec<u8>)>> {
     if !bar.button && bar.text.is_empty() {
         return Ok(None);
     }
-    let text = HSTRING::from(&bar.text);
-    let [left, top, right, bottom] = bar.button();
-    let (side, height, gap) = (if bar.button { right - left } else { 0 }, bottom - top, bar.scale(10));
+    let button = bar.button();
+    let (width, height, round) = (bar.width.max(button[2]), button[3], bar.scale(7));
+    let header = |width, height: i32| BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() },
+        ..Default::default()
+    };
     unsafe {
         let dc = CreateCompatibleDC(None);
-        let (normal, clear) = (FW_SEMIBOLD.0 as i32, CLEARTYPE_QUALITY.0.into());
-        let font = CreateFontW(-bar.scale(14), 0, 0, 0, normal, 0, 0, 0, DEFAULT_CHARSET.0.into(), 0, 0, clear, 0, w!("Segoe UI"));
-        SelectObject(dc, font);
-        let mut size = SIZE::default();
-        let _ = GetTextExtentPoint32W(dc, text.as_wide(), &mut size);
-        let width = side + if text.is_empty() { 0 } else { size.cx + 2 * gap };
-        let header = BITMAPINFOHEADER { biSize: 40, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() };
         let mut bits = std::ptr::null_mut();
-        let info = BITMAPINFO { bmiHeader: header, ..Default::default() };
-        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let bitmap = CreateDIBSection(dc, &header(width, height), DIB_RGB_COLORS, &mut bits, None, 0)?;
         SelectObject(dc, bitmap);
-        let ground = CreateSolidBrush(COLORREF(0x0022_1810));
-        FillRect(dc, &RECT { left: 0, top: 0, right: width, bottom: height }, ground);
+        let (ground, mut covered) = (CreateSolidBrush(gdi(DARK)), vec![]);
         if bar.button {
-            let icon = LoadImageW(GetModuleHandleW(None)?, PCWSTR(1 as _), IMAGE_ICON, 0, 0, LR_SHARED).unwrap_or_default();
-            let edge = bar.scale(5);
-            let _ = DrawIconEx(dc, edge, edge, HICON(icon.0), side - 2 * edge, side - 2 * edge, 0, None, DI_NORMAL);
+            let logo: Vec<u8> = LOGO.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 0]).collect();
+            let [left, top, right, bottom] = button;
+            // Averages the pixels that fall together.
+            SetStretchBltMode(dc, HALFTONE);
+            StretchDIBits(dc, left, top, right - left, bottom - top, 0, 0, 128, 128, Some(logo.as_ptr().cast()), &header(128, 128), DIB_RGB_COLORS, SRCCOPY);
+            covered.push(button);
         }
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, COLORREF(0x00FF_FFFF));
-        let _ = TextOutW(dc, side + gap, (height - size.cy) / 2, text.as_wide());
+        let (edge, gap) = (bar.scale(18), bar.scale(22));
+        let fonts = [FW_NORMAL, FW_SEMIBOLD].map(|weight| {
+            CreateFontW(-bar.scale(13), 0, 0, 0, weight.0 as i32, 0, 0, 0, DEFAULT_CHARSET.0.into(), 0, 0, CLEARTYPE_QUALITY.0.into(), 0, w!("Segoe UI"))
+        });
+        if !bar.text.is_empty() {
+            let mut size = SIZE::default();
+            // Each piece with its font and its distance from the beginning. The numbers stand out.
+            let (mut pieces, mut long) = (vec![], edge);
+            for part in bar.text.split(" | ") {
+                let number = part.char_indices().zip(std::iter::once(' ').chain(part.chars())).find(|((_, c), before)| *before == ' ' && c.is_ascii_digit());
+                let (name, value) = part.split_at(number.map_or(part.len(), |((at, _), _)| at));
+                for (text, font) in [(name, fonts[0]), (value, fonts[1])].into_iter().filter(|(text, _)| !text.is_empty()) {
+                    let text = HSTRING::from(text);
+                    SelectObject(dc, font);
+                    let _ = GetTextExtentPoint32W(dc, text.as_wide(), &mut size);
+                    pieces.push((text, font, long));
+                    long += size.cx;
+                }
+                long += gap;
+            }
+            long += edge - gap;
+            // In the middle, but never on the button.
+            let left = ((width - long) / 2).max(if bar.button { button[2] + edge } else { 0 });
+            let bottom = bar.scale(28);
+            FillRect(dc, &RECT { left, top: 0, right: left + long, bottom }, ground);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, gdi(WHITE));
+            for (text, font, at) in pieces {
+                SelectObject(dc, font);
+                let _ = TextOutW(dc, left + at, (bottom - size.cy) / 2, text.as_wide());
+            }
+            // Only the lower corners are round.
+            covered.push([left, -round, left + long, bottom]);
+        }
         let _ = GdiFlush();
         let mut pixels = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize).to_vec();
-        // Windows leaves this byte empty when it draws text.
-        pixels.chunks_exact_mut(4).for_each(|p| p[3] = 235);
         let _ = DeleteDC(dc);
-        let _ = (DeleteObject(bitmap), DeleteObject(font), DeleteObject(ground));
+        let _ = (DeleteObject(bitmap), DeleteObject(ground), fonts.map(|font| DeleteObject(font)));
+        // Windows leaves the last byte empty. Here it says how much of the PC's picture is covered.
+        for [left, top, right, bottom] in covered {
+            // How far the middle of a pixel lies in a corner, along one side.
+            let corner = |p: i32, from: i32, to: i32| ((from + round) as f32 - p as f32 - 0.5).max(p as f32 + 0.5 - (to - round) as f32).max(0.0);
+            for y in top.max(0)..bottom {
+                for x in left..right.min(width) {
+                    let inside = (round as f32 + 0.5 - corner(x, left, right).hypot(corner(y, top, bottom))).clamp(0.0, 1.0);
+                    pixels[((y * width + x) * 4 + 3) as usize] = (235.0 * inside) as u8;
+                }
+            }
+        }
         Ok(Some(((width as u32, height as u32), pixels)))
     }
 }
@@ -316,7 +419,9 @@ mod tests {
     use crate::viewer::Viewer;
     use rustsec_capture::gpu_convert::Converter;
     use rustsec_capture::hw_encoder::HwVideoEncoder;
+    use rand::{rngs::StdRng, Rng, SeedableRng};
     use rustsec_protocol::wire::encode;
+    use std::cell::Cell;
     use std::sync::{Arc, Mutex};
     use windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET;
 
@@ -334,6 +439,52 @@ mod tests {
             [encode(&Head { id, scene: id, sent: 0, age: 0, load }), video.data].concat()
         })
         .collect()
+    }
+
+    /// Shows a film with 60 pictures per second on a screen with 59.95, each of them late by
+    /// `late(number)` ms. A picture has to be painted `lead` ms before a refresh to be shown by it.
+    /// Returns how many refreshes had nothing new, and how old the pictures were on the screen, in ms.
+    fn play(count: usize, lead: f64, mut late: impl FnMut(usize) -> f64) -> (usize, Vec<f64>) {
+        const REFRESH: f64 = 1000.0 / 59.95;
+        const WORK: f64 = 1.0;
+        let time = |ms: f64| Duration::from_secs_f64(ms / 1000.0);
+        let mut came: Vec<f64> = (0..count).map(|i| i as f64 * 1000.0 / 60.0 + late(i)).collect();
+        // They come in order.
+        (1..count).for_each(|i| came[i] = came[i].max(came[i - 1]));
+        let (mut turns, now, mut shown, mut i) = (Turns::default(), Cell::new(0.0f64), vec![(0, 0)], 0);
+        while i < count {
+            now.set(now.get().max(came[i]));
+            let last = shown.last().unwrap().0 as f64 * REFRESH;
+            let next = || (now.get() < last).then(|| time(REFRESH - now.get() % REFRESH));
+            turns.wait(time(WORK), next, |t| now.set(now.get() + t.as_secs_f64() * 1000.0));
+            // Everything that has come by now, but only the newest is shown.
+            i += came[i..].iter().take_while(|c| **c <= now.get()).count();
+            now.set(now.get() + WORK);
+            shown.push((((now.get() + lead) / REFRESH) as usize + 1, i - 1));
+        }
+        let empty = shown.windows(2).map(|w| (w[1].0 - w[0].0).saturating_sub(1)).sum();
+        (empty, shown.iter().map(|(refresh, i)| *refresh as f64 * REFRESH - *i as f64 * 1000.0 / 60.0).collect())
+    }
+
+    #[test]
+    fn pictures_that_come_unevenly_are_shown_evenly() {
+        let mut dice = StdRng::seed_from_u64(7);
+        // The second is a slow graphics chip.
+        for (lead, late, most) in [(4.0, 12.0, 5), (8.0, 8.0, 20)] {
+            let (empty, _) = play(3600, lead, |_| dice.gen_range(0.0..late));
+            assert!(empty <= most, "{empty} refreshes in a minute had nothing new");
+        }
+    }
+
+    #[test]
+    fn nobody_waits_longer_than_needed() {
+        let mut dice = StdRng::seed_from_u64(7);
+        // Half a second without the radio, then ten quiet seconds.
+        let (_, ages) = play(660, 4.0, |i| if (30..60).contains(&i) { 500.0 - (i - 30) as f64 * 16.0 } else { 3.0 });
+        assert!(ages[300..].iter().all(|a| *a < 26.0), "{:?}", &ages[300..]);
+        let (_, mut ages) = play(3600, 4.0, |_| dice.gen_range(0.0..6.0));
+        ages.sort_by(f64::total_cmp);
+        assert!(ages[ages.len() / 2] < 25.0, "{}", ages[ages.len() / 2]);
     }
 
     fn wait<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
@@ -378,11 +529,25 @@ mod tests {
 
     #[test]
     fn the_bar_has_a_button_and_text() {
-        assert!(draw(&Bar { dpi: 96, ..Default::default() }).unwrap().is_none());
-        let button = Bar { button: true, text: String::new(), dpi: 144 };
-        assert_eq!(draw(&button).unwrap().unwrap().0, (54, 54));
-        let ((w, h), pixels) = draw(&Bar { text: "60 fps".into(), ..button }).unwrap().unwrap();
-        assert!(w > 100 && h == 54 && pixels.len() == (w * h * 4) as usize);
-        assert!(pixels.chunks(4).filter(|p| p[0] > 200 && p[1] > 200 && p[2] > 200).count() > 50, "no text");
+        assert!(draw(&Bar { dpi: 96, width: 1600, ..Default::default() }).unwrap().is_none());
+        // What can be seen of it at the height of the button and right at the top.
+        let seen = |button, text: &str, width| {
+            let ((w, h), pixels) = draw(&Bar { button, text: text.into(), dpi: 144, width }).unwrap().unwrap();
+            assert!((w as i32, h) == (width, 69) && pixels.len() == (w * h * 4) as usize);
+            let bright = pixels.chunks(4).filter(|p| p[..3].iter().all(|c| *c > 200) && p[3] > 200).count();
+            let row = |y: u32| (0..w).filter(|x| pixels[((y * w + x) * 4 + 3) as usize] > 0).collect::<Vec<_>>();
+            (row(45), row(4), bright)
+        };
+        let (button, strip, bright) = seen(true, "", 1600);
+        assert!(button == (18..72).collect::<Vec<_>>() && strip.is_empty() && bright > 200);
+        let (button, strip, bright) = seen(false, "Network 9 ms | 60 fps", 1600);
+        let (first, last) = (strip[0], strip[strip.len() - 1]);
+        assert!(button.is_empty() && first > 400 && first.abs_diff(1599 - last) < 2 && bright > 200, "from {first} to {last}");
+        // The text is not cut off: above and below it is some room.
+        let ((w, _), pixels) = draw(&Bar { button: false, text: "60 fps | H.265".into(), dpi: 144, width: 800 }).unwrap().unwrap();
+        let text: Vec<usize> = pixels.chunks(4).enumerate().filter(|(_, p)| p[0] > 200 && p[3] > 200).map(|(i, _)| i / w as usize).collect();
+        assert!(text[0] >= 8 && text[text.len() - 1] < 42 - 8, "from {} to {}", text[0], text[text.len() - 1]);
+        // In a narrow window the button stays free.
+        assert!(seen(true, "Direct over the internet | Network 9 ms | 60 fps", 500).1[0] > 72);
     }
 }

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/rustsec-logo.png" width="128" alt="Rustsec Logo" />
+  <img src="assets/rustsec-logo.svg" width="128" alt="Rustsec Logo" />
 </p>
 
 # Rustsec
@@ -21,11 +21,11 @@ Di PC rumah **dan** di laptop:
 
 1. Unduh [`rustsec.exe`](https://github.com/rickzasyam/Rustsec/releases/tag/windows-latest), simpan di folder tetap, lalu buka. Kalau muncul "Windows protected your PC", klik **More info**, lalu **Run anyway**. Kalau Windows bertanya soal jaringan, klik **Allow**.
 2. Karang satu nama dan satu kata sandi, ketik sama persis di kedua komputer, lalu klik **Sign in**. Kata sandi minimal 10 karakter. Paling baik empat kata acak, karena siapa pun yang bisa menebaknya bisa memakai PC Anda.
-3. Cocokkan **Login code** di kanan atas. Angkanya harus sama di kedua komputer. Kalau beda, ada yang salah ketik.
+3. Cocokkan **Login code** di **Settings**, **Account**. Isinya harus sama di kedua komputer. Kalau beda, ada yang salah ketik.
 
 Di PC rumah saja, cukup sekali:
 
-4. Buka **Settings**, pilih **Host**, lalu centang **Start Rustsec when I sign in to Windows**.
+4. Buka **Settings**, pilih **Host**, lalu ubah **Run when my computer starts** menjadi **On**.
 5. Atur Windows supaya PC tidak tidur. Jendela Rustsec boleh dikecilkan (**Minimize**), tetapi jangan ditutup.
 
 Di laptop, klik **Connect** pada nama PC rumah.
@@ -36,7 +36,7 @@ Untuk memakai gamepad, pasang juga driver [ViGEmBus](https://github.com/nefarius
 
 | Pintasan | Gunanya |
 |---|---|
-| Ctrl+Shift+M | Membuka menu |
+| Ctrl+Shift+M | Membuka menu, sama seperti tombol logo di kiri atas |
 | Ctrl+Shift+W | Layar penuh atau jendela |
 | Ctrl+Shift+I | Alt+Tab dan tombol Windows dikirim ke PC, atau tetap di laptop |
 | Ctrl+Shift+D | Monitor berikutnya |
@@ -46,15 +46,15 @@ Setelan berikut ada di menu saat tersambung, dan di **Settings** bagian **Client
 
 | Setelan | Bawaannya | Kapan diubah |
 |---|---|---|
-| Speed limit | 30 Mbps | Naikkan kalau internet kencang dan game kurang tajam saat bergerak. Jalur yang lambat dikenali sendiri. |
-| Resolution of the PC | Same as this screen | Sebaiknya dibiarkan: hanya dengan ini setiap titik tampil persis. Setelah selesai, PC kembali ke ukurannya sendiri. |
-| Constant FPS | Mati | Nyalakan kalau game harus tetap lancar di internet lambat, walaupun kurang tajam. |
-| Lock bitrate | Mati | Selalu memakai seluruh Speed limit. Hanya untuk jalur yang pasti kuat. |
-| Video codec | Automatic | Pilih H.264 kalau gambar di laptop lama tersendat. |
+| Bandwidth limit | 30 Mbps | Naikkan kalau internet kencang dan game kurang tajam saat bergerak. Jalur yang lambat dikenali sendiri. |
+| Resolution | Same as this screen | Sebaiknya dibiarkan: hanya dengan ini setiap titik tampil persis. Setelah selesai, PC kembali ke ukurannya sendiri. |
+| Constant FPS | Mati | Nyalakan kalau game harus tetap lancar di internet lambat, walaupun kurang tajam. Di **Settings** pilihannya ada di **When the line is slow**. |
+| Lock bitrate | Mati | Selalu memakai seluruh Bandwidth limit. Hanya untuk jalur yang pasti kuat. |
+| Codec | Automatic | Pilih H.264 kalau gambar di laptop lama tersendat. |
 
 ## Membaca angkanya
 
-Nyalakan **Show stats** di menu. Contohnya:
+Nyalakan **Stats** di menu. Contohnya:
 
 `Direct over the internet | Network 18 ms | Delay 27 ms (max 35) | 60 fps | 22.4 Mbps | H.265`
 
@@ -67,14 +67,14 @@ Nyalakan **Show stats** di menu. Contohnya:
 
 | Gejala | Yang dicoba |
 |---|---|
-| PC rumah tidak ada di daftar | Cocokkan Login code, pastikan Rustsec di sana terbuka dan **Share this PC** aktif, lalu klik **Reload**. |
+| PC rumah tidak ada di daftar | Cocokkan Login code, pastikan Rustsec di sana terbuka dan **Hosting** menyala (**Settings**, **Host**), lalu klik **Reload**. |
 | "... does not answer" | PC mati atau tidur, atau Rustsec di sana tertutup. |
 | "The PC cannot show its screen ..." | Layar PC terkunci, atau Windows di sana sedang meminta izin. Harus dibuka langsung di PC. |
 | Tertulis "Over a relay" | Salah satu jaringan menolak jalur langsung. Coba hotspot HP, nyalakan UPnP di router rumah, atau teruskan port UDP 47960 ke PC. |
 | Tersendat, angka Network naik-turun | Wi-Fi atau internetnya. Dekati router, pakai Wi-Fi 5 GHz, atau pakai kabel. |
-| Tersendat, angka Network tenang | Turunkan Speed limit atau resolusinya. Periksa juga apakah kartu grafis PC sedang penuh oleh pekerjaan lain, misalnya render. |
+| Tersendat, angka Network tenang | Turunkan Bandwidth limit atau resolusinya. Periksa juga apakah kartu grafis PC sedang penuh oleh pekerjaan lain, misalnya render. |
 | Game tidak mengenali gamepad | Pasang ViGEmBus di PC rumah. |
-| Yang lain | **Settings**, **Host**, **Open log** memperlihatkan apa yang terjadi. |
+| Yang lain | **Settings**, **Account**, **Open log** memperlihatkan apa yang terjadi. |
 
 ## Batasannya
 
@@ -82,7 +82,7 @@ Nyalakan **Show stats** di menu. Contohnya:
 - Setelah PC dinyalakan ulang, seseorang harus masuk ke Windows dulu sebelum Rustsec berjalan.
 - Monitor PC yang dimatikan lewat tombolnya bisa hilang dari Windows, dan tanpa monitor tidak ada gambar. Biarkan menyala, atau atur Windows supaya mematikannya sendiri: yang itu bisa dibangunkan lagi oleh Rustsec.
 - Hanya satu perangkat yang menonton pada satu waktu, dan hanya gamepad pertama yang diteruskan.
-- Versi 0.3 tidak bisa tersambung dengan versi 0.2. Perbarui semua perangkat.
+- Versi 0.3 dan sesudahnya tidak bisa tersambung dengan versi 0.2. Perbarui semua perangkat.
 
 ## Keamanan
 

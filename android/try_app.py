@@ -99,11 +99,15 @@ def try_app(published, new):
     if b"mInputShown=true" in adb("shell", "dumpsys", "input_method"):
         adb("shell", "input", "keyevent", "BACK")
     snap("1-sign-in")
-    press("Sign In")
+    press("Sign in")
 
     listed = lambda: {"Online", "On this network"} & {view[0] for view in views()}
     until("the PC is on the list", lambda: listed() or press("Reload"), 120)
     snap("2-computers")
+    press("Settings")
+    until("the settings", lambda: "Constant FPS (fast games)" in {view[0] for view in views()})
+    snap("2-settings")
+    press("Computers")
     press("Connect")
     said("H264 is on the screen")
     until("it looks right", lambda: shows(RED, GREEN, BLUE, WHITE), 20)
@@ -115,6 +119,8 @@ def try_app(published, new):
     adb("shell", "input", "text", r"it\'s")
     said("the text is here")
     adb("shell", "input", "keyevent", "BACK")
+    press("Quick keys")
+    until("the quick keys", lambda: "Alt + Tab" in {view[0] for view in views()})
     snap("5-menu")
     press("Disconnect")
     until("the list again", lambda: "Computers" in {view[0] for view in views()})

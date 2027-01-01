@@ -3,11 +3,15 @@ package com.rustsec.client
 import android.content.Context
 import android.graphics.Color
 import android.graphics.SurfaceTexture
-import android.graphics.drawable.GradientDrawable
+import android.graphics.Typeface
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.Bundle
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.TextUtils
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -17,7 +21,6 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -31,7 +34,7 @@ import kotlin.math.roundToInt
 
 /**
  * Fullscreen 120Hz Streaming Activity combining:
- * - Parsec-style floating top-left Rustsec Logo button + clean collapsible dark overlay menu + Hide Button
+ * - The logo at the top left with the menu behind it, as on the PC
  * - Chrome Remote Desktop center-locked minimalist cursor (Cursor / Touch / Game 120Hz modes)
  * - EasySMX M15 physical gamepad XInput + Rumble support
  */
@@ -43,9 +46,9 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     private lateinit var menuScrim: FrameLayout
     private lateinit var statsStrip: TextView
     private lateinit var quickKeysPanel: LinearLayout
-    private lateinit var modeMenuText: TextView
-    private lateinit var audioMenuText: TextView
-    private lateinit var statsToggleText: TextView
+    private lateinit var controlState: TextView
+    private lateinit var soundState: TextView
+    private lateinit var statsState: TextView
     private lateinit var hiddenToastBanner: TextView
     private lateinit var statusBanner: TextView
 
@@ -131,24 +134,30 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         root.addView(streamView)
         root.addView(cursorOverlay)
 
-        // 2. Parsec-Style Top Telemetry Bar (hidden by default; shows when menu is open or pinned!)
-        statsStrip = TextView(this).apply {
-            text = "Connecting..."
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#E2E8F0"))
-            gravity = Gravity.CENTER
-            setPadding(dp(14), dp(6), dp(14), dp(6))
-            setBackgroundColor(Color.argb(205, 16, 18, 24))
+        // 2. The line with the numbers (shows while the menu is open, or always if the user wants it)
+        statsStrip = label("Connecting...", 12f).apply {
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(16), dp(5), dp(16), dp(6))
+            val round = dp(8).toFloat()
+            background = box(DARK, DARK, 0).apply {
+                cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, round, round, round, round)
+                alpha = 235
+            }
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP
-            )
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                // Never on the button
+                marginStart = dp(56)
+                marginEnd = dp(56)
+            }
         }
         root.addView(statsStrip)
 
-        // 3. Parsec-Style Translucent Overlay Menu Scrim (tap outside menu to dismiss cleanly!)
+        // 3. Darkens the picture while the menu is open; a tap outside closes it
         menuScrim = FrameLayout(this).apply {
             setBackgroundColor(Color.argb(115, 0, 0, 0))
             visibility = View.GONE
@@ -166,35 +175,29 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.START
             ).apply {
-                topMargin = dp(56)
+                topMargin = dp(52)
                 leftMargin = dp(12)
-                bottomMargin = dp(16)
+                bottomMargin = dp(8)
             }
         }
 
-        // Left Parsec-style vertical menu list
         val menuScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
-            background = GradientDrawable().apply {
-                setColor(Color.argb(238, 22, 25, 34))
-                cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), Color.argb(90, 71, 85, 105))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(228), LinearLayout.LayoutParams.WRAP_CONTENT)
+            background = box(DARK, EDGE, 8)
+            layoutParams = LinearLayout.LayoutParams(dp(240), LinearLayout.LayoutParams.WRAP_CONTENT)
         }
         val menuList = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(6), 0, dp(6))
         }
 
-        menuList.addView(menuRow("Hide Button", "3-finger tap to restore") {
+        menuRow(menuList, R.drawable.ic_hide, "Hide button", "3-finger tap") {
             buttonHidden = true
             logoBtn.visibility = View.GONE
             setMenuOpen(false)
             showHiddenHintBanner()
-        })
-
-        val (modeRow, modeLabel) = menuRowWithRef("Control: Cursor", "Tap to switch") {
+        }
+        controlState = menuRow(menuList, R.drawable.ic_control, "Control") {
             streamView.controlMode = when (streamView.controlMode) {
                 TouchControlMode.TRACKPAD -> TouchControlMode.TOUCH_DIRECT
                 TouchControlMode.TOUCH_DIRECT -> TouchControlMode.GAME_LOCKED
@@ -202,123 +205,86 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             }
             updateMenuLabels()
         }
-        modeMenuText = modeLabel
-        menuList.addView(modeRow)
-
-        menuList.addView(menuRow("Reset Zoom (1.0x)") {
+        menuRow(menuList, R.drawable.ic_zoom, "Reset zoom") {
             streamView.resetZoom()
             setMenuOpen(false)
-        })
-
-        menuList.addView(menuRow("Show Keyboard") {
+        }
+        menuRow(menuList, R.drawable.ic_keyboard, "Show keyboard") {
             setMenuOpen(false)
             toggleSoftKeyboard()
-        })
-
-        val (audioRow, audioLabel) = menuRowWithRef("Sound ON") {
+        }
+        soundState = menuRow(menuList, R.drawable.ic_sound, "Sound") {
             soundOn = !soundOn
             audioPlayer?.enabled = soundOn
             updateMenuLabels()
         }
-        audioMenuText = audioLabel
-        menuList.addView(audioRow)
-
-        val (statsRow, statsLabel) = menuRowWithRef("Pin Stats Bar: OFF") {
+        statsState = menuRow(menuList, R.drawable.ic_stats, "Stats") {
             pinStatsBar = !pinStatsBar
             updateMenuLabels()
             refreshStatsVisibility()
         }
-        statsToggleText = statsLabel
-        menuList.addView(statsRow)
-
-        menuList.addView(menuRow("Quick Keys", "▸") {
+        menuRow(menuList, R.drawable.ic_keys, "Quick keys", "\u25B8") {
             quickKeysOpen = !quickKeysOpen
             quickKeysPanel.visibility = if (quickKeysOpen) View.VISIBLE else View.GONE
-        })
-
-        // Subtle divider before Disconnect (just like Parsec!)
+        }
         menuList.addView(View(this).apply {
-            setBackgroundColor(Color.argb(70, 148, 163, 184))
+            setBackgroundColor(EDGE)
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                topMargin = dp(4)
-                bottomMargin = dp(4)
+                setMargins(dp(14), dp(4), dp(14), dp(4))
             }
         })
-
-        menuList.addView(menuRow("Disconnect", "", textColor = "#F87171") {
+        menuRow(menuList, R.drawable.ic_leave, "Disconnect", colour = RED) {
             finish()
-        })
+        }
 
         menuScroll.addView(menuList)
         menuHolder.addView(menuScroll)
 
-        // Sub-menu panel on the right for Quick Keys (Parsec expanding sub-menu style!)
+        // What opens beside the menu
         quickKeysPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             setPadding(0, dp(6), 0, dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.argb(238, 22, 25, 34))
-                cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), Color.argb(90, 71, 85, 105))
-            }
-            layoutParams = LinearLayout.LayoutParams(dp(158), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            background = box(DARK, EDGE, 8)
+            layoutParams = LinearLayout.LayoutParams(dp(210), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 leftMargin = dp(6)
             }
-            addView(menuRow("Esc") { tapVk(0x1B); setMenuOpen(false) })
-            addView(menuRow("Windows Key") { tapVk(0x5B, extended = true); setMenuOpen(false) })
-            addView(menuRow("Tab") { tapVk(0x09); setMenuOpen(false) })
-            addView(menuRow("Alt + Tab") { tapCombo(0x12, 0x09); setMenuOpen(false) })
-            addView(menuRow("Ctrl + C") { tapCombo(0x11, 0x43); setMenuOpen(false) })
-            addView(menuRow("Ctrl + V") { tapCombo(0x11, 0x56); setMenuOpen(false) })
-            addView(menuRow("Task Manager", "Ctrl+Shift+Esc") {
-                tapTriple(0x11, 0x10, 0x1B)
-                setMenuOpen(false)
-            })
+        }
+        menuRow(quickKeysPanel, null, "Esc") { tapVk(0x1B); setMenuOpen(false) }
+        menuRow(quickKeysPanel, null, "Windows key") { tapVk(0x5B, extended = true); setMenuOpen(false) }
+        menuRow(quickKeysPanel, null, "Tab") { tapVk(0x09); setMenuOpen(false) }
+        menuRow(quickKeysPanel, null, "Alt + Tab") { tapCombo(0x12, 0x09); setMenuOpen(false) }
+        menuRow(quickKeysPanel, null, "Ctrl + C") { tapCombo(0x11, 0x43); setMenuOpen(false) }
+        menuRow(quickKeysPanel, null, "Ctrl + V") { tapCombo(0x11, 0x56); setMenuOpen(false) }
+        menuRow(quickKeysPanel, null, "Task manager", "Ctrl+Shift+Esc") {
+            tapTriple(0x11, 0x10, 0x1B)
+            setMenuOpen(false)
         }
         menuHolder.addView(quickKeysPanel)
         menuScrim.addView(menuHolder)
         root.addView(menuScrim)
 
-        // 4. Parsec-Style Floating Top-Left Rustsec Logo Button (unobtrusive, hideable!)
+        // 4. The logo at the top left opens the menu. It can be hidden.
         logoBtn = FrameLayout(this).apply {
             alpha = 0.78f
-            background = GradientDrawable().apply {
-                setColor(Color.argb(215, 20, 24, 34))
-                cornerRadius = dp(8).toFloat()
-                setStroke(dp(1), Color.argb(120, 96, 165, 250))
-            }
+            contentDescription = "Menu"
+            background = box(DARK, DARK, 8)
             layoutParams = FrameLayout.LayoutParams(dp(36), dp(36), Gravity.TOP or Gravity.START).apply {
                 topMargin = dp(10)
                 leftMargin = dp(12)
             }
-            val icon = ImageView(this@StreamActivity).apply {
-                setImageResource(R.mipmap.ic_launcher)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                setPadding(dp(5), dp(5), dp(5), dp(5))
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-            }
-            addView(icon)
+            addView(picture(R.drawable.logo, 22), FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
             setOnClickListener {
                 setMenuOpen(!menuOpen)
             }
         }
         root.addView(logoBtn)
 
-        // 5. Brief Parsec-style blue info toast when hiding the top-left button
-        hiddenToastBanner = TextView(this).apply {
-            text = "Button hidden for this session.\nTap with 3 fingers or press Back to open the menu."
-            textSize = 12f
-            setTextColor(Color.WHITE)
+        // 5. Tells for a moment how the hidden button comes back
+        hiddenToastBanner = label("Button hidden for this session.\nTap with 3 fingers or press Back to open the menu.", 13f).apply {
             setPadding(dp(16), dp(10), dp(16), dp(10))
             visibility = View.GONE
-            background = GradientDrawable().apply {
-                setColor(Color.argb(235, 29, 78, 216))
-                cornerRadius = dp(8).toFloat()
-            }
+            background = box(DARK, EDGE, 8)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -330,15 +296,10 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         root.addView(hiddenToastBanner)
 
         // What the user should know while there is no picture, or a frozen one
-        statusBanner = TextView(this).apply {
-            textSize = 14f
-            setTextColor(Color.WHITE)
+        statusBanner = label("", 14f).apply {
             gravity = Gravity.CENTER
             setPadding(dp(18), dp(12), dp(18), dp(12))
-            background = GradientDrawable().apply {
-                setColor(Color.argb(225, 16, 18, 24))
-                cornerRadius = dp(8).toFloat()
-            }
+            background = box(DARK, EDGE, 8)
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -562,13 +523,15 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     }
 
     private fun updateMenuLabels() {
-        modeMenuText.text = when (streamView.controlMode) {
-            TouchControlMode.TRACKPAD -> "Control: Cursor"
-            TouchControlMode.TOUCH_DIRECT -> "Control: Touch"
-            TouchControlMode.GAME_LOCKED -> "Control: Game 120Hz"
+        controlState.text = when (streamView.controlMode) {
+            TouchControlMode.TRACKPAD -> "CURSOR"
+            TouchControlMode.TOUCH_DIRECT -> "TOUCH"
+            TouchControlMode.GAME_LOCKED -> "GAME"
         }
-        audioMenuText.text = if (soundOn) "Sound ON" else "Sound OFF"
-        statsToggleText.text = if (pinStatsBar) "Pin Stats Bar: ON" else "Pin Stats Bar: OFF"
+        for ((state, on) in listOf(soundState to soundOn, statsState to pinStatsBar)) {
+            state.text = if (on) "ON" else "OFF"
+            state.setTextColor(if (on) ORANGE else GREY)
+        }
         refreshStatsText()
     }
 
@@ -578,46 +541,44 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             TouchControlMode.TOUCH_DIRECT -> "Touch ${"%.1f".format(currentZoom)}x"
             TouchControlMode.GAME_LOCKED -> "Game 120Hz"
         }
-        statsStrip.text = "$statsLine | $modeTag"
+        // The numbers stand out.
+        val line = SpannableStringBuilder()
+        for (part in "$statsLine | $modeTag".split(" | ")) {
+            if (line.isNotEmpty()) line.append("     ")
+            val number = Regex("(^| )\\d").find(part)?.range?.last ?: part.length
+            line.append(part, 0, number)
+            if (number < part.length) {
+                line.append(part.substring(number), StyleSpan(Typeface.BOLD), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        statsStrip.text = line
     }
 
+    /** Adds a line to a menu. Returns the place behind its name, which tells what it is set to. */
     private fun menuRow(
-        label: String,
+        menu: LinearLayout,
+        icon: Int?,
+        name: String,
         hint: String = "",
-        textColor: String = "#F1F5F9",
+        colour: Int = WHITE,
         onClick: () -> Unit
-    ): LinearLayout = menuRowWithRef(label, hint, textColor, onClick).first
-
-    private fun menuRowWithRef(
-        label: String,
-        hint: String = "",
-        textColor: String = "#F1F5F9",
-        onClick: () -> Unit
-    ): Pair<LinearLayout, TextView> {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { onClick() }
-        }
-        val tv = TextView(this).apply {
-            text = label
-            textSize = 13.5f
-            setTextColor(Color.parseColor(textColor))
+    ): TextView {
+        val state = label("", 12f, ORANGE).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(8), 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        row.addView(tv)
-        if (hint.isNotEmpty()) {
-            row.addView(TextView(this).apply {
-                text = hint
-                textSize = 10.5f
-                setTextColor(Color.parseColor("#94A3B8"))
-                setPadding(dp(8), 0, 0, 0)
-            })
-        }
-        return row to tv
+        menu.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            background = touchable(null)
+            if (icon != null) addView(picture(icon, 18, colour = colour))
+            addView(label(name, 14f, colour).apply { if (icon != null) setPadding(dp(12), 0, 0, 0) })
+            addView(state)
+            addView(label(hint, 11f, GREY))
+            setOnClickListener { onClick() }
+        })
+        return state
     }
 
     private fun toggleSoftKeyboard() {
@@ -686,6 +647,4 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         KeyEvent.KEYCODE_GRAVE -> 0xC0 to false
         else -> null
     }
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }

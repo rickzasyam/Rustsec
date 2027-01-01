@@ -4,7 +4,7 @@ use anyhow::Result;
 use rustsec_capture::dxgi::Screen;
 use rustsec_capture::gpu_convert::Converter;
 use rustsec_capture::hw_encoder::HwVideoEncoder;
-use rustsec_capture::scene::Sender;
+use rustsec_capture::scene::{Grid, Sender};
 use rustsec_capture::tiles::{Packer, Tiles};
 use rustsec_net::link::Lane;
 use rustsec_net::pace::{Cargo, Pace};
@@ -41,6 +41,35 @@ pub struct Control {
     pub pace: Mutex<Pace>,
     /// `None` once the viewer is gone.
     pub wish: Mutex<Option<Wish>>,
+}
+
+/// Picks pictures for a viewer that shows fewer of them than the screen makes.
+struct Beat {
+    length: Duration,
+    next: Instant,
+}
+
+impl Beat {
+    fn new(hz: u16, now: Instant) -> Self {
+        // One more: Windows calls 59.94 Hz 59, and no two clocks are the same.
+        Self { length: Duration::from_secs_f64(1.0 / (f64::from(hz) + 1.0)), next: now }
+    }
+
+    /// How long the newest picture has to wait for its turn. A little too soon is fine: a screen
+    /// that is exactly twice as fast would sometimes miss its turn by a hair, and that stutters.
+    fn wait(&self, now: Instant) -> Duration {
+        (self.next - self.length / 5).saturating_duration_since(now)
+    }
+
+    fn sent(&mut self, now: Instant) {
+        self.next = self.next.max(now - self.length / 10) + self.length;
+    }
+}
+
+/// Enough for good pictures: a twentieth of a bit per pixel. Above that, half the pictures at twice
+/// the size each look no better (measured at 6 Mbps in 1080p: games 2 dB better, moving text 4 dB worse).
+fn least_kbps(wish: &Wish, grid: Grid) -> u32 {
+    if wish.settings.smooth_first { 0 } else { grid.width * grid.height / 1000 * u32::from(wish.hz) / 20 }
 }
 
 type Send = Box<dyn FnMut(Lane, &[&[u8]]) -> Result<()> + std::marker::Send>;
@@ -84,21 +113,19 @@ impl Feed {
         let (width, height) = (grid.width & !1, grid.height & !1);
         let tiles = Tiles::new(&gpu, grid)?;
         let mut to_nv12 = Converter::to_nv12(&gpu, (width, height))?;
-        let kbps = control.pace.lock().unwrap().encoder_kbps(begun.settings.smooth_first);
+        let kbps = control.pace.lock().unwrap().encoder_kbps(least_kbps(&begun, grid));
         let hevc = begun.settings.codec == Codec::Hevc;
         let mut encoder = HwVideoEncoder::new(&gpu.device, width, height, begun.hz.into(), kbps, hevc)?;
         let mut packer = Packer::new()?;
         let mut book = Sender::new(grid, self.scene, Instant::now());
-        let beat = Duration::from_secs_f64(1.0 / f64::from(begun.hz.max(1)));
-        // Pictures the viewer can still show; a little more than one, because they never come evenly.
-        let (mut credit, mut counted) = (1.5, Instant::now());
+        let mut beat = Beat::new(begun.hz, Instant::now());
         // The first picture as video, which tells the viewer the size of the screen.
         let mut first = None;
         let mut since = None;
         // Encoding a still picture again makes it sharper, for viewers that cannot show exact tiles.
         // The first pictures add nothing: the encoder still makes up for the size of the last big one.
         let mut polish = 0;
-        let mut wait = beat;
+        let mut wait = beat.length;
         loop {
             let Some(wish) = control.wish.lock().unwrap().clone() else { return Ok(()) };
             if wish.setup() != begun.setup() {
@@ -119,18 +146,17 @@ impl Feed {
             self.scene = book.scene;
 
             let now = Instant::now();
-            credit = (credit + (now - counted).as_secs_f64() / beat.as_secs_f64()).min(1.5);
-            counted = now;
             // When the screen is faster than the viewer, the next picture is fresher than this one held back.
-            let due = credit >= 1.0;
+            let turn = beat.wait(now);
+            let due = turn.is_zero();
             let fresh = if wish.tiles && first.is_some() { book.fresh() } else { vec![] };
             let more = book.needs_video() || (polish > 0 && !wish.tiles && news.picture.is_none());
-            wait = beat;
+            wait = if due { beat.length } else { turn };
             if more && (due || !fresh.is_empty()) {
                 let (fits, kbps, room) = {
                     let mut pace = control.pace.lock().unwrap();
                     pace.set_max_kbps(wish.settings.max_kbps);
-                    let kbps = if wish.settings.lock_bitrate { wish.settings.max_kbps } else { pace.encoder_kbps(wish.settings.smooth_first) };
+                    let kbps = if wish.settings.lock_bitrate { wish.settings.max_kbps } else { pace.encoder_kbps(least_kbps(&wish, grid)) };
                     // Ten milliseconds of the line: more than that is quicker as video.
                     (pace.picture_fits(now), kbps, pace.target_kbps() as usize * 125 / 100)
                 };
@@ -145,7 +171,7 @@ impl Feed {
                 if due && (book.needs_video() || !wish.tiles) {
                     encoder.set_bitrate_kbps(kbps);
                     if let Some(video) = encoder.encode_nv12_texture(to_nv12.result(), self.videos.into())? {
-                        credit -= 1.0;
+                        beat.sent(now);
                         polish = if book.needs_video() { begun.hz } else { polish - 1 };
                         let changed = book.sent_video();
                         let (width, height) = (grid.width as u16, grid.height as u16);
@@ -223,6 +249,57 @@ mod tests {
 
     const MS: Duration = Duration::from_millis(1);
 
+    /// Which pictures of a screen with `from` per second go to a viewer with 60, as steps between them.
+    fn steps(from: f64) -> Vec<usize> {
+        let (start, mut dice) = (Instant::now(), StdRng::seed_from_u64(3));
+        let mut beat = Beat::new(60, start);
+        let mut due = |i: &usize| {
+            let now = start + Duration::from_secs_f64(*i as f64 / from + dice.gen_range(0.0..0.001));
+            let due = beat.wait(now).is_zero();
+            if due {
+                beat.sent(now);
+            }
+            due
+        };
+        let sent: Vec<_> = (0..1200).filter(&mut due).collect();
+        sent.windows(2).map(|w| w[1] - w[0]).skip(2).collect()
+    }
+
+    #[test]
+    fn a_screen_twice_as_fast_gives_every_second_picture() {
+        for exactly in [119.88, 120.0, 120.1] {
+            let steps = steps(exactly);
+            assert!(steps.iter().all(|s| *s == 2), "{exactly} Hz: {steps:?}");
+        }
+        assert!(steps(60.0).iter().all(|s| *s == 1));
+        let uneven = steps(164.8);
+        let rate = 164.8 * uneven.len() as f64 / uneven.iter().sum::<usize>() as f64;
+        assert!((57.0..61.5).contains(&rate), "{rate} pictures per second");
+    }
+
+    #[test]
+    fn a_picture_that_comes_too_soon_waits_only_for_its_turn() {
+        let start = Instant::now();
+        let mut beat = Beat::new(60, start);
+        beat.sent(start);
+        // A film with 60 pictures per second on a screen with 165: some come after 12 ms.
+        let wait = beat.wait(start + 12 * MS);
+        assert!(wait <= 2 * MS, "{wait:?}");
+        assert!(beat.wait(start + 6 * MS) >= 3 * MS);
+    }
+
+    #[test]
+    fn pictures_are_given_up_only_when_they_would_look_bad() {
+        let wish = |smooth_first, hz| {
+            let settings = Settings { codec: Codec::Hevc, max_kbps: 30_000, size: None, smooth_first, lock_bitrate: false, sound: true, clipboard: true };
+            Wish { settings, hz, tiles: true, monitor: 0, round: 0 }
+        };
+        let full_hd = Grid { width: 1920, height: 1080 };
+        assert!((5_000..8_000).contains(&least_kbps(&wish(false, 60), full_hd)), "{}", least_kbps(&wish(false, 60), full_hd));
+        assert!(least_kbps(&wish(false, 60), Grid { width: 2560, height: 1440 }) > 9_000);
+        assert_eq!(least_kbps(&wish(true, 60), full_hd), 0, "all of them, whatever they look like");
+    }
+
     /// PC and viewer without a network between them.
     struct Pair {
         control: Arc<Control>,
@@ -286,7 +363,7 @@ mod tests {
             if lane == Lane::Video { self.got.video = head.id } else { self.got.tiles = head.id }
             self.painter.take(message).unwrap();
             self.got.shown = self.got.video;
-            self.control.pace.lock().unwrap().arrived(self.got, Instant::now());
+            self.control.pace.lock().unwrap().arrived(self.got, None, Instant::now());
             head
         }
 
@@ -294,7 +371,8 @@ mod tests {
         /// each other at random, as they do on a real line.
         fn settle(&mut self) -> Vec<(Lane, Head)> {
             let (mut lanes, mut all, mut last) = ([VecDeque::new(), VecDeque::new()], vec![], Instant::now());
-            while last.elapsed() < 400 * MS {
+            // On a busy test machine it takes a while to start an encoder.
+            while last.elapsed() < if self.painter.canvas.is_some() { 400 * MS } else { 5000 * MS } {
                 if let Ok((lane, message)) = self.line.recv_timeout(5 * MS) {
                     lanes[usize::from(lane == Lane::Tiles)].push_back((lane, message));
                 }

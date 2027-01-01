@@ -331,7 +331,7 @@ mod tests {
                 tokio::select! {
                     event = server.recv() => if let Some(Event::Datagram(d)) = event {
                         if let Some(Quick::Got(got)) = decode(&d) {
-                            pace.arrived(got, Instant::now());
+                            pace.arrived(got, host.way(), Instant::now());
                             host.pace(&pace);
                         }
                     },
@@ -341,7 +341,7 @@ mod tests {
                         let head = |id, load| encode(&Head { id, scene: 0, sent: eyes.start.elapsed().as_micros() as u32, age: 0, load });
                         if pace.picture_fits(now) {
                             id += 1;
-                            let size = pace.encoder_kbps(false) as usize * 125 / 60 * if id == 1 { 10 } else { 1 };
+                            let size = pace.encoder_kbps(u32::MAX) as usize * 125 / 60 * if id == 1 { 10 } else { 1 };
                             pace.sent(Cargo::Video, id, size, now);
                             let head = head(id, Load::Video { codec: Codec::H264, key: false, width: 0, height: 0, changed: vec![] });
                             server.tx.send(Lane::Video, &[&head, &vec![7; size]]).await.unwrap();

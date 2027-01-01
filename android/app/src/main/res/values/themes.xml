@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Rustsec" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="colorPrimary">#60A5FA</item>
-        <item name="colorPrimaryVariant">#2563EB</item>
-        <item name="colorOnPrimary">#0F172A</item>
-        <item name="colorSecondary">#4ADE80</item>
-        <item name="android:windowBackground">#0B1120</item>
-        <item name="android:statusBarColor">#0B1120</item>
-        <item name="android:navigationBarColor">#0B1120</item>
+    <style name="Theme.Rustsec" parent="Theme.MaterialComponents.NoActionBar">
+        <item name="colorPrimary">#FF6B3D</item>
+        <item name="colorPrimaryVariant">#FF6B3D</item>
+        <item name="colorOnPrimary">#26100A</item>
+        <item name="colorSecondary">#FF6B3D</item>
+        <item name="android:windowBackground">#252628</item>
+        <item name="android:statusBarColor">#1B1C1E</item>
+        <item name="android:navigationBarColor">#1B1C1E</item>
     </style>
 
     <style name="Theme.Rustsec.Fullscreen" parent="Theme.Rustsec">

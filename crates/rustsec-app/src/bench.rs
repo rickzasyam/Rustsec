@@ -90,8 +90,8 @@ async fn in_front(window: isize) {
 #[ignore = "looks at the real screen"]
 async fn the_real_screen_from_end_to_end() {
     let pc = || Pc {
-        screen: Box::new(|monitor, _| {
-            let screen = Capturer::new(monitor, |_| false)?;
+        screen: Box::new(|wish| {
+            let screen = Capturer::new(wish.monitor, |_| false)?;
             let place = screen.place;
             Ok((screen, place))
         }),
@@ -161,7 +161,7 @@ async fn a_painted_pc_for_the_phone() {
     let mut host = Host::bind(Account::from_secret(&secret), &[2; 16], 47960, Reach::Internet).await.unwrap();
     host.announce("Test PC").unwrap();
     let pc = || Pc {
-        screen: Box::new(|_, _| {
+        screen: Box::new(|_| {
             let h = setting("TRY_HEIGHT", 1440);
             let w = h * 16 / 9;
             let mut picture = Picture { grid: Grid { width: w, height: h }, pixels: vec![255; (w * h * 4) as usize] };
@@ -211,8 +211,8 @@ async fn the_window_in_use() {
         // Dropping it would switch the screen off.
         let mut _switch = None;
         Pc {
-            screen: Box::new(move |_, size| {
-                let (w, h) = size.unwrap();
+            screen: Box::new(move |wish| {
+                let (w, h) = wish.settings.size.unwrap();
                 let (screen, show) = Painted::new(&Picture::desktop(w.into(), h.into()));
                 _switch = Some(show);
                 Ok((screen, RECT { left: 0, top: 0, right: w.into(), bottom: h.into() }))
@@ -244,7 +244,7 @@ async fn the_window_in_use() {
     until("the click did not arrive", || heard("left up")).await;
     assert_eq!(unsafe { GetForegroundWindow() }, window, "the window is not in use");
 
-    // Pixel by pixel what the PC shows, apart from the strip at the top left.
+    // Pixel by pixel what the PC shows, apart from the strip at the top.
     let want = Picture::desktop(w as u32, h as u32);
     let photo = || {
         let mut screen = Capturer::new(0, |_| false).unwrap();
@@ -253,7 +253,7 @@ async fn the_window_in_use() {
     };
     let wrong = || {
         let pixels = photo();
-        let strip = |i: usize| i % (w as usize) < 1000 && i / (w as usize) < 80;
+        let strip = |i: usize| i / (w as usize) < 80;
         pixels.chunks(4).zip(want.pixels.chunks(4)).enumerate().filter(|(i, (a, b))| a[..3] != b[..3] && !strip(*i)).count()
     };
     let start = Instant::now();
@@ -356,7 +356,9 @@ impl Screen for Ticking {
             self.gpu.context.UpdateSubresource(now, 0, Some(&area), pixels.as_ptr().cast(), row, 0);
         };
         unsafe { self.gpu.context.CopyResource(now, before) };
-        let from = (shown * 7 % 700 * self.grid.width + shown * 11 % 1200) as usize * 4;
+        // Back and forth: a jump would be another scene, which the encoder needs much more data for.
+        let sway = |speed: u32, room: u32| room - (shown * speed % (2 * room)).abs_diff(room);
+        let from = (sway(7, self.grid.height - 720) * self.grid.width + sway(11, self.grid.width - 1280)) as usize * 4;
         paint((200, 300, 1280, 720), &self.motif.pixels[from..], self.grid.width * 4);
         for tile in Self::number(self.grid) {
             let colour = if shown & 1 == 1 { 255 } else { 0 };
@@ -384,8 +386,8 @@ async fn the_way_to_the_eyes() {
     let pc = move || {
         let shown = shown.clone();
         Pc {
-            screen: Box::new(move |_, size| {
-                let (width, height) = size.map(|(w, h)| (w.into(), h.into())).unwrap();
+            screen: Box::new(move |wish| {
+                let (width, height) = wish.settings.size.map(|(w, h)| (w.into(), h.into())).unwrap();
                 let motif = Arc::new(Picture::desktop(width, height));
                 let gpu = Gpu::new()?;
                 let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;

@@ -77,6 +77,8 @@ pub enum Reach {
 #[derive(Debug, Clone)]
 struct Live {
     speed: Arc<AtomicU64>,
+    /// See [`Host::way`], in microseconds.
+    way: Arc<AtomicU64>,
     rtt: f64,
 }
 
@@ -87,8 +89,12 @@ impl ControllerFactory for Live {
 }
 
 impl Controller for Live {
-    fn on_ack(&mut self, _: Instant, _: Instant, _: u64, _: u64, _: bool, rtt: &RttEstimator) {
+    fn on_ack(&mut self, now: Instant, sent: Instant, bytes: u64, _: u64, _: bool, rtt: &RttEstimator) {
         self.rtt = rtt.get().as_secs_f64();
+        // Small ones may only test another way, or are answered late.
+        if bytes > 1000 {
+            self.way.fetch_min((now - sent).as_micros() as u64, Relaxed);
+        }
     }
     fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: bool, _: u64, _: u64) {}
     fn on_mtu_update(&mut self, _: u16) {}
@@ -158,6 +164,7 @@ pub struct Host {
     account: Account,
     device: DeviceId,
     speed: Arc<AtomicU64>,
+    way: Arc<AtomicU64>,
     links: mpsc::Receiver<Link>,
     tasks: JoinSet<()>,
 }
@@ -165,7 +172,8 @@ pub struct Host {
 impl Host {
     pub async fn bind(account: Account, device: &DeviceId, port: u16, reach: Reach) -> Result<Self> {
         let speed = Arc::new(AtomicU64::new(10_000_000 / 8 * 5));
-        let control = Arc::new(Live { speed: speed.clone(), rtt: 0.1 });
+        let way = Arc::new(AtomicU64::new(u64::MAX));
+        let control = Arc::new(Live { speed: speed.clone(), way: way.clone(), rtt: 0.1 });
         let key = SecretKey::from_bytes(&account.host_key(device));
         let endpoint = endpoint(reach, key, port, control).await?;
         let (tx, links) = mpsc::channel(4);
@@ -191,7 +199,7 @@ impl Host {
                 });
             }
         });
-        Ok(Self { endpoint, account, device: *device, speed, links, tasks })
+        Ok(Self { endpoint, account, device: *device, speed, way, links, tasks })
     }
 
     /// Makes the PC easy to find: calls out on the home network and keeps it on the user's list.
@@ -224,6 +232,13 @@ impl Host {
     pub fn pace(&self, pace: &Pace) {
         let times = if pace.limited() { 2.5 } else { 5.0 };
         self.speed.store((pace.target_kbps() as f64 * 125.0 * times) as u64, Relaxed);
+    }
+
+    /// The shortest round trip of a packet since the last call. Whole pictures take longer, because
+    /// the line needs time for each of their packets.
+    pub fn way(&self) -> Option<Duration> {
+        let way = self.way.swap(u64::MAX, Relaxed);
+        (way < u64::MAX).then(|| Duration::from_micros(way))
     }
 
     pub fn port(&self) -> u16 {

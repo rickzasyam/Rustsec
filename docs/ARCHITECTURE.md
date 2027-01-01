@@ -9,14 +9,14 @@ Anda menekan satu tombol di laptop dan menunggu hurufnya muncul. Di antaranya ad
 | Loket | Cara Rustsec memendekkannya |
 |---|---|
 | Tombol berjalan ke PC rumah | Langsung dikirim, dan selalu didahulukan dari yang lain |
-| PC menggambar hasilnya | Saat ukuran layar diganti, dipilih kecepatan monitor yang tertinggi |
+| PC menggambar hasilnya | Saat ukuran layar diganti, dipilih kecepatan monitor yang tertinggi dan seirama dengan layar laptop |
 | Mengambil gambar layar dan mencari yang berubah | Gambarnya tidak pernah keluar dari kartu grafis |
 | Memadatkannya menjadi video | Setelan tercepat, dan kartu grafis dijaga tetap bangun |
 | Gambar berjalan ke laptop | Tidak boleh ada antrean di jalan |
 | Membuka videonya | Dikerjakan kartu grafis laptop |
-| Menampilkannya | Gambar terbaru menggantikan gambar yang masih menunggu |
+| Menampilkannya | Setiap gambar mendapat gilirannya sendiri di layar, dan tidak pernah lebih dari satu yang menunggu |
 
-Dari gambar muncul di layar PC, semua loket di dalam kedua komputer bersama-sama butuh 4 ms. Sampai benar-benar menjadi cahaya di monitor, 8,7 ms. Sisanya adalah perjalanan di internet: kalau Network 20 ms, yang terasa kira-kira 30 ms, ditambah waktu PC menggambar.
+Dari gambar muncul di layar PC, semua loket di dalam kedua komputer bersama-sama butuh 4 ms. Sampai benar-benar menjadi cahaya di monitor, 8,4 ms. Sisanya adalah perjalanan di internet: kalau Network 20 ms, yang terasa kira-kira 30 ms, ditambah waktu PC menggambar.
 
 Itulah inti program seperti ini. Perjalanannya sendiri tidak bisa dipercepat, jadi semua usaha dipakai supaya tidak ada tambahan apa pun.
 
@@ -70,9 +70,10 @@ Setiap router punya gudang. Kalau PC mengirim lebih cepat daripada kemampuan int
 Rustsec mencegahnya begini:
 
 1. Laptop mengirim tanda terima untuk setiap gambar, jadi PC tahu berapa lama perjalanannya. Perjalanan tersingkat dalam sepuluh detik terakhir dianggap sebagai jalan yang kosong.
-2. Kalau gambar-gambar terus terlambat lebih dari 15 ms dari itu, gudangnya mulai terisi. Kecepatan langsung diturunkan sedikit di bawah yang benar-benar sampai, lalu dinaikkan lagi pelan-pelan.
-3. Kalau gambar sebelumnya belum sampai pada waktunya, gambar berikutnya dilewati. Yang sesudahnya lebih segar. Jadi internet yang lambat mengurangi jumlah gambar, bukan menambah jeda, dan bukan mengaburkan gambar.
-4. Satu paket yang hilang bukan alasan untuk melambat. Cara biasa di internet dibuat untuk mengunduh file, dan ia mengerem setiap kali ada yang hilang. Di Wi-Fi yang kehilangan 3 % paket, itu berarti jeda setengah detik.
+2. Kalau gambar-gambar terus terlambat lebih dari 15 ms dari itu, ada dua kemungkinan: gudangnya mulai terisi, atau jalannya sendiri menjadi lebih panjang, seperti yang sering terjadi di Wi-Fi. PC berhenti mengirim sebentar, sampai gudang itu pasti kosong, lalu melihat gambar berikutnya. Kalau yang itu cepat lagi, memang gudangnya: kecepatan diturunkan sedikit di bawah yang benar-benar sampai, lalu dinaikkan lagi pelan-pelan. Kalau sama lambatnya, jalannya yang lebih panjang, dan kecepatan tidak diubah.
+3. Kalau gambar sebelumnya belum sampai pada waktunya, gambar berikutnya dilewati. Yang sesudahnya lebih segar. Jadi jalur yang penuh tidak pernah menambah jeda.
+4. Kalau jalurnya lambat, gambar yang bergerak dibuat lebih kecil dulu, sampai batas yang masih enak dilihat (untuk 1080p60 sekitar 6 Mbps). Baru di bawah batas itu jumlah gambarnya yang dikurangi, kecuali **Constant FPS** menyala.
+5. Satu paket yang hilang bukan alasan untuk melambat. Cara biasa di internet dibuat untuk mengunduh file, dan ia mengerem setiap kali ada yang hilang. Di Wi-Fi yang kehilangan 3 % paket, itu berarti jeda setengah detik.
 
 Kode: `pace.rs`. Untuk mencobanya sendiri, `line_in_a_box.rs` membuat jalur internet tiruan di dalam tes. Ubah angka di `pictures_stay_fresh_on_good_and_bad_lines` (`visit.rs`), lalu lihat apa yang terjadi:
 
@@ -100,6 +101,8 @@ Kartu grafis NVIDIA tertidur di sela pekerjaan kecil, dan setiap kali bangun ia 
 
 Pengode videonya memakai setelan tercepat. Setelan yang lebih teliti menambah 1 sampai 3 ms per gambar, sedangkan bedanya paling banyak 0,2 dB, dan itu tidak terlihat. Kalau pengodenya tidak menjawab selama 3 detik, misalnya karena driver dimulai ulang, ia dilepas dan dibuka lagi.
 
+Kalau seluruh layar tiba-tiba berganti, satu gambar bisa 7 sampai 20 kali lebih besar daripada biasanya, dan semua gambar di belakangnya ikut menunggu. Karena itu pengode hanya boleh menabung 1/30 detik. Waktu masih 1/6 detik, gambar seperti itu butuh setengah detik di jalur yang turun ke 8 Mbps; sekarang 0,15 detik.
+
 Kode: `gpu.rs`, `hw_encoder.rs`.
 
 ## 8. Yang terjadi di laptop
@@ -107,9 +110,17 @@ Kode: `gpu.rs`, `hw_encoder.rs`.
 - Pointer mouse digambar oleh laptop sendiri, jadi mengikuti tangan tanpa jeda sama sekali. PC hanya mengirim bentuknya.
 - Kalau game di PC menyembunyikan dan menahan pointer, laptop berganti mengirim gerakan, bukan posisi.
 - Tombol dikirim sesuai urutan ditekan. Kalau sambungan mati, PC melepas semua tombol, supaya tidak ada yang tersangkut.
-- Jendela layar penuh ditampilkan langsung oleh monitor, tanpa lewat penyusun gambar Windows. Ada tiga kanvas: satu tampil, satu menunggu, satu dilukis. Gambar yang lebih baru menggantikan yang masih menunggu.
+- Jendela layar penuh ditampilkan langsung oleh monitor, tanpa lewat penyusun gambar Windows. Ada tiga kanvas: satu tampil, satu menunggu, satu dilukis.
 
-Kode: `viewer.rs`, `client.rs`, `input.rs`.
+Kode: `viewer.rs`, `client.rs`, `input.rs`, `menu.rs`.
+
+### Irama: kenapa 60 gambar per detik bisa tetap patah-patah
+
+Layar 60 Hz menyala 60 kali per detik. Gerakan baru mulus kalau setiap nyala mendapat tepat satu gambar baru. Kalau dua gambar tiba di antara dua nyala, yang satu tidak pernah terlihat, dan nyala berikutnya tidak punya gambar baru. Penghitungnya tetap menulis 60, tetapi mata melihatnya tersendat. Tiga hal menjaga iramanya:
+
+- **Monitor PC dibuat seirama.** Untuk laptop 60 Hz, PC memakai 120 Hz dan bukan 165 Hz: yang dikirim tepat setiap gambar kedua. Dari 165 Hz kadang yang kedua, kadang yang ketiga.
+- **PC mengirim menurut ketukan.** Gambar yang datang terlalu cepat menunggu beberapa milidetik sampai gilirannya, dan tidak dibuang.
+- **Laptop menampilkan menurut giliran.** Gambar baru dilukis setelah yang sebelumnya tampil. Kalau semuanya ternyata menunggu terlalu lama, satu nyala dilewati supaya jedanya kembali pendek.
 
 ## 9. Angka hasil ukur
 
@@ -118,8 +129,8 @@ Diukur di PC rumah: RTX 3070, i5-14400F, monitor 2560x1440 165 Hz, dengan kedua 
 | Yang diukur | Hasil |
 |---|---|
 | Dari layar PC sampai diserahkan ke monitor, 60 gambar per detik | 4 ms |
-| Dari layar PC sampai menjadi cahaya, 60 gambar per detik | 8,7 ms; 95 dari 100 gambar di bawah 10,8 ms |
-| Yang sama, 160 gambar per detik | 13 sampai 16 ms; 95 dari 100 di bawah 21 ms |
+| Dari layar PC sampai menjadi cahaya, 60 gambar per detik | 8,4 ms; 95 dari 100 gambar di bawah 11,2 ms |
+| Yang sama, 160 gambar per detik | 8,9 ms; 95 dari 100 di bawah 11,8 ms |
 | Game ringan | 165 fps, jeda 6 ms, sekitar 31 Mbps |
 | Prosesor dan kartu grafis sama-sama penuh | 113 sampai 118 fps, jeda 8 sampai 9 ms |
 | Memadatkan satu gambar 2560x1440 | 2,3 ms |
@@ -130,12 +141,21 @@ Perjalanan gambar lewat jalur internet tiruan, sudah termasuk jarak jalurnya sen
 
 | Jalur | Jarak sekali jalan | Separuh gambar tiba dalam | 95 dari 100 tiba dalam |
 |---|---|---|---|
-| 100 Mbps | 5 ms | 12 ms | 18 ms |
-| 30 Mbps | 15 ms | 21 ms | 31 ms |
-| 30 Mbps, 3 % paket hilang | 15 ms | 36 ms | 61 sampai 77 ms |
-| 6 Mbps, router dengan gudang besar, 1 % hilang | 15 ms | 39 sampai 58 ms | 71 sampai 104 ms |
+| 100 Mbps | 5 ms | 12 ms | 12 ms |
+| 30 Mbps | 15 ms | 21 ms | 21 ms |
+| 30 Mbps, 3 % paket hilang | 15 ms | 37 ms | 57 sampai 63 ms |
+| 6 Mbps, router dengan gudang besar, 1 % hilang | 15 ms | 40 sampai 44 ms | 79 sampai 81 ms |
 
-Cara mengulanginya ada di README, bagian "Untuk pengembang". Hasilnya jauh lebih buruk kalau memori kartu grafis dipenuhi program lain, misalnya beberapa render sekaligus. Kartu grafisnya lalu berhenti menjawab semua program, termasuk Rustsec.
+Kelancaran di layar 1920x1080 60 Hz, lewat jalur tiruan yang goyah seperti Wi-Fi: jedanya berubah-ubah sampai 8 ms, dan sesekali macet 40 ms. Selama 6 detik dikirim 60 gambar per detik:
+
+| Jalur | Gambar baru per detik, versi 0.3.0 | Versi 0.3.1 | Gambar yang tertahan lebih dari satu nyala |
+|---|---|---|---|
+| 60 Mbps | 58,5 | 59,7 | dari 8 menjadi 2 |
+| 25 Mbps | 44,0 | 59,5 | dari 50 menjadi 5 |
+| 15 Mbps | 32,7 | 59,3 | dari 67 menjadi 6 |
+| 8 Mbps | 30,7 | 55,2 | dari 70 menjadi 21 |
+
+Tabel kelancaran memakai alat ukur sementara yang tidak disimpan di kode. Cara mengulangi yang lain ada di README, bagian "Untuk pengembang". Hasilnya jauh lebih buruk kalau memori kartu grafis dipenuhi program lain, misalnya beberapa render sekaligus. Kartu grafisnya lalu berhenti menjawab semua program, termasuk Rustsec.
 
 ## 10. Keamanan
 

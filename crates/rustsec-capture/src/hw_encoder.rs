@@ -140,9 +140,12 @@ unsafe fn apply_initial_rate_control(
     };
     let clamped = kbps.clamp(1_000, 200_000);
     let mean_bps = clamped.saturating_mul(1_000);
-    // Tight 1.15x peak cap + 160ms VBV buffer set ONCE at encoder init -> zero 250KB drag spikes!
     let max_bps = mean_bps.saturating_add(mean_bps / 7);
-    let vbv_bytes = (mean_bps / 8 / 6).clamp(96_000, 4_000_000);
+    // How much bigger than the others the picture after a sudden change may get: the next ones wait
+    // for it. This can only be set once, so it also counts after the line got slower. With 1/6 s,
+    // such a picture took half a second from 30 to 8 Mbps, now 150 ms. Movement looks the same
+    // (0.2 dB less); with 1/60 s, scrolling took a quarter more than the line has.
+    let vbv_bytes = (mean_bps / 8 / 30).clamp(96_000, 4_000_000);
     let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &VARIANT::from(0u32));
     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(mean_bps));
     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
@@ -705,6 +708,36 @@ mod tests {
             let Some((name, encoded)) = encode(hevc, 400, 250) else { return };
             let keys: Vec<_> = (1..).zip(&encoded).filter(|(_, e)| e.as_ref().is_some_and(|e| e.is_keyframe)).map(|(i, _)| i).collect();
             assert_eq!(keys, [1, 250], "{name}");
+        }
+    }
+
+    #[test]
+    fn another_scene_does_not_block_a_slow_line() {
+        // The line got slower since the start, and then everything on the screen changes at once.
+        // The pictures after that wait until this one is through.
+        let Ok(gpu) = Gpu::new() else { return };
+        let (w, h) = (1920u32, 1080u32);
+        let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        // Small things of many colours, on other places in every scene.
+        let scene = |n: u32| {
+            let pixels: Vec<_> = (0..w * h).flat_map(|i| {
+                let spot = (i % w / 6 + n * 7919).wrapping_mul(2654435761) ^ (i / w / 6 + n * 104729).wrapping_mul(1597334677);
+                [(spot >> 8) as u8, (spot >> 16) as u8, (spot >> 24) as u8, 255]
+            }).collect();
+            gpu.texture((w, h), DXGI_FORMAT_B8G8R8A8_UNORM, bind, Some(&pixels)).unwrap()
+        };
+        let scenes = [0, 1, 2].map(scene);
+        for hevc in [false, true] {
+            let mut to_nv12 = Converter::to_nv12(&gpu, (w, h)).unwrap();
+            let mut encoder = HwVideoEncoder::new(&gpu.device, w, h, 60, 30_000, hevc).unwrap();
+            let sizes: Vec<_> = (0..90).map(|i| {
+                if i == 30 {
+                    encoder.set_bitrate_kbps(8_000);
+                }
+                encoder.encode_nv12_texture(to_nv12.convert(&scenes[i / 30], 0).unwrap(), i as u64 + 1).unwrap().unwrap().data.len()
+            }).collect();
+            let most = sizes[1..].iter().max().unwrap() / 1000;
+            assert!(most < 200, "{} makes a picture of {most} kB, {most} ms of the line", encoder.encoder_name);
         }
     }
 }

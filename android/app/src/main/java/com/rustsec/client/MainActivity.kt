@@ -4,9 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.text.InputType
@@ -15,10 +13,11 @@ import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -30,10 +29,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Parsec-inspired minimalist Android UI:
+ * The main screen, laid out like the window on the PC:
  * - Sign in once with the same username and password as on the PC
- * - "Computers" with Reload and 1-tap Connect cards
- * - Bottom navigation: Computers | Settings | Sign Out
+ * - "Computers" with Reload and one Connect button each
+ * - At the bottom: Computers | Settings | Sign out
  */
 class MainActivity : AppCompatActivity() {
 
@@ -59,9 +58,7 @@ class MainActivity : AppCompatActivity() {
         // Left by versions before 0.3. They sent this secret to a server, so it is not used any more.
         prefs.edit().remove("account_user").remove("account_secret").remove("signaling_url")
             .remove("manual_ip").remove("manual_name").remove("stream_mode").apply()
-        rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#111318"))
-        }
+        rootContainer = FrameLayout(this)
         setContentView(rootContainer)
         renderCurrentScreen()
         checkUpdatesSilently()
@@ -146,11 +143,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== 1. PARSEC-STYLE SIGN IN SCREEN ====================
+    // ==================== 1. SIGN IN ====================
 
     private fun buildLoginView(): View {
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0E1117"))
             isFillViewport = true
         }
         val wrap = LinearLayout(this).apply {
@@ -160,144 +156,93 @@ class MainActivity : AppCompatActivity() {
         }
         scroll.addView(wrap)
 
-        val logo = ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher)
-            layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
-                bottomMargin = dp(14)
-            }
-        }
-        wrap.addView(logo)
-
-        wrap.addView(TextView(this).apply {
-            text = "RUSTSEC"
-            textSize = 26f
-            setTextColor(Color.WHITE)
-            paint.isFakeBoldText = true
+        wrap.addView(picture(R.drawable.logo, 64))
+        wrap.addView(label("Rustsec", 34f).apply {
+            typeface = LIGHT
             gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, dp(4))
         })
-        wrap.addView(TextView(this).apply {
-            text = "Sign in with the same account as your PC"
-            textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
+        wrap.addView(label("Sign in with the same account as on your PC.", 14f, GREY).apply {
             gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(28))
+            setPadding(0, 0, 0, dp(28))
         })
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(20), dp(20), dp(20))
-            background = roundedBg("#161B26", "#263043", 14)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
 
         val userEdit = cleanInput("Username", prefs.getString("last_user", "") ?: "")
         val passEdit = cleanInput("Password", "", password = true)
+        wrap.addView(userEdit)
+        wrap.addView(passEdit)
 
-        card.addView(fieldLabel("Username"))
-        card.addView(userEdit)
-        card.addView(fieldLabel("Password"))
-        card.addView(passEdit)
-        card.addView(TextView(this).apply {
-            text = "There is no server that knows your account. All your devices need exactly the same username and password, with at least 10 characters."
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#64748B"))
-            setPadding(0, dp(2), 0, dp(6))
-        })
-
-        val signInBtn = Button(this).apply {
-            text = "Sign In"
-            isAllCaps = false
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            background = roundedBg("#2563EB", "#3B82F6", 10)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(48)
-            ).apply { topMargin = dp(10) }
-            setOnClickListener {
-                val u = userEdit.text.toString().trim()
-                val answer = JSONObject(RustsecNative.nativeSignIn(u, passEdit.text.toString()))
-                if (answer.has("error")) {
-                    Toast.makeText(this@MainActivity, answer.getString("error"), Toast.LENGTH_LONG).show()
-                    return@setOnClickListener
-                }
-                prefs.edit()
-                    .putString("last_user", u)
-                    .putString("login_secret", answer.getString("secret"))
-                    .remove("pcs")
-                    .apply()
-                activeTab = 0
-                renderCurrentScreen()
+        wrap.addView(button("Sign in", true, 48) {
+            val u = userEdit.text.toString().trim()
+            val answer = JSONObject(RustsecNative.nativeSignIn(u, passEdit.text.toString()))
+            if (answer.has("error")) {
+                Toast.makeText(this, answer.getString("error"), Toast.LENGTH_LONG).show()
+                return@button
             }
-        }
-        card.addView(signInBtn)
-        wrap.addView(card)
+            prefs.edit()
+                .putString("last_user", u)
+                .putString("login_secret", answer.getString("secret"))
+                .remove("pcs")
+                .apply()
+            activeTab = 0
+            renderCurrentScreen()
+        })
+        wrap.addView(label("There is no server that knows your account. All your devices need exactly the same username and password, with at least 10 characters.", 12f, GREY).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, dp(18), 0, 0)
+        })
 
         return scroll
     }
 
-    // ==================== 2. MAIN PARSEC-STYLE SHELL ====================
+    // ==================== 2. WHAT IS AROUND EVERY PAGE ====================
 
     private fun buildMainShell(): View {
         val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#181A1F"))
         }
 
-        // Top Account Header Bar (matches Parsec mobile top-right badge!)
+        // The logo on the left, whose account this is on the right
+        val user = prefs.getString("last_user", "") ?: ""
         val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            setBackgroundColor(Color.parseColor("#121419"))
-            setPadding(dp(16), dp(12), dp(18), dp(12))
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(DARK)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
         }
-        val miniLogo = ImageView(this).apply {
-            setImageResource(R.mipmap.ic_launcher)
-            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply {
-                marginEnd = dp(8)
-            }
-        }
-        val userLabel = TextView(this).apply {
-            text = prefs.getString("last_user", "")
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            paint.isFakeBoldText = true
-        }
-        topBar.addView(miniLogo)
-        topBar.addView(userLabel)
+        topBar.addView(picture(R.drawable.logo, 24))
+        topBar.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f))
+        topBar.addView(label(user.take(1).uppercase(), 13f, INK).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = box(ORANGE, ORANGE, 13)
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(8) }
+        })
+        topBar.addView(label(user, 14f).apply { typeface = Typeface.DEFAULT_BOLD })
         shell.addView(topBar)
+        shell.addView(divider())
 
         // Content area (Computers or Settings)
         val contentScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
             isFillViewport = true
         }
         contentScroll.addView(if (activeTab == 0) buildComputersTab() else buildSettingsTab())
         shell.addView(contentScroll)
+        shell.addView(divider())
 
-        // Bottom Navigation Bar (Computers | Settings | Sign Out)
+        // Bottom Navigation Bar (Computers | Settings | Sign out)
         val bottomBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#121419"))
-            setPadding(dp(12), dp(10), dp(12), dp(14))
+            setBackgroundColor(DARK)
         }
-        bottomBar.addView(navButton("Computers", activeTab == 0, "#38BDF8") {
+        bottomBar.addView(navButton(R.drawable.ic_computers, "Computers", activeTab == 0) {
             activeTab = 0
             renderCurrentScreen()
         })
-        bottomBar.addView(navButton("Settings", activeTab == 1, "#38BDF8") {
+        bottomBar.addView(navButton(R.drawable.ic_settings, "Settings", activeTab == 1) {
             activeTab = 1
             renderCurrentScreen()
         })
-        bottomBar.addView(navButton("Sign Out", false, "#F87171") {
+        bottomBar.addView(navButton(R.drawable.ic_leave, "Sign out", false, RED) {
             prefs.edit().remove("login_secret").remove("pcs").apply()
             renderCurrentScreen()
         })
@@ -306,71 +251,26 @@ class MainActivity : AppCompatActivity() {
         return shell
     }
 
-    // ==================== 3. COMPUTERS TAB (PARSEC STYLE) ====================
+    // ==================== 3. COMPUTERS ====================
 
     private fun buildComputersTab(): View {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(22), dp(20), dp(24))
-        }
+        val col = page("Computers", "Connect to your computers, for work and for games.")
 
-        col.addView(TextView(this).apply {
-            text = "Computers"
-            textSize = 34f
-            setTextColor(Color.WHITE)
-        })
-        col.addView(TextView(this).apply {
-            text = "Connect to your computer in low-latency gaming & desktop mode."
-            textSize = 14f
-            setTextColor(Color.parseColor("#9CA3AF"))
-            setPadding(0, dp(6), 0, dp(16))
-        })
-
-        // Divider
-        col.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#2A2E37"))
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                bottomMargin = dp(16)
-            }
-        })
-
-        col.addView(TextView(this).apply {
-            text = "Reload"
-            textSize = 15f
-            setTextColor(Color.parseColor("#38BDF8"))
-            paint.isFakeBoldText = true
-            setPadding(0, 0, dp(12), dp(14))
+        col.addView(label("Reload", 15f, ORANGE).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(24), dp(2), 0, dp(16))
+            layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { gravity = Gravity.END }
             setOnClickListener { refreshComputers() }
         })
 
-        // 1-Tap In-App Update Banner (only shown when a newer GitHub Release is available!)
-        val updBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = roundedBg("#0F2438", "#0284C7", 10)
+        // Only shown when GitHub has a newer version
+        val updBox = card(col).apply {
+            background = box(CARD, ORANGE, 8)
             visibility = if (availableUpdate != null) View.VISIBLE else View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
         }
-        val updLbl = TextView(this).apply {
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#E0F2FE"))
-        }
-        val updBtn = Button(this).apply {
-            text = "Update Now"
-            isAllCaps = false
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            background = roundedBg("#0284C7", "#38BDF8", 8)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(40)
-            ).apply { topMargin = dp(8) }
-            setOnClickListener {
-                availableUpdate?.let { startInAppUpdate(it) }
-            }
+        val updLbl = label("", 14f)
+        val updBtn = button("Update", true, 42) {
+            availableUpdate?.let { startInAppUpdate(it) }
         }
         updBox.addView(updLbl)
         updBox.addView(updBtn)
@@ -378,9 +278,8 @@ class MainActivity : AppCompatActivity() {
         updateStatusLabel = updLbl
         updateActionBtn = updBtn
         refreshUpdateUi()
-        col.addView(updBox)
 
-        // Computer Cards Container
+        // One card for each PC
         val listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -388,11 +287,7 @@ class MainActivity : AppCompatActivity() {
         renderComputerCards()
         col.addView(listBox)
 
-        val hint = TextView(this).apply {
-            textSize = 12f
-            setTextColor(Color.parseColor("#6B7280"))
-            setPadding(0, dp(10), 0, 0)
-        }
+        val hint = label("", 13f, GREY)
         statusHintView = hint
         col.addView(hint)
 
@@ -443,65 +338,30 @@ class MainActivity : AppCompatActivity() {
         val pcs = JSONArray(prefs.getString("pcs", "[]") ?: "[]")
         for (i in 0 until pcs.length()) {
             val pc = pcs.getJSONObject(i)
-            val card = LinearLayout(this).apply {
+            val on = !pc.isNull("near") || pc.getBoolean("online")
+            val card = card(box).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(16), dp(18), dp(16), dp(18))
-                background = roundedBg("#1F232B", "#323846", 8)
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(12) }
             }
-
-            val icon = ImageView(this).apply {
-                setImageResource(R.mipmap.ic_launcher)
-                layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply {
-                    marginEnd = dp(14)
-                }
-            }
-            card.addView(icon)
+            card.addView(picture(if (on) R.drawable.pc_on else R.drawable.pc_off, 65, 40))
 
             val infoCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(10)
-                }
+                setPadding(dp(14), 0, dp(10), 0)
+                layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
             }
-            infoCol.addView(TextView(this).apply {
-                text = pc.getString("name")
-                textSize = 15f
-                setTextColor(Color.WHITE)
-                paint.isFakeBoldText = true
-            })
-            infoCol.addView(TextView(this).apply {
-                text = when {
+            infoCol.addView(label(pc.getString("name"), 15f).apply { typeface = Typeface.DEFAULT_BOLD })
+            infoCol.addView(label(
+                when {
                     !pc.isNull("near") -> "On this network"
-                    pc.getBoolean("online") -> "Online"
+                    on -> "Online"
                     else -> "Offline"
-                }
-                textSize = 12f
-                setTextColor(Color.parseColor("#9CA3AF"))
-                setPadding(0, dp(2), 0, 0)
-            })
+                }, 12.5f, GREY
+            ))
             card.addView(infoCol)
-
-            // Crisp outlined Parsec-style Connect button!
-            val connectBtn = Button(this).apply {
-                text = "Connect"
-                isAllCaps = false
-                textSize = 14f
-                setTextColor(Color.WHITE)
-                paint.isFakeBoldText = true
-                setPadding(dp(18), dp(6), dp(18), dp(6))
-                minHeight = dp(40)
-                minimumHeight = dp(40)
-                background = roundedBg("#232833", "#D1D5DB", 6)
-                setOnClickListener { connectToComputer(pc) }
-            }
-            card.addView(connectBtn)
-
-            box.addView(card)
+            card.addView(button("Connect", false, 42) { connectToComputer(pc) }.apply {
+                layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(42))
+            })
         }
     }
 
@@ -513,155 +373,80 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    // ==================== 4. CLEAN SETTINGS TAB ====================
+    // ==================== 4. SETTINGS ====================
 
     private fun buildSettingsTab(): View {
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(22), dp(20), dp(28))
-        }
+        val col = page("Settings", "Changes count from the next connection on.")
 
-        col.addView(TextView(this).apply {
-            text = "Settings"
-            textSize = 30f
-            setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, dp(16))
-        })
-
-        // Profile Card (vertical RadioButtons -> zero ugly text wrapping!)
-        val profileCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-            background = roundedBg("#1F232B", "#323846", 10)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(14) }
-        }
-        profileCard.addView(fieldLabel("When the internet is slow"))
-        val group = RadioGroup(this).apply { orientation = RadioGroup.VERTICAL }
+        val lineCard = card(col, "When the line is slow")
+        val group = RadioGroup(this)
         val smooth = prefs.getBoolean("smooth_first", false)
         group.addView(settingRadio("Keep it sharp (work and most games)", 1, !smooth))
-        group.addView(settingRadio("Keep it smooth (fast games)", 2, smooth))
+        group.addView(settingRadio("Constant FPS (fast games)", 2, smooth))
         group.setOnCheckedChangeListener { _, checkedId ->
             prefs.edit().putBoolean("smooth_first", checkedId == 2).apply()
         }
-        profileCard.addView(group)
-        col.addView(profileCard)
+        lineCard.addView(group)
 
-        // ==================== APP VERSION & IN-APP OTA UPDATER ====================
-        val updateCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-            background = roundedBg("#1F232B", "#323846", 10)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(14) }
-        }
-        updateCard.addView(fieldLabel("Version"))
-        val verStatus = TextView(this).apply {
-            text = availableUpdate?.let {
-                "This is version ${BuildConfig.VERSION_NAME}. Version ${it.versionName} is available."
-            } ?: "This is version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})."
-            textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 0, 0, dp(10))
-        }
+        val updateCard = card(col, "Version")
+        val newer = availableUpdate
+        val verStatus = label(
+            if (newer != null) "This is version ${BuildConfig.VERSION_NAME}. Version ${newer.versionName} is available."
+            else "This is version ${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE}).", 14f
+        )
         updateStatusLabel = verStatus
         updateCard.addView(verStatus)
-
-        val checkUpdBtn = Button(this).apply {
-            text = availableUpdate?.let { "Update to ${it.versionName}" } ?: "Check for Updates"
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            background = roundedBg("#0284C7", "#38BDF8", 8)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(44)
-            )
-            setOnClickListener {
-                val existing = availableUpdate
-                if (existing != null) {
-                    startInAppUpdate(existing)
-                } else {
-                    isEnabled = false
-                    text = "Checking GitHub Releases..."
-                    AppUpdater.checkForUpdate { info, err ->
-                        runOnUiThread {
-                            isEnabled = true
-                            if (info != null) {
-                                availableUpdate = info
-                                verStatus.text = "Version ${info.versionName} is available."
-                                text = "Update to ${info.versionName}"
-                            } else if (err != null) {
-                                verStatus.text = "Could not check for updates: $err"
-                                text = "Check for Updates"
-                            } else {
-                                verStatus.text = "Version ${BuildConfig.VERSION_NAME} is the newest."
-                                text = "Check for Updates"
-                            }
-                        }
-                    }
-                }
-            }
+        val updateBtn = button(if (newer != null) "Update to ${newer.versionName}" else "Check for updates", newer != null, 42) {
+            val found = availableUpdate
+            if (found != null) startInAppUpdate(found) else lookForUpdate(it, verStatus)
         }
-        updateActionBtn = checkUpdBtn
-        updateCard.addView(checkUpdBtn)
-        col.addView(updateCard)
+        updateActionBtn = updateBtn
+        updateCard.addView(updateBtn)
 
-        // ==================== ACTIVITY & ERROR LOGS PANEL ====================
-        val logCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-            background = roundedBg("#1F232B", "#323846", 10)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(14) }
-        }
-        logCard.addView(fieldLabel("Log"))
-
-        val actionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
-        }
-
-        val copyBtn = smallActionBtn("Copy Logs", "#2563EB") {
+        val logCard = card(col, "Log")
+        logCard.addView(label("What Rustsec did, for when something is wrong. It contains names and network addresses, but no password.", 13f, GREY))
+        val actionRow = LinearLayout(this)
+        actionRow.addView(button("Copy log", false, 42) {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("Rustsec Logs", AppLog.exportText() + "\n" + RustsecNative.nativeLog()))
-            Toast.makeText(this, "Logs copied to clipboard!", Toast.LENGTH_SHORT).show()
-        }
-
-        val clearBtn = smallActionBtn("Clear", "#475569") {
+            Toast.makeText(this, "The log is copied", Toast.LENGTH_SHORT).show()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply { marginEnd = dp(10) } })
+        actionRow.addView(button("Clear", false, 42) {
             AppLog.clear()
             AppLog.info("Logs cleared.")
-        }
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f) })
+        logCard.addView(actionRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(0, dp(12), 0, dp(12)) })
 
-        actionRow.addView(copyBtn)
-        actionRow.addView(clearBtn)
-        logCard.addView(actionRow)
-
-        val logText = TextView(this).apply {
+        val logText = label("", 11f).apply {
             typeface = Typeface.MONOSPACE
-            textSize = 11f
-            setTextColor(Color.parseColor("#CBD5E1"))
             setPadding(dp(10), dp(10), dp(10), dp(10))
             setTextIsSelectable(true)
-            background = roundedBg("#0B0E14", "#1E293B", 8)
+            background = box(DARK, EDGE, 6)
             minHeight = dp(180)
         }
         logConsoleView = logText
         refreshLogConsole()
         AppLog.onUpdated = { runOnUiThread { refreshLogConsole() } }
-
         logCard.addView(logText)
-        col.addView(logCard)
 
         return col
+    }
+
+    private fun lookForUpdate(asked: Button, status: TextView) {
+        asked.isEnabled = false
+        asked.text = "Looking for updates..."
+        AppUpdater.checkForUpdate { info, err ->
+            runOnUiThread {
+                if (info != null) {
+                    availableUpdate = info
+                    refreshUpdateUi()
+                } else {
+                    asked.isEnabled = true
+                    asked.text = "Check for updates"
+                    status.text = if (err != null) "Could not look for updates: $err" else "Version ${BuildConfig.VERSION_NAME} is the newest one."
+                }
+            }
+        }
     }
 
     private fun refreshLogConsole() {
@@ -674,9 +459,9 @@ class MainActivity : AppCompatActivity() {
             val line = "[${entry.time}] [${entry.level}] ${entry.message}\n"
             sb.append(line)
             val color = when (entry.level) {
-                "ERR", "ERROR" -> Color.parseColor("#F87171")
-                "WARN" -> Color.parseColor("#FBBF24")
-                else -> Color.parseColor("#CBD5E1")
+                "ERR", "ERROR" -> RED
+                "WARN" -> ORANGE
+                else -> WHITE
             }
             sb.setSpan(ForegroundColorSpan(color), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
@@ -684,84 +469,93 @@ class MainActivity : AppCompatActivity() {
         tv.text = sb
     }
 
-    private fun smallActionBtn(label: String, bgHex: String, onClick: () -> Unit): Button =
-        Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            minHeight = dp(36)
-            minimumHeight = dp(36)
-            background = roundedBg(bgHex, bgHex, 6)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6)
-            }
-            setOnClickListener { onClick() }
-        }
-
     // ==================== HELPERS ====================
 
-    private fun navButton(label: String, active: Boolean, colorHex: String, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = label
-            textSize = 13f
+    /** A page with its title. The rest is put below. */
+    private fun page(title: String, about: String): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(20), dp(20), dp(20), dp(24))
+        addView(label(title, 36f).apply { typeface = LIGHT })
+        addView(label(about, 14f).apply { setPadding(0, dp(2), 0, dp(14)) })
+        addView(divider())
+        addView(View(context), LinearLayout.LayoutParams(0, dp(14)))
+    }
+
+    private fun divider(): View = View(this).apply {
+        setBackgroundColor(EDGE)
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(1))
+    }
+
+    private fun card(page: LinearLayout, name: String = ""): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = box(CARD, EDGE, 8)
+        }
+        if (name.isNotEmpty()) {
+            card.addView(label(name, 15f).apply {
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, 0, 0, dp(6))
+            })
+        }
+        page.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(14) })
+        return card
+    }
+
+    /** An orange one is for what most people want next. */
+    private fun button(name: String, main: Boolean, height: Int, onClick: (Button) -> Unit): Button = Button(this).apply {
+        text = name
+        isAllCaps = false
+        textSize = 14f
+        typeface = Typeface.DEFAULT_BOLD
+        stateListAnimator = null
+        setTextColor(if (main) INK else WHITE)
+        background = touchable(if (main) box(ORANGE, ORANGE, 6) else box(CARD, WHITE, 6))
+        setPadding(dp(18), 0, dp(18), 0)
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(height)).apply { topMargin = dp(12) }
+        setOnClickListener { onClick(this) }
+    }
+
+    private fun navButton(icon: Int, name: String, active: Boolean, colour: Int = WHITE, onClick: () -> Unit): LinearLayout =
+        LinearLayout(this).apply {
+            val shown = if (active) ORANGE else colour
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            paint.isFakeBoldText = active
-            setTextColor(if (active) Color.parseColor(colorHex) else Color.parseColor("#9CA3AF"))
-            setPadding(dp(18), dp(8), dp(18), dp(8))
-            if (active) {
-                background = roundedBg("#1E293B", "#38BDF8", 20)
-            }
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(4)
-                marginEnd = dp(4)
-            }
+            isSelected = active
+            setPadding(0, dp(10), 0, dp(10))
+            background = touchable(null)
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+            addView(picture(icon, 22, colour = shown))
+            addView(label(name, 12f, shown).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(4), 0, 0)
+            })
             setOnClickListener { onClick() }
         }
 
-    private fun fieldLabel(text: String): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 12f
-        setTextColor(Color.parseColor("#94A3B8"))
-        setPadding(0, dp(4), 0, dp(6))
-    }
-
-    private fun cleanInput(hint: String, initial: String, password: Boolean = false): EditText =
+    private fun cleanInput(name: String, initial: String, password: Boolean = false): EditText =
         EditText(this).apply {
-            this.hint = hint
+            hint = name
             setText(initial)
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            textSize = 14f
+            setTextColor(WHITE)
+            setHintTextColor(GREY)
+            textSize = 15f
             setSingleLine(true)
             if (password) {
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             }
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundedBg("#0E1117", "#334155", 8)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
+            setPadding(dp(14), dp(13), dp(14), dp(13))
+            background = box(DARK, EDGE, 6)
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(12) }
         }
 
-    private fun settingRadio(label: String, idVal: Int, checked: Boolean): RadioButton =
+    private fun settingRadio(name: String, idVal: Int, checked: Boolean): RadioButton =
         RadioButton(this).apply {
             id = idVal
-            text = label
+            text = name
             isChecked = checked
-            setTextColor(Color.parseColor("#E5E7EB"))
-            textSize = 13f
-            setPadding(dp(4), dp(6), dp(4), dp(6))
+            setTextColor(WHITE)
+            textSize = 14f
+            setPadding(dp(6), dp(8), dp(4), dp(8))
         }
-
-    private fun roundedBg(fillHex: String, strokeHex: String, radiusDp: Int): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(Color.parseColor(fillHex))
-            cornerRadius = dp(radiusDp).toFloat()
-            setStroke(dp(1), Color.parseColor(strokeHex))
-        }
-
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 }
