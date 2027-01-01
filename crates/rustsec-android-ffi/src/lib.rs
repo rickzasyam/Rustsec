@@ -191,6 +191,13 @@ pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeShown(_: JNIE
     visit(handle, |v| v.shown(id as u32));
 }
 
+/// Something for the log of the PC.
+#[no_mangle]
+pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeReport(mut env: JNIEnv, _: JClass, handle: jlong, line: JString) {
+    let line = text(&mut env, &line);
+    visit(handle, |v| v.act(ToHost::Report(line)));
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_rustsec_client_RustsecNative_nativeNetworkChanged(_: JNIEnv, _: JClass, handle: jlong) {
     visit(handle, Visit::network_changed);

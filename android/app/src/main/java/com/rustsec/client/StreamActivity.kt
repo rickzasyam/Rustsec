@@ -379,7 +379,11 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     }
 
     override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-        videoDecoder = HardwareVideoDecoder(Surface(st)) { id -> RustsecNative.nativeShown(sessionHandle, id) }
+        videoDecoder = HardwareVideoDecoder(
+            surface = Surface(st),
+            onShown = { id -> RustsecNative.nativeShown(sessionHandle, id) },
+            onNote = { text -> RustsecNative.nativeReport(sessionHandle, text) }
+        )
         audioPlayer = LowLatencyAudioPlayer().apply { enabled = soundOn }
         startRustsecSession()
     }

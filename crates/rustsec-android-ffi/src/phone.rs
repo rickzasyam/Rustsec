@@ -14,7 +14,7 @@ use std::io;
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender, WeakUnboundedSender};
 use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::spawn_blocking;
@@ -37,6 +37,8 @@ struct Showing {
     /// Hears which picture is on the screen, or of no use.
     report: watch::Sender<u32>,
     waiting: VecDeque<(u32, Instant)>,
+    /// The PC has heard already that the decoder gives back other numbers.
+    odd: bool,
     counts: Counts,
 }
 
@@ -108,12 +110,14 @@ impl Visit {
     /// The decoder has put this picture on the screen.
     pub fn shown(&self, id: u32) {
         let mut showing = self.showing.lock().unwrap();
-        let mut newest = None;
-        while showing.waiting.front().is_some_and(|w| w.0 <= id) {
-            newest = showing.waiting.pop_front();
+        // Not every decoder gives back the number that went in, but they come out in the same order.
+        let place = showing.waiting.iter().position(|w| w.0 == id);
+        if let (None, false, Some(&(first, _))) = (place, showing.odd, showing.waiting.front()) {
+            showing.odd = true;
+            self.act(ToHost::Report(format!("the decoder says picture {id} instead of {first}")));
         }
-        // Otherwise it belongs to an earlier connection.
-        if let Some((_, since)) = newest {
+        let newest = (0..=place.unwrap_or(0)).map_while(|_| showing.waiting.pop_front()).last();
+        if let Some((id, since)) = newest {
             showing.counts.add(since);
             showing.report.send_replace(id);
         }
@@ -143,8 +147,8 @@ impl View for Screen {
     fn begin<'a>(&'a self, _: &Arc<LinkTx>, report: watch::Sender<u32>) -> Box<dyn FnMut(News) + Send + 'a> {
         *self.showing.lock().unwrap() = Showing { report, ..Showing::default() };
         let (pictures, work) = channel();
-        let (app, showing, acts) = (self.app.clone(), self.showing.clone(), self.acts.clone());
-        std::thread::spawn(move || feed(work, &*app, &showing, &acts));
+        let (app, showing, acts, settings) = (self.app.clone(), self.showing.clone(), self.acts.clone(), self.hello.settings);
+        std::thread::spawn(move || feed(work, &*app, &showing, &acts, settings));
         let (app, mut said) = (&self.app, None);
         Box::new(move |news| match news {
             News::Picture(_, message, since) => _ = pictures.send((message, since)),
@@ -162,25 +166,42 @@ impl View for Screen {
 }
 
 /// Hands the pictures of one connection to the decoder.
-fn feed(work: Receiver<(Vec<u8>, Instant)>, app: &dyn App, showing: &Mutex<Showing>, acts: &WeakUnboundedSender<ToHost>) {
-    let mut lost = false;
+fn feed(work: Receiver<(Vec<u8>, Instant)>, app: &dyn App, showing: &Mutex<Showing>, acts: &WeakUnboundedSender<ToHost>, settings: Settings) {
+    let say = |act| _ = acts.upgrade().map(|acts| acts.send(act));
+    // The picture that should come out next, and since when. The last one that stood on its own.
+    let (mut lost, mut next, mut start) = (false, (0, Instant::now()), 0);
     for (message, since) in work {
         let Some((Head { id, load: Load::Video { codec, key, width, height, .. }, .. }, data)) = split(&message) else { continue };
         showing.lock().unwrap().waiting.push_back((id, since));
+        if key {
+            start = id;
+        }
         // After a loss the decoder can only go on with a picture that stands on its own.
         let taken = (key || !lost) && app.video(id, codec, key, (width, height), data);
         let mut showing = showing.lock().unwrap();
-        if taken {
-            showing.counts.codec = Some(codec);
-        } else {
-            showing.waiting.retain(|w| w.0 != id);
-            showing.report.send_replace(id);
-            if key || !lost {
-                tracing::warn!("the decoder could not use picture {id}");
-                let _ = acts.upgrade().map(|acts| acts.send(ToHost::Refresh));
-            }
+        let first = showing.waiting.front().map_or(0, |w| w.0);
+        if first != next.0 {
+            next = (first, Instant::now());
         }
-        lost = !taken;
+        // No standard lets a decoder keep more than sixteen pictures.
+        let hangs = showing.waiting.len() > 16 && next.1.elapsed() > Duration::from_secs(3);
+        if taken && !hangs {
+            showing.counts.codec = Some(codec);
+            lost = false;
+            continue;
+        }
+        // Nothing that is still inside will come out any more.
+        showing.waiting.clear();
+        showing.report.send_replace(id);
+        if key || !lost {
+            let what = format!("the decoder {} picture {id}", if hangs { "hangs at" } else { "could not use" });
+            tracing::warn!("{what}");
+            say(ToHost::Report(what));
+            // Some phones stop right after the first picture in H.265.
+            let other = codec == Codec::Hevc && id < start + 100;
+            say(if other { ToHost::Settings(Settings { codec: Codec::H264, ..settings }) } else { ToHost::Refresh });
+        }
+        lost = true;
     }
 }
 
@@ -249,11 +270,11 @@ impl io::Write for Log {
 mod tests {
     use super::*;
     use rustsec_net::link::{Event, Host, Lane, Link};
+    use rustsec_net::pace::{Cargo, Pace};
     use rustsec_protocol::account::sign_in;
     use rustsec_protocol::audio::encode_stereo_adpcm;
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
     use tokio::time::{sleep, timeout};
 
     const MS: Duration = Duration::from_millis(1);
@@ -326,7 +347,11 @@ mod tests {
     }
 
     async fn show(pc: &Link, id: u32, key: bool) {
-        let load = Load::Video { codec: Codec::Hevc, key, width: 1280, height: 720, changed: vec![] };
+        show_as(Codec::Hevc, pc, id, key).await;
+    }
+
+    async fn show_as(codec: Codec, pc: &Link, id: u32, key: bool) {
+        let load = Load::Video { codec, key, width: 1280, height: 720, changed: vec![] };
         pc.tx.send(Lane::Video, &[&encode(&Head { id, scene: id, sent: 0, age: 0, load }), &[7, 8, 9]]).await.unwrap();
     }
 
@@ -412,11 +437,11 @@ mod tests {
         let mut host = home(0).await;
         let (_visit, robot) = go(&host);
         let mut pc = arrival(&mut host).await;
-        show(&pc, 1, true).await;
+        show_as(Codec::H264, &pc, 1, true).await;
         robot.until("video 1").await;
         robot.lost.store(true, Relaxed);
         for id in 2..6 {
-            show(&pc, id, false).await;
+            show_as(Codec::H264, &pc, id, false).await;
         }
         let refresh = |act: Option<ToHost>, _: Option<Quick>| matches!(act?, ToHost::Refresh).then_some(());
         hear(&mut pc, "nobody asked for a new start", refresh).await;
@@ -424,11 +449,70 @@ mod tests {
         receipt(&mut pc, 5, 5).await;
         assert!(timeout(300 * MS, hear(&mut pc, "", refresh)).await.is_err(), "asked twice");
         robot.broken.store(true, Relaxed);
-        show(&pc, 6, true).await;
+        show_as(Codec::H264, &pc, 6, true).await;
         hear(&mut pc, "the new start failed and nobody asked for another", refresh).await;
         robot.broken.store(false, Relaxed);
-        show(&pc, 7, true).await;
-        robot.until("video 7 Hevc true 1280x720 [7, 8, 9] true").await;
+        show_as(Codec::H264, &pc, 7, true).await;
+        robot.until("video 7 H264 true 1280x720 [7, 8, 9] true").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pc_hears_of_every_picture_even_if_the_decoder_forgets_the_numbers() {
+        let mut host = home(0).await;
+        let (visit, robot) = go(&host);
+        let mut pc = arrival(&mut host).await;
+        for id in 1..=6 {
+            show(&pc, id, id == 1).await;
+        }
+        robot.until("video 6").await;
+        let odd = |act: Option<ToHost>, _: Option<Quick>| match act? {
+            ToHost::Report(line) if line.contains("instead of") => Some(line),
+            _ => None,
+        };
+        visit.shown(0);
+        assert_eq!(hear(&mut pc, "no word about it in the log", odd).await, "the decoder says picture 0 instead of 1");
+        for (said, shown) in [(0, 2), (4, 4), (77, 5), (5, 6), (6, 6)] {
+            visit.shown(said);
+            receipt(&mut pc, 6, shown).await;
+        }
+        assert!(timeout(300 * MS, hear(&mut pc, "", odd)).await.is_err(), "once is enough");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_decoder_that_stops_after_the_first_picture_gets_the_other_format() {
+        let mut host = home(0).await;
+        let (visit, robot) = go(&host);
+        let mut pc = arrival(&mut host).await;
+        show(&pc, 1, true).await;
+        robot.until("video 1").await;
+        visit.shown(1);
+        let other = |act: Option<ToHost>, _: Option<Quick>| act.filter(|a| matches!(a, ToHost::Settings(_) | ToHost::Refresh));
+        // It may keep a few for as long as the screen stands still.
+        for id in 2..=16 {
+            show(&pc, id, false).await;
+        }
+        sleep(3200 * MS).await;
+        show(&pc, 17, false).await;
+        assert!(timeout(500 * MS, hear(&mut pc, "", other)).await.is_err(), "gave up too soon");
+        show(&pc, 18, false).await;
+        let ToHost::Settings(settings) = hear(&mut pc, "the phone waits forever", other).await else { panic!("the same again") };
+        assert_eq!((settings.codec, settings.max_kbps), (Codec::H264, 30_000));
+        // Nor may the PC wait for these.
+        receipt(&mut pc, 18, 18).await;
+        show_as(Codec::H264, &pc, 19, true).await;
+        robot.until("video 19 H264 true").await;
+        visit.shown(19);
+        receipt(&mut pc, 19, 19).await;
+        assert!(timeout(500 * MS, hear(&mut pc, "", other)).await.is_err(), "it works now");
+        // After a hundred pictures it is not the format.
+        show(&pc, 20, true).await;
+        robot.until("video 20 Hevc true").await;
+        robot.lost.store(true, Relaxed);
+        show(&pc, 120, false).await;
+        assert_eq!(hear(&mut pc, "no complaint", other).await, ToHost::Refresh);
+        robot.broken.store(true, Relaxed);
+        show(&pc, 121, true).await;
+        assert!(matches!(hear(&mut pc, "no complaint", other).await, ToHost::Settings(s) if s.codec == Codec::H264));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -471,12 +555,18 @@ mod tests {
         println!("\nthe phone is here");
         pc.tx.send(Lane::Control, &[&encode(&ToClient::Rumble { large: 200, small: 0 })]).await.unwrap();
         let (start, mut id) = (Instant::now(), 0);
+        let pace = Arc::new(Mutex::new(Pace::new(30_000, 30 * MS, start)));
         for (codec, film) in [(Codec::H264, &include_bytes!("../films/h264")[..]), (Codec::Hevc, include_bytes!("../films/hevc"))] {
             let film: Vec<Vec<u8>> = decode(film).unwrap();
-            let (tx, first) = (pc.tx.clone(), id + 1);
+            let (tx, line, first) = (pc.tx.clone(), pace.clone(), id + 1);
             id += film.len() as u32;
             tokio::spawn(async move {
                 for (id, picture) in (first..).zip(film) {
+                    // Like a real one it waits for what the phone has shown.
+                    while !line.lock().unwrap().picture_fits(Instant::now()) {
+                        sleep(2 * MS).await;
+                    }
+                    line.lock().unwrap().sent(Cargo::Video, id, picture.len(), Instant::now());
                     let load = Load::Video { codec, key: id == first, width: 1280, height: 720, changed: vec![] };
                     let head = Head { id, scene: id, sent: start.elapsed().as_micros() as u32, age: 0, load };
                     tx.send(Lane::Video, &[&encode(&head), &picture]).await.unwrap();
@@ -485,8 +575,14 @@ mod tests {
                 }
             });
             hear_for(PATIENCE, &mut pc, "the film never ended", |act, quick| {
-                assert_ne!(act, Some(ToHost::Refresh), "the decoder lost its place");
-                matches!(quick, Some(Quick::Got(got)) if got.shown == id).then_some(())
+                match act {
+                    Some(ToHost::Report(line)) => println!("\nit says: {line}"),
+                    Some(ToHost::Refresh | ToHost::Settings(_)) => panic!("the decoder failed"),
+                    _ => {}
+                }
+                let Some(Quick::Got(got)) = quick else { return None };
+                pace.lock().unwrap().arrived(got, None, Instant::now());
+                (got.shown == id).then_some(())
             })
             .await;
             println!("\n{codec:?} is on the screen");

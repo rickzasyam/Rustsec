@@ -57,6 +57,9 @@ object RustsecNative {
 
     /** This picture is on the screen. */
     external fun nativeShown(handle: Long, id: Int)
+
+    /** Something for the log of the PC. */
+    external fun nativeReport(handle: Long, text: String)
     external fun nativeNetworkChanged(handle: Long)
     external fun nativeStopSession(handle: Long)
 }

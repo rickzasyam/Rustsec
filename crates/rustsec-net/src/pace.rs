@@ -116,6 +116,8 @@ impl Pace {
             // It may only have been slow to start.
             self.keeps = 0;
         }
+        // What has come out was not kept.
+        self.keeps = self.keeps.min(got.video.saturating_sub(got.shown));
         self.got = got;
         let (mut newest, mut bytes) = (None, 0);
         self.way.retain(|s| {
@@ -226,9 +228,9 @@ impl Pace {
         let inside = self.got.video.saturating_sub(self.got.shown);
         let on_the_way = self.way.iter().any(|s| s.cargo == Cargo::Video);
         if !on_the_way && now.saturating_duration_since(self.stirred) > Duration::from_millis(200) {
-            // All are there and still nothing happens: these only come out when more go in. No
-            // standard lets a decoder keep more than sixteen.
-            self.keeps = inside.min(16);
+            // All are there and still nothing happens: these only come out when more go in. Without
+            // a limit, because a viewer that says it wrong must not wait forever either.
+            self.keeps = inside;
         }
         // The others still wait for the viewer's decoder.
         if inside > self.keeps + 2 || self.clearing(now) {
@@ -573,6 +575,24 @@ mod tests {
         }
         let (out, most) = decode(1500, 25, 0, 5);
         assert!(out[4] >= 38 && most <= 4, "a slow one needs fewer, not more: {out:?}, {most} were waiting");
+    }
+
+    #[test]
+    fn a_viewer_that_never_says_what_it_shows_still_gets_pictures() {
+        let (_, arrived) = decode(30, 5, u32::MAX, 10);
+        assert!(arrived >= 100, "only {arrived} pictures in 10 seconds");
+    }
+
+    #[test]
+    fn a_viewer_that_only_paused_keeps_nothing() {
+        let now = Instant::now();
+        let mut pace = Pace::new(30_000, 20 * MS, now);
+        let got = |video, shown| Got { video, shown, ..Got::default() };
+        pace.arrived(got(4, 1), None, now);
+        assert!(pace.picture_fits(now + 300 * MS));
+        assert_eq!(pace.keeps, 3);
+        pace.arrived(got(5, 4), None, now + 400 * MS);
+        assert_eq!(pace.keeps, 1);
     }
 
     #[test]

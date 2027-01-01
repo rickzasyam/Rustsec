@@ -10,11 +10,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Ultra-Low-Latency Hardware Video Decoder tuned for Xiaomi 11T (MediaTek Dimensity 1200-Ultra, 120Hz).
  * - Decodes H.265 or H.264, whichever the PC sends.
- * - Enables Android 11+ `KEY_LOW_LATENCY`, `KEY_OPERATING_RATE`, real-time `KEY_PRIORITY = 0`,
- *   and MediaTek vendor low-latency flag (`vendor.mtk.ext.vdec.low-latency = 1`).
+ * - Asks for real-time `KEY_PRIORITY = 0` and low latency: `KEY_LOW_LATENCY` (Android 11+) and
+ *   `vdec-lowlatency` (MediaTek's own). No `KEY_OPERATING_RATE` at its maximum: a decoder that has to
+ *   keep a rate it cannot reach may crash.
  * - Renders zero-copy straight to the GPU TextureView Surface for 120fps playback + smooth pinch-to-zoom.
  */
-class HardwareVideoDecoder(private val surface: Surface, private val onShown: (id: Int) -> Unit) {
+class HardwareVideoDecoder(
+    private val surface: Surface,
+    private val onShown: (id: Int) -> Unit,
+    /** Something for the log of the PC. */
+    private val onNote: (text: String) -> Unit
+) {
     private var codec: MediaCodec? = null
     private var currentHevc = false
     private var currentWidth = 0
@@ -49,9 +55,9 @@ class HardwareVideoDecoder(private val surface: Surface, private val onShown: (i
                     lastId = id
                     return true
                 }
-                AppLog.warn("The decoder has no room for picture $id (${data.size} bytes)")
+                note("The decoder has no room for picture $id (${data.size} bytes)")
             } catch (e: Exception) {
-                AppLog.warn("The decoder failed, starting over: ${e.message}")
+                note("The decoder failed, starting over: ${e.message}")
             }
             releaseLocked()
             return false
@@ -70,32 +76,38 @@ class HardwareVideoDecoder(private val surface: Surface, private val onShown: (i
             }
         }
 
-        fun tryStart(useMtkVendorKey: Boolean): MediaCodec? {
+        fun tryStart(quick: Boolean): MediaCodec? {
+            var mc: MediaCodec? = null
             return try {
-                val mc = MediaCodec.createDecoderByType(mime)
+                mc = MediaCodec.createDecoderByType(mime)
                 val fmt = MediaFormat.createVideoFormat(mime, width, height)
                 fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                fmt.setInteger(MediaFormat.KEY_FRAME_RATE, 120)
                 fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                }
-                if (useMtkVendorKey) {
-                    fmt.setInteger("vendor.mtk.ext.vdec.low-latency", 1)
+                if (quick) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                    fmt.setInteger("vdec-lowlatency", 1)
                 }
 
                 mc.configure(fmt, surface, null, 0)
                 mc.start()
+                val promised = mc.codecInfo.getCapabilitiesForType(mime).isFeatureSupported("low-latency")
+                note("${mc.name} started: ${width}x${height}, quick=$quick, promised=$promised", AppLog::info)
                 mc
             } catch (e: Exception) {
-                AppLog.warn("MediaCodec configure (mtk=$useMtkVendorKey) failed: ${e.message}")
+                note("MediaCodec configure (quick=$quick) failed: ${e.message}")
+                mc?.release()
                 null
             }
         }
 
-        val mc = tryStart(useMtkVendorKey = true) ?: tryStart(useMtkVendorKey = false) ?: run {
-            AppLog.err("MediaCodec failed to initialize for $mime ${width}x${height}")
+        // A phone that knows H.265 gets H.264 only after the other one failed: nothing special any more.
+        val careful = !hevc && knowsHevc()
+        val mc = (if (careful) null else tryStart(quick = true)) ?: tryStart(quick = false) ?: run {
+            note("MediaCodec failed to initialize for $mime ${width}x${height}", AppLog::err)
             return false
         }
         codec = mc
@@ -114,7 +126,8 @@ class HardwareVideoDecoder(private val surface: Surface, private val onShown: (i
                         mc.releaseOutputBuffer(outIdx, true)
                         onShown((info.presentationTimeUs / MICROS_PER_PICTURE).toInt())
                     }
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    if (running.get()) note("The decoder stopped: ${e.message}")
                     break
                 }
             }
@@ -123,8 +136,12 @@ class HardwareVideoDecoder(private val surface: Surface, private val onShown: (i
             start()
         }
 
-        AppLog.info("Hardware MediaCodec started: $mime ${width}x${height} (120Hz low-latency)")
         return true
+    }
+
+    private fun note(text: String, log: (String) -> Unit = AppLog::warn) {
+        log(text)
+        onNote(text)
     }
 
     fun release() {
