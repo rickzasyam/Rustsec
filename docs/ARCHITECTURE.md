@@ -70,12 +70,15 @@ Setiap router punya gudang. Kalau PC mengirim lebih cepat daripada kemampuan int
 Rustsec mencegahnya begini:
 
 1. Laptop mengirim tanda terima untuk setiap gambar, jadi PC tahu berapa lama perjalanannya. Perjalanan tersingkat dalam sepuluh detik terakhir dianggap sebagai jalan yang kosong.
-2. Kalau gambar-gambar terus terlambat lebih dari 15 ms dari itu, ada dua kemungkinan: gudangnya mulai terisi, atau jalannya sendiri menjadi lebih panjang, seperti yang sering terjadi di Wi-Fi. PC berhenti mengirim sebentar, sampai gudang itu pasti kosong, lalu melihat gambar berikutnya. Kalau yang itu cepat lagi, memang gudangnya: kecepatan diturunkan sedikit di bawah yang benar-benar sampai, lalu dinaikkan lagi pelan-pelan. Kalau sama lambatnya, jalannya yang lebih panjang, dan kecepatan tidak diubah.
-3. Kalau gambar sebelumnya belum sampai pada waktunya, gambar berikutnya dilewati. Yang sesudahnya lebih segar. Jadi jalur yang penuh tidak pernah menambah jeda.
+2. Kalau gambar-gambar terus terlambat lebih dari 15 ms dari itu, ada dua kemungkinan: gudangnya mulai terisi, atau jalannya sendiri menjadi lebih panjang, seperti yang sering terjadi di Wi-Fi. PC berhenti mengirim sebentar, sampai gudang itu pasti kosong, lalu melihat gambar berikutnya. Kalau yang itu cepat lagi, memang gudangnya: kecepatan diturunkan sedikit di bawah yang benar-benar sampai, lalu dinaikkan lagi pelan-pelan. Kalau sama lambatnya, jalannya yang lebih panjang, dan kecepatan tidak diubah. Gambar kecil tidak ikut dihitung: saat layar hampir diam, bukan ukuran gambar yang membuatnya terlambat. Kalau gambar besar tiba jauh lebih cepat daripada perkiraan, kecepatan naik separuhnya setiap kali, jadi dalam dua detik sudah pulih.
+3. Kalau gambar sebelumnya belum sampai pada waktunya, gambar berikutnya dilewati. Yang sesudahnya lebih segar. Jadi jalur yang penuh tidak pernah menambah jeda. Ada kelonggaran 70 ms, karena Wi-Fi sering diam sebentar lalu mengantar semuanya sekaligus. Melewatkan gambar di saat itu hanya membuat gerakan patah.
 4. Kalau jalurnya lambat, gambar yang bergerak dibuat lebih kecil dulu, sampai batas yang masih enak dilihat (untuk 1080p60 sekitar 6 Mbps). Baru di bawah batas itu jumlah gambarnya yang dikurangi, kecuali **Constant FPS** menyala.
 5. Satu paket yang hilang bukan alasan untuk melambat. Cara biasa di internet dibuat untuk mengunduh file, dan ia mengerem setiap kali ada yang hilang. Di Wi-Fi yang kehilangan 3 % paket, itu berarti jeda setengah detik.
+6. Laptop dan HP hanya mengirim sedikit: gerakan mouse, tombol, dan tanda terima. Di sana cara biasa (CUBIC) justru yang paling cepat. Sampai versi 0.3.1 dipakai cara lain (BBR), yang menebak kemampuan jalur dari banyaknya kiriman. Kirimannya sedikit, maka tebakannya kecil, lalu mouse dan tanda terima harus antre di laptop sendiri. PC menerima tanda terima yang terlambat itu dan mengira jalurnya penuh.
+7. Prosesor PC yang penuh juga membuat antrean. Windows menyerahkan setiap paket kepada bagian yang prioritasnya biasa saja, dan di belakang render yang memakai seluruh prosesor, paket itu menunggu 15 sampai 100 ms. Karena itu, selama ada yang tersambung, Rustsec membuat program yang paling memenuhi prosesor mengalah satu tingkat (di Task Manager: Below normal). Program itu tetap memakai semua yang tersisa, dan mendapat prioritasnya kembali begitu ia tenang atau yang menonton pergi.
+8. Alat yang lambat membuka video juga punya antrean. Tanda terima menyebut gambar mana yang sudah tampil, dan kalau lebih dari dua masih menunggu dibuka, PC menunggu. Ada alat yang selalu menahan beberapa gambar, dan baru mengeluarkannya kalau yang berikutnya masuk. PC mengenalinya begini: semua kiriman sudah sampai, tetapi 0,2 detik tidak ada yang tampil. Sebanyak itulah yang ditahannya, dan sebanyak itu tidak dihitung sebagai antrean. Sampai versi 0.3.1, PC dan alat seperti itu saling menunggu selamanya.
 
-Kode: `pace.rs`. Untuk mencobanya sendiri, `line_in_a_box.rs` membuat jalur internet tiruan di dalam tes. Ubah angka di `pictures_stay_fresh_on_good_and_bad_lines` (`visit.rs`), lalu lihat apa yang terjadi:
+Kode: `pace.rs` untuk kecepatan gambar, `link.rs` untuk sisi laptop, `room.rs` untuk prosesor yang penuh. Untuk mencobanya sendiri, `line_in_a_box.rs` membuat jalur internet tiruan di dalam tes. Ubah angka di `pictures_stay_fresh_on_good_and_bad_lines` (`visit.rs`), lalu lihat apa yang terjadi:
 
 ```powershell
 cargo test -p rustsec-net pictures_stay_fresh -- --nocapture
@@ -144,7 +147,7 @@ Perjalanan gambar lewat jalur internet tiruan, sudah termasuk jarak jalurnya sen
 | 100 Mbps | 5 ms | 12 ms | 12 ms |
 | 30 Mbps | 15 ms | 21 ms | 21 ms |
 | 30 Mbps, 3 % paket hilang | 15 ms | 37 ms | 57 sampai 63 ms |
-| 6 Mbps, router dengan gudang besar, 1 % hilang | 15 ms | 40 sampai 44 ms | 79 sampai 81 ms |
+| 6 Mbps, router dengan gudang besar, 1 % hilang | 15 ms | 40 sampai 44 ms | 79 sampai 85 ms |
 
 Kelancaran di layar 1920x1080 60 Hz, lewat jalur tiruan yang goyah seperti Wi-Fi: jedanya berubah-ubah sampai 8 ms, dan sesekali macet 40 ms. Selama 6 detik dikirim 60 gambar per detik:
 
@@ -155,7 +158,29 @@ Kelancaran di layar 1920x1080 60 Hz, lewat jalur tiruan yang goyah seperti Wi-Fi
 | 15 Mbps | 32,7 | 59,3 | dari 67 menjadi 6 |
 | 8 Mbps | 30,7 | 55,2 | dari 70 menjadi 21 |
 
-Tabel kelancaran memakai alat ukur sementara yang tidak disimpan di kode. Cara mengulangi yang lain ada di README, bagian "Untuk pengembang". Hasilnya jauh lebih buruk kalau memori kartu grafis dipenuhi program lain, misalnya beberapa render sekaligus. Kartu grafisnya lalu berhenti menjawab semua program, termasuk Rustsec.
+Jendela yang muncul dan hilang, di layar yang tadinya diam. Animasinya 13 gambar dalam 0,2 detik; disebut utuh kalau paling sedikit 12 di antaranya sampai. Jalurnya memutar ulang rekaman lima menit dari Wi-Fi sungguhan, yang sering macet 40 sampai 120 ms:
+
+| Yang ditiru | Versi 0.3.1 | Versi 0.3.2 |
+|---|---|---|
+| Bandwidth limit 10 Mbps, jalur 20 Mbps | 89 % utuh | 94 % |
+| Bandwidth limit 30 Mbps, jalur 20 Mbps | 79 % | 90 % |
+| Bandwidth limit 30 Mbps, jalur 8 Mbps | 65 % | 81 % |
+| Bandwidth limit 30 Mbps, jalur 20 Mbps tanpa macet | 0 % | 98 % |
+| Keterlambatan mouse, separuh gerakannya | 12 sampai 17 ms | 6 sampai 7 ms |
+| Keterlambatan mouse, 90 dari 100 gerakan di bawah | 49 sampai 95 ms | 35 sampai 72 ms |
+| Menyalin gambar 2 MB dari laptop, 0,5 % paket hilang | 4,3 sampai 5 detik | 1,7 detik |
+
+Macet yang berasal dari Wi-Fi sendiri tetap terasa: selama itu tidak ada program yang bisa mengirim apa pun.
+
+Prosesor PC yang penuh (16 prosesor logis, 65 pekerjaan sekaligus). Yang diukur adalah ping dari PC, pergi-pulang:
+
+| Keadaan | Ke router di rumah | Ke laptop di luar, lewat Tailscale |
+|---|---|---|
+| Prosesor longgar | 0,5 ms | 9 ms |
+| Penuh, versi 0.3.1 | 15 sampai 97 ms | 44 sampai 239 ms |
+| Penuh, versi 0.3.2, sejak 2 sampai 4 detik setelah mulai penuh | 0,4 sampai 0,6 ms | 9 sampai 12 ms |
+
+Ketiga tabel terakhir memakai alat ukur sementara yang tidak disimpan di kode. Cara mengulangi yang lain ada di README, bagian "Untuk pengembang". Hasilnya jauh lebih buruk kalau memori kartu grafis dipenuhi program lain, misalnya beberapa render sekaligus. Kartu grafisnya lalu berhenti menjawab semua program, termasuk Rustsec.
 
 ## 10. Keamanan
 

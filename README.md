@@ -81,6 +81,7 @@ Nyalakan **Stats** di menu. Contohnya:
 - Layar terkunci dan jendela izin Windows (UAC) tidak bisa ditampilkan. Jendela program yang berjalan sebagai administrator tampil, tetapi tidak menerima mouse dan keyboard, kecuali Rustsec di PC juga dijalankan sebagai administrator.
 - Setelah PC dinyalakan ulang, seseorang harus masuk ke Windows dulu sebelum Rustsec berjalan.
 - Monitor PC yang dimatikan lewat tombolnya bisa hilang dari Windows, dan tanpa monitor tidak ada gambar. Biarkan menyala, atau atur Windows supaya mematikannya sendiri: yang itu bisa dibangunkan lagi oleh Rustsec.
+- Selama ada yang tersambung, program yang memenuhi prosesor PC mengalah satu tingkat (di Task Manager: Below normal), supaya gambarnya tidak terlambat. Setelah itu prioritasnya dikembalikan.
 - Hanya satu perangkat yang menonton pada satu waktu, dan hanya gamepad pertama yang diteruskan.
 - Versi 0.3 dan sesudahnya tidak bisa tersambung dengan versi 0.2. Perbarui semua perangkat.
 

@@ -99,6 +99,7 @@ async fn the_real_screen_from_end_to_end() {
         pointer: Box::new(|| Some((0, 0))),
         board: None,
         sound: false,
+        room: None,
     };
     let (_, shared, _watching) = visit(pc, false, Prefs::default()).await;
     for _ in 0..time().as_secs() {
@@ -194,6 +195,7 @@ async fn a_painted_pc_for_the_phone() {
         pointer: Box::new(|| Some((0, 0))),
         board: None,
         sound: false,
+        room: None,
     };
     share(host, pc, |text| println!("{text}"), sleep(time())).await;
 }
@@ -221,6 +223,7 @@ async fn the_window_in_use() {
             pointer: Box::new(move || *at.lock().unwrap()),
             board: None,
             sound: false,
+            room: None,
         }
     };
     let was = pointer();
@@ -402,6 +405,7 @@ async fn the_way_to_the_eyes() {
             pointer: Box::new(|| Some((0, 0))),
             board: None,
             sound: false,
+            room: None,
         }
     };
     let (window, shared, _watching) = visit(pc, true, Prefs { sound: false, ..Default::default() }).await;

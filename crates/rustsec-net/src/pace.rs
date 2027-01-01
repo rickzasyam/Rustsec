@@ -39,9 +39,8 @@ pub struct Pace {
     way: VecDeque<Sent>,
     /// Round trips of the last ten seconds; the shortest one is the line without any queue.
     trips: VecDeque<(Instant, f64)>,
-    /// How much later than that the newest pictures were.
-    /// The last one says whether the line was clearly faster than the target speed.
-    extra: VecDeque<(Instant, f64, bool)>,
+    /// How much later than that the newest pictures were, and how long each should have needed.
+    extra: VecDeque<(Instant, f64, f64)>,
     /// What arrived in the last half second, and before that the newest one that is older.
     landed: VecDeque<(Instant, usize)>,
     doubt: Option<Doubt>,
@@ -52,8 +51,11 @@ pub struct Pace {
     refused: Option<Instant>,
     /// Whether a picture has arrived yet: the first one shows how fast the line is.
     tried: bool,
-    /// The newest receipt.
+    /// The newest receipt, and when it last said something new.
     pub got: Got,
+    stirred: Instant,
+    /// So many pictures the viewer's decoder keeps to itself until more come. For the log too.
+    pub keeps: u32,
 }
 
 impl Pace {
@@ -76,6 +78,8 @@ impl Pace {
             refused: None,
             tried: false,
             got: Got::default(),
+            stirred: now,
+            keeps: 0,
         }
     }
 
@@ -105,6 +109,13 @@ impl Pace {
 
     /// `way` is the shortest round trip of a single packet since the last call, if there was one.
     pub fn arrived(&mut self, got: Got, way: Option<Duration>, now: Instant) {
+        if got != self.got {
+            self.stirred = now;
+        }
+        if got.shown > 0 && self.got.shown == 0 {
+            // It may only have been slow to start.
+            self.keeps = 0;
+        }
         self.got = got;
         let (mut newest, mut bytes) = (None, 0);
         self.way.retain(|s| {
@@ -139,7 +150,7 @@ impl Pace {
         // A big picture needs its own time on the line; that is not a queue.
         let own = size as f64 / self.target;
         let late = trip - self.base() - own;
-        self.extra.push_back((now, late, late < own * -0.4));
+        self.extra.push_back((now, late, own));
         if self.way.is_empty() {
             // No need to wait any longer.
             self.doubt.iter_mut().for_each(|d| d.until = d.until.min(now));
@@ -156,7 +167,7 @@ impl Pace {
             }
             self.extra.clear();
             self.next_change = now + Duration::from_secs_f64(0.2 + self.base());
-        } else if self.doubt.is_none() && now >= self.next_change {
+        } else if self.doubt.is_none() {
             self.adjust(now);
         }
     }
@@ -170,9 +181,14 @@ impl Pace {
         let late = self.extra.len() >= 4 && now - self.extra[0].0 >= long && self.extra.iter().all(|e| e.1 > 0.015);
         let landed: usize = self.landed.iter().skip(1).map(|l| l.1).sum();
         let speed = landed as f64 / (now - self.landed[0].0).as_secs_f64().max(0.1);
-        // A quiet screen says nothing about what the line can carry.
+        // Small pictures say nothing about the line: it was not their size that made them late.
+        let (waited, needed) = self.extra.iter().fold((0.0, 0.0), |sum, e| (sum.0 + e.1, sum.1 + e.2));
+        let big = needed > self.extra.len() as f64 * 0.008;
+        // They needed far less time than they should have: the line carries much more.
+        let quick = big && self.extra.len() >= 4 && waited < needed * -0.4;
+        // A quiet screen says nothing either, unless a picture had to wait.
         let refused = self.refused.is_some_and(|r| now - r < Duration::from_millis(500));
-        if !refused && speed < self.target * 0.5 {
+        if !quick && !(refused && big) && speed < self.target * 0.5 {
             return;
         }
         if late {
@@ -181,11 +197,13 @@ impl Pace {
             let way: usize = self.way.iter().map(|s| s.bytes).sum();
             let queue = (way as f64 / speed - self.base()).max(0.0);
             self.doubt = Some(Doubt { until: now + Duration::from_secs_f64(queue), late, speed });
-        } else {
-            // Carefully where the line was full the last time, unless the pictures show that it has recovered.
+        } else if now >= self.next_change {
+            // Carefully where the line was full the last time.
             let near = self.target > self.ceiling * 0.8 && self.target < self.ceiling * 1.2;
-            let quick = self.extra.iter().filter(|e| e.2).count() * 2 > self.extra.len();
-            self.target = (self.target * if near && !quick { 1.005 } else { 1.05 }).min(self.max);
+            self.target = (self.target * if quick { 1.5 } else if near { 1.005 } else { 1.05 }).min(self.max);
+            if quick {
+                self.extra.clear(); // they say nothing about the new speed
+            }
             self.next_change = now + Duration::from_millis(200);
         }
     }
@@ -193,7 +211,9 @@ impl Pace {
     fn overdue(&self, now: Instant) -> bool {
         let Some(oldest) = self.way.iter().find(|s| s.cargo == Cargo::Video) else { return false };
         let age = now.saturating_duration_since(oldest.at).as_secs_f64();
-        !self.tried || age > self.base() * 1.25 + oldest.bytes as f64 / self.target + 0.035
+        // With less than ten milliseconds of the line on the way, it is the receipt that is late.
+        let much = self.way.iter().map(|s| s.bytes).sum::<usize>() as f64 > self.target * 0.01;
+        !self.tried || (much && age > self.base() * 1.25 + oldest.bytes as f64 / self.target + 0.07)
     }
 
     fn clearing(&self, now: Instant) -> bool {
@@ -203,8 +223,15 @@ impl Pace {
     /// False while the line is still busy: skip this picture, the next one will be fresher.
     pub fn picture_fits(&mut self, now: Instant) -> bool {
         self.count_credit(now);
-        // Pictures that still wait for the viewer's decoder.
-        if self.got.video.saturating_sub(self.got.shown) > 2 || self.clearing(now) {
+        let inside = self.got.video.saturating_sub(self.got.shown);
+        let on_the_way = self.way.iter().any(|s| s.cargo == Cargo::Video);
+        if !on_the_way && now.saturating_duration_since(self.stirred) > Duration::from_millis(200) {
+            // All are there and still nothing happens: these only come out when more go in. No
+            // standard lets a decoder keep more than sixteen.
+            self.keeps = inside.min(16);
+        }
+        // The others still wait for the viewer's decoder.
+        if inside > self.keeps + 2 || self.clearing(now) {
             return false;
         }
         let fits = !self.overdue(now) && (!self.limited() || self.credit >= 0.0);
@@ -460,7 +487,7 @@ mod tests {
         sim.run(&mut pace, 5, ALWAYS_SMOOTH, false);
         assert!(pace.target_kbps() < 3_500, "{}", pace.target_kbps());
         sim.kbps = 30_000.0;
-        sim.run(&mut pace, 7, ALWAYS_SMOOTH, false);
+        sim.run(&mut pace, 2, ALWAYS_SMOOTH, false);
         assert_eq!(pace.target_kbps(), 10_000);
     }
 
@@ -495,6 +522,57 @@ mod tests {
         assert!(!pace.picture_fits(now + 31 * MS));
         pace.arrived(Got { video: 6, tiles: 0, shown: 4 }, None, now + 40 * MS);
         assert!(pace.picture_fits(now + 41 * MS));
+    }
+
+    /// Sixty pictures a second for a decoder that needs `start` ms to get going and `work` ms for each, and
+    /// gives one out only when `keeps` more have come. Returns how many came out in each second, and how
+    /// many were in there at most during the last one.
+    fn decode(start: u32, work: u32, keeps: u32, seconds: u32) -> (Vec<u32>, u32) {
+        const WAY: u32 = 10;
+        let begun = Instant::now();
+        let mut pace = Pace::new(30_000, 2 * WAY * MS, begun);
+        let (mut line, mut receipts, mut got) = (VecDeque::new(), VecDeque::new(), Got::default());
+        let (mut id, mut next, mut done, mut free_at, mut most) = (0, 0.0, 0, start, 0);
+        let mut out = vec![0; seconds as usize];
+        for ms in 0..seconds * 1000 {
+            let now = begun + ms * MS;
+            while let Some((_, got)) = receipts.pop_front_if(|r: &mut (u32, Got)| r.0 <= ms) {
+                pace.arrived(got, None, now);
+            }
+            if f64::from(ms) >= next && pace.picture_fits(now) {
+                id += 1;
+                pace.sent(Cargo::Video, id, 5_000, now);
+                line.push_back((ms + WAY, id));
+                next = f64::max(next + 1000.0 / 60.0, f64::from(ms));
+            }
+            let before = got;
+            if let Some((_, id)) = line.pop_front_if(|l: &mut (u32, u32)| l.0 <= ms) {
+                got.video = id;
+            }
+            if done < got.video && ms >= free_at {
+                done += 1;
+                free_at = ms + work;
+                got.shown = done.saturating_sub(keeps);
+            }
+            if got != before {
+                out[ms as usize / 1000] += got.shown - before.shown;
+                receipts.push_back((ms + WAY, got));
+            }
+            if ms >= (seconds - 1) * 1000 {
+                most = most.max(got.video - got.shown);
+            }
+        }
+        (out, most)
+    }
+
+    #[test]
+    fn a_decoder_that_keeps_pictures_back_gets_enough_to_go_on() {
+        for keeps in [0, 1, 2, 3, 5, 9] {
+            let (out, _) = decode(30, 5, keeps, 4);
+            assert!(out[3] >= 58, "it keeps {keeps}: {out:?} came out");
+        }
+        let (out, most) = decode(1500, 25, 0, 5);
+        assert!(out[4] >= 38 && most <= 4, "a slow one needs fewer, not more: {out:?}, {most} were waiting");
     }
 
     #[test]
@@ -533,5 +611,51 @@ mod tests {
         assert!(!pace.picture_fits(now + 300 * MS), "the line is stuck");
         pace.arrived(Got { video: 2, tiles: 0, shown: 2 }, None, now + 310 * MS);
         assert!(pace.picture_fits(now + 311 * MS));
+    }
+
+    #[test]
+    fn a_quiet_screen_on_bad_wifi_leaves_the_line_open_for_the_next_window() {
+        for (shaky, least) in [(60, 58), (120, 58), (250, 45)] {
+            let mut sim = Sim::new(25_000.0);
+            sim.way = 5 * MS;
+            sim.need = vec![0.05];
+            let mut pace = Pace::new(10_000, 10 * MS, sim.now);
+            sim.run(&mut pace, 2, ALWAYS_SHARP, false);
+            for second in 0..30 {
+                sim.shaky = shaky * MS - sim.shaky; // every other second
+                sim.run(&mut pace, 1, ALWAYS_SHARP, false);
+                assert_eq!(pace.target_kbps(), 10_000, "up to {shaky} ms late, second {second}");
+                assert!(sim.sizes.len() >= least, "only {} pictures, up to {shaky} ms late", sim.sizes.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_limit_above_what_the_line_carries_hardly_costs_pictures() {
+        for kbps in [14_000, 17_000, 20_000, 23_000] {
+            let mut sim = Sim::new(kbps as f64);
+            sim.way = 5 * MS;
+            let mut pace = Pace::new(30_000, 10 * MS, sim.now);
+            sim.need = vec![0.02];
+            sim.run(&mut pace, 3, 6_000, false);
+            sim.need = vec![1.0];
+            sim.run(&mut pace, 1, 6_000, false);
+            sim.run(&mut pace, 4, 6_000, false);
+            assert!(sim.sizes.len() >= 230, "only {} pictures in 4 seconds at {kbps} kbps", sim.sizes.len());
+            assert!(sim.p95() < 60.0, "a queue built up at {kbps} kbps: {} ms", sim.p95());
+        }
+    }
+
+    #[test]
+    fn a_short_pause_of_the_radio_costs_no_picture() {
+        let mut sim = Sim::new(20_000.0);
+        sim.way = 5 * MS;
+        let mut pace = Pace::new(10_000, 10 * MS, sim.now);
+        sim.run(&mut pace, 1, ALWAYS_SHARP, false);
+        for _ in 0..10 {
+            sim.free_at = sim.now + 80 * MS;
+            sim.run(&mut pace, 1, ALWAYS_SHARP, false);
+            assert_eq!(sim.sizes.len(), 60);
+        }
     }
 }

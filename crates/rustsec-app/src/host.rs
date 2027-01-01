@@ -7,6 +7,7 @@ use anyhow::Result;
 use rustsec_capture::display::Resized;
 use rustsec_capture::dxgi::{Capturer, Screen};
 use rustsec_capture::input::Injector;
+use rustsec_capture::room::Room;
 use rustsec_net::link::{Event, Host, Lane, Link, LinkTx};
 use rustsec_net::pace::Pace;
 use rustsec_protocol::wire::*;
@@ -33,6 +34,7 @@ pub struct Pc<S> {
     pub pointer: Pointer,
     pub board: Option<Box<dyn Board + Send>>,
     pub sound: bool,
+    pub room: Option<Room>,
 }
 
 pub fn this_pc() -> Pc<Capturer> {
@@ -57,6 +59,7 @@ pub fn this_pc() -> Pc<Capturer> {
         }),
         board: Some(Box::new(clip::ThisPc)),
         sound: true,
+        room: Some(Room::keep()),
     }
 }
 
@@ -124,6 +127,7 @@ struct On {
     /// The last sign of life. A viewer sends receipts all the time.
     heard: Instant,
     pointer: Pointer,
+    room: Option<Room>,
     tracker: MotionTracker,
     /// Since when the viewer moves a mouse that cannot be seen here.
     unseen: Option<Instant>,
@@ -168,7 +172,7 @@ impl On {
                 clip::share(board, false, arrivals, on, |copy| _ = to(Lane::Clipboard, &[copy]));
             });
         }
-        Self { control, injector, copies, heard: Instant::now(), pointer: pc.pointer, tracker: MotionTracker::default(), unseen: None, pushed: false, cursor: None, rumble: (0, 0) }
+        Self { control, injector, copies, heard: Instant::now(), pointer: pc.pointer, room: pc.room, tracker: MotionTracker::default(), unseen: None, pushed: false, cursor: None, rumble: (0, 0) }
     }
 
     fn take(&mut self, event: Event, host: &Host) {
@@ -198,7 +202,9 @@ impl On {
                     let line: String = line.chars().filter(|c| !c.is_control()).take(300).collect();
                     let pace = self.control.pace.lock().unwrap();
                     let (full, longer) = pace.doubts;
-                    tracing::info!("the viewer sees: {line} | line {} kbps, {full}x full, {longer}x only a longer way", pace.target_kbps());
+                    let wait = self.room.as_ref().map_or(0, Room::waiting);
+                    let (kbps, keeps) = (pace.target_kbps(), pace.keeps);
+                    tracing::info!("the viewer sees: {line} | line {kbps} kbps, {full}x full, {longer}x only a longer way, its decoder keeps {keeps}, {wait} heavy programs wait");
                 }
                 Some(ToHost::Hello(_)) | None => {}
             },
@@ -397,6 +403,7 @@ pub mod tests {
                 pointer: Box::new(move || *pointer.lock().unwrap()),
                 board: Some(Box::new(self.board.clone())),
                 sound: false,
+                room: None,
             }
         }
 

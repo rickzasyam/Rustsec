@@ -310,9 +310,9 @@ mod tests {
     }
 
     /// Sends 60 pictures a second plus exact tiles over a simulated line, the way the host does.
-    /// Returns how many milliseconds late the pictures were (sorted) and how many arrived.
-    async fn pictures(name: &str, line: Line, max_kbps: u32) -> (Vec<f64>, usize) {
-        const SECONDS: u32 = 6;
+    /// Returns how many milliseconds late the pictures were (sorted), how many arrived, and how late
+    /// 95 % of the mouse movements were at most.
+    async fn pictures(name: &str, line: Line, max_kbps: u32, seconds: u32) -> (Vec<f64>, usize, f64) {
         let (pc, laptop) = plug_in(line, Line { kbps: 10_000, ..line });
         let known = MemoryLookup::new();
         let id = SecretKey::from_bytes(&Account::from_secret("mine").host_key(&PC)).public();
@@ -322,18 +322,31 @@ mod tests {
         let (link, server) = tokio::join!(client.connect(&PC, &[]), host.accept());
         let (mut link, mut server) = (link.unwrap(), server.unwrap());
         let eyes = Eyes::new();
+        let (moves, motions) = watch::channel(Motion::default());
+        let (mut mouse, mut newest) = (vec![], 0);
 
         let sending = async {
             let mut pace = Pace::new(max_kbps, server.tx.path().unwrap().rtt, Instant::now());
-            let mut tick = interval(Duration::from_micros(16_667));
+            let (mut tick, mut hand) = (interval(Duration::from_micros(16_667)), interval(8 * MS));
             let (mut id, mut batch, mut ticks) = (0u32, 0u32, 0);
-            while ticks < 60 * SECONDS {
+            while ticks < 60 * seconds {
                 tokio::select! {
                     event = server.recv() => if let Some(Event::Datagram(d)) = event {
-                        if let Some(Quick::Got(got)) = decode(&d) {
-                            pace.arrived(got, host.way(), Instant::now());
-                            host.pace(&pace);
+                        match decode(&d) {
+                            Some(Quick::Got(got)) => {
+                                pace.arrived(got, host.way(), Instant::now());
+                                host.pace(&pace);
+                            }
+                            Some(Quick::Motion(m)) if m.seq > newest => {
+                                newest = m.seq;
+                                mouse.push((eyes.start.elapsed().as_micros() as u32 - m.seq) as f64 / 1000.0);
+                            }
+                            _ => {}
                         }
+                    },
+                    // The mouse rests for a second, then it moves for a second.
+                    _ = hand.tick() => if eyes.start.elapsed().as_secs() % 2 == 1 {
+                        moves.send_replace(Motion { seq: eyes.start.elapsed().as_micros() as u32, ..Motion::default() });
                     },
                     _ = tick.tick() => {
                         ticks += 1;
@@ -356,16 +369,18 @@ mod tests {
                 }
             }
         };
-        let ((_acts, acts), (_motions, motions)) = (unbounded_channel(), watch::channel(Motion::default()));
+        let (_acts, acts) = unbounded_channel();
         let mut hands = Hands { acts, motions };
         tokio::select! { _ = sending => {}, _ = session(&mut link, &eyes, &mut hands) => panic!("the line died") }
+        mouse.sort_by(f64::total_cmp);
+        let mouse = mouse[mouse.len() * 95 / 100];
         let mut late = eyes.late.into_inner().unwrap();
         let (got, first) = (late.len(), late[0]);
         let mut late = late.split_off(60.min(got / 4));
         late.sort_by(f64::total_cmp);
         let at = |p: usize| late[late.len() * p / 100];
-        println!("{name:<28} {got:>4} pictures, ms late: median {:>5.1} p95 {:>5.1} p99 {:>5.1}, first {first:.0}", at(50), at(95), at(99));
-        (late, got)
+        println!("{name:<30} {got:>4} pictures, ms late: median {:>5.1} p95 {:>5.1} p99 {:>5.1}, first {first:.0}, mouse p95 {mouse:.1}", at(50), at(95), at(99));
+        (late, got, mouse)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -373,14 +388,17 @@ mod tests {
         let home = Line { kbps: 30_000, one_way_ms: 15, queue_ms: 150, loss: 0.0 };
         // This measures real time, and something else may keep the computer busy.
         for _ in 0..3 {
-            let (good, wifi, slow, fast) = tokio::join!(
-                pictures("30 Mbps", home, 10_000),
-                pictures("30 Mbps, 3 % lost", Line { loss: 0.03, ..home }, 10_000),
-                pictures("6 Mbps, slow router, 1 % lost", Line { kbps: 6_000, queue_ms: 400, loss: 0.01, ..home }, 10_000),
-                pictures("100 Mbps, 40 Mbps wanted", Line { kbps: 100_000, one_way_ms: 5, ..home }, 40_000),
+            let (good, wifi, slow, fast, quiet) = tokio::join!(
+                pictures("30 Mbps", home, 10_000, 6),
+                pictures("30 Mbps, 3 % lost", Line { loss: 0.03, ..home }, 10_000, 6),
+                pictures("6 Mbps, slow router, 1 % lost", Line { kbps: 6_000, queue_ms: 400, loss: 0.01, ..home }, 10_000, 6),
+                pictures("100 Mbps, 40 Mbps wanted", Line { kbps: 100_000, one_way_ms: 5, ..home }, 40_000, 6),
+                pictures("a quiet screen, 2 % lost", Line { one_way_ms: 5, loss: 0.02, ..home }, 100, 10),
             );
-            let fine = |(late, got): (Vec<f64>, usize), p95: f64, least: usize| late[late.len() * 95 / 100] < p95 && got > least;
-            if fine(good, 35.0, 340) && fine(wifi, 80.0, 320) && fine(slow, 140.0, 150) && fine(fast, 25.0, 340) {
+            // Little goes over the line, but what goes must not wait.
+            let mouse = quiet.2 < 12.0;
+            let fine = |(late, got, _): (Vec<f64>, usize, f64), p95: f64, least: usize| late[late.len() * 95 / 100] < p95 && got > least;
+            if mouse && fine(good, 35.0, 340) && fine(wifi, 80.0, 320) && fine(slow, 140.0, 150) && fine(fast, 25.0, 340) {
                 return;
             }
         }

@@ -8,7 +8,7 @@ use iroh::endpoint::{
     RecvStream, RelayMode, RttEstimator, SendStream,
 };
 use iroh::{Endpoint, EndpointAddr, SecretKey, TransportAddr};
-use noq_proto::congestion::Bbr3Config;
+use noq_proto::congestion::CubicConfig;
 use rustsec_protocol::account::{Account, DeviceId};
 use std::fmt;
 use std::net::SocketAddr;
@@ -284,7 +284,10 @@ pub struct Client {
 
 impl Client {
     pub async fn new(account: Account, reach: Reach) -> Result<Self> {
-        Ok(Self { endpoint: endpoint(reach.clone(), SecretKey::generate(), 0, Arc::new(Bbr3Config::default())).await?, account, reach })
+        // Not BBR: it takes the little that leaves this side for all that the line can carry, and
+        // then the mouse and the receipts have to wait.
+        let control = Arc::new(CubicConfig::default());
+        Ok(Self { endpoint: endpoint(reach.clone(), SecretKey::generate(), 0, control).await?, account, reach })
     }
 
     pub fn directory(&self) -> Result<Directory> {

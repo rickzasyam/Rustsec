@@ -5,9 +5,10 @@ use serde::Deserialize;
 use std::io::Write;
 use std::process::Command;
 use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_FLUSH};
 
-pub const CURRENT_VERSION_CODE: u32 = 21;
-pub const CURRENT_VERSION_NAME: &str = "0.3.1";
+pub const CURRENT_VERSION_CODE: u32 = 22;
+pub const CURRENT_VERSION_NAME: &str = "0.3.2";
 
 const NEWS: &str = "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/version-win.json";
 
@@ -82,6 +83,10 @@ pub fn restart() -> Result<()> {
 /// Removes what an update left behind.
 pub fn clean_up() {
     if let Ok(exe) = std::env::current_exe() {
+        if exe.with_extension("exe.old").exists() {
+            // Windows remembers the logo of a program that has a shortcut, and would show the old one on the taskbar.
+            unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_FLUSH, None, None) };
+        }
         for rest in ["exe.old", "exe.new"] {
             let _ = std::fs::remove_file(exe.with_extension(rest));
         }

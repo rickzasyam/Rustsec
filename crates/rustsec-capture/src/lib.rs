@@ -8,6 +8,7 @@ pub mod gpu_convert;
 pub mod hw_decoder;
 pub mod hw_encoder;
 pub mod input;
+pub mod room;
 pub mod scene;
 pub mod tiles;
 pub mod vigem;
