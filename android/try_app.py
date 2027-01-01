@@ -104,6 +104,10 @@ def try_app(published, new):
     listed = lambda: {"Online", "On this network"} & {view[0] for view in views()}
     until("the PC is on the list", lambda: listed() or press("Reload"), 120)
     snap("2-computers")
+    press("Settings")
+    until("the settings", lambda: "Constant FPS (fast games)" in {view[0] for view in views()})
+    snap("2-settings")
+    press("Computers")
     press("Connect")
     said("H264 is on the screen")
     until("it looks right", lambda: shows(RED, GREEN, BLUE, WHITE), 20)
@@ -116,6 +120,9 @@ def try_app(published, new):
     said("the text is here")
     adb("shell", "input", "keyevent", "BACK")
     snap("5-menu")
+    press("Quick keys")
+    until("the quick keys", lambda: "Alt + Tab" in {view[0] for view in views()})
+    snap("5-quick-keys")
     press("Disconnect")
     until("the list again", lambda: "Computers" in {view[0] for view in views()})
     if pc.wait(100):
