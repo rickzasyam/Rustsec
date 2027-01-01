@@ -119,10 +119,9 @@ def try_app(published, new):
     adb("shell", "input", "text", r"it\'s")
     said("the text is here")
     adb("shell", "input", "keyevent", "BACK")
-    snap("5-menu")
     press("Quick keys")
     until("the quick keys", lambda: "Alt + Tab" in {view[0] for view in views()})
-    snap("5-quick-keys")
+    snap("5-menu")
     press("Disconnect")
     until("the list again", lambda: "Computers" in {view[0] for view in views()})
     if pc.wait(100):

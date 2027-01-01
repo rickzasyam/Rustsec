@@ -159,6 +159,7 @@ class MainActivity : AppCompatActivity() {
         wrap.addView(picture(R.drawable.logo, 64))
         wrap.addView(label("Rustsec", 34f).apply {
             typeface = LIGHT
+            gravity = Gravity.CENTER
             setPadding(0, dp(12), 0, dp(4))
         })
         wrap.addView(label("Sign in with the same account as on your PC.", 14f, GREY).apply {
@@ -525,7 +526,10 @@ class MainActivity : AppCompatActivity() {
             background = touchable(null)
             layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
             addView(picture(icon, 22, colour = shown))
-            addView(label(name, 12f, shown).apply { setPadding(0, dp(4), 0, 0) })
+            addView(label(name, 12f, shown).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(4), 0, 0)
+            })
             setOnClickListener { onClick() }
         }
 
