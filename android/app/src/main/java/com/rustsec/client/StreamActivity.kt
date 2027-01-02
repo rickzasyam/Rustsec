@@ -157,6 +157,21 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         }
         root.addView(statsStrip)
 
+        // What the user should know besides the picture. It can stay for long: under the menu, and where no keyboard covers it
+        statusBanner = label("", 14f).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            background = box(DARK, EDGE, 8)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                setMargins(dp(56), dp(34), dp(56), 0)
+            }
+        }
+        root.addView(statusBanner)
+
         // 3. Darkens the picture while the menu is open; a tap outside closes it
         menuScrim = FrameLayout(this).apply {
             setBackgroundColor(Color.argb(115, 0, 0, 0))
@@ -294,19 +309,6 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
             }
         }
         root.addView(hiddenToastBanner)
-
-        // What the user should know while there is no picture, or a frozen one
-        statusBanner = label("", 14f).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(18), dp(12), dp(18), dp(12))
-            background = box(DARK, EDGE, 8)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
-        }
-        root.addView(statusBanner)
 
         setContentView(root)
 
