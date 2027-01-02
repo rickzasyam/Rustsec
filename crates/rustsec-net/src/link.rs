@@ -77,8 +77,8 @@ pub enum Reach {
 #[derive(Debug, Clone)]
 struct Live {
     speed: Arc<AtomicU64>,
-    /// See [`Host::way`], in microseconds.
-    way: Arc<AtomicU64>,
+    /// See [`Host::packets`].
+    packets: Arc<std::sync::Mutex<Vec<(Instant, Duration)>>>,
     rtt: f64,
 }
 
@@ -93,7 +93,11 @@ impl Controller for Live {
         self.rtt = rtt.get().as_secs_f64();
         // Small ones may only test another way, or are answered late.
         if bytes > 1000 {
-            self.way.fetch_min((now - sent).as_micros() as u64, Relaxed);
+            let mut packets = self.packets.lock().unwrap();
+            if packets.len() == 10_000 {
+                packets.clear(); // nobody asks
+            }
+            packets.push((sent, now - sent));
         }
     }
     fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: bool, _: u64, _: u64) {}
@@ -164,7 +168,7 @@ pub struct Host {
     account: Account,
     device: DeviceId,
     speed: Arc<AtomicU64>,
-    way: Arc<AtomicU64>,
+    packets: Arc<std::sync::Mutex<Vec<(Instant, Duration)>>>,
     links: mpsc::Receiver<Link>,
     tasks: JoinSet<()>,
 }
@@ -172,8 +176,8 @@ pub struct Host {
 impl Host {
     pub async fn bind(account: Account, device: &DeviceId, port: u16, reach: Reach) -> Result<Self> {
         let speed = Arc::new(AtomicU64::new(10_000_000 / 8 * 5));
-        let way = Arc::new(AtomicU64::new(u64::MAX));
-        let control = Arc::new(Live { speed: speed.clone(), way: way.clone(), rtt: 0.1 });
+        let packets = Arc::default();
+        let control = Arc::new(Live { speed: speed.clone(), packets: Arc::clone(&packets), rtt: 0.1 });
         let key = SecretKey::from_bytes(&account.host_key(device));
         let endpoint = endpoint(reach, key, port, control).await?;
         let (tx, links) = mpsc::channel(4);
@@ -199,7 +203,7 @@ impl Host {
                 });
             }
         });
-        Ok(Self { endpoint, account, device: *device, speed, way, links, tasks })
+        Ok(Self { endpoint, account, device: *device, speed, packets, links, tasks })
     }
 
     /// Makes the PC easy to find: calls out on the home network and keeps it on the user's list.
@@ -234,11 +238,10 @@ impl Host {
         self.speed.store((pace.target_kbps() as f64 * 125.0 * times) as u64, Relaxed);
     }
 
-    /// The shortest round trip of a packet since the last call. Whole pictures take longer, because
-    /// the line needs time for each of their packets.
-    pub fn way(&self) -> Option<Duration> {
-        let way = self.way.swap(u64::MAX, Relaxed);
-        (way < u64::MAX).then(|| Duration::from_micros(way))
+    /// The packets that were answered since the last call: when each left, and its round trip. Whole
+    /// pictures take longer, because the line needs time for each of their packets.
+    pub fn packets(&self) -> Vec<(Instant, Duration)> {
+        std::mem::take(&mut self.packets.lock().unwrap())
     }
 
     pub fn port(&self) -> u16 {

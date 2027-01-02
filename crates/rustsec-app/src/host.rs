@@ -186,7 +186,7 @@ impl On {
                 Some(Quick::Motion(motion)) => self.moved(motion),
                 Some(Quick::Got(got)) => {
                     let mut pace = self.control.pace.lock().unwrap();
-                    pace.arrived(got, host.way(), Instant::now());
+                    pace.arrived(got, host.packets(), Instant::now());
                     host.pace(&pace);
                 }
                 _ => {}

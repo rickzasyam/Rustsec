@@ -39,8 +39,11 @@ pub struct Pace {
     way: VecDeque<Sent>,
     /// Round trips of the last ten seconds; the shortest one is the line without any queue.
     trips: VecDeque<(Instant, f64)>,
-    /// How much later than that the newest pictures were, and how long each should have needed.
-    extra: VecDeque<(Instant, f64, f64)>,
+    /// Answered packets that left since the oldest on the way did: when, and their round trips.
+    packets: Vec<(Instant, Duration)>,
+    /// How much later than that the newest pictures were, how long each should have needed, and how
+    /// long it took from its first packet to its last.
+    extra: VecDeque<(Instant, f64, f64, f64)>,
     /// What arrived in the last half second, and before that the newest one that is older.
     landed: VecDeque<(Instant, usize)>,
     doubt: Option<Doubt>,
@@ -70,6 +73,7 @@ impl Pace {
             counted: now,
             way: VecDeque::new(),
             trips: VecDeque::from([(now, trip.as_secs_f64())]),
+            packets: Vec::new(),
             extra: VecDeque::new(),
             landed: VecDeque::new(),
             doubt: None,
@@ -107,8 +111,8 @@ impl Pace {
         self.way.push_back(Sent { cargo, id, bytes, at: now });
     }
 
-    /// `way` is the shortest round trip of a single packet since the last call, if there was one.
-    pub fn arrived(&mut self, got: Got, way: Option<Duration>, now: Instant) {
+    /// `packets`: when each one left that was answered since the last call, and its round trip.
+    pub fn arrived(&mut self, got: Got, packets: impl IntoIterator<Item = (Instant, Duration)>, now: Instant) {
         if got != self.got {
             self.stirred = now;
         }
@@ -119,6 +123,7 @@ impl Pace {
         // What has come out was not kept.
         self.keeps = self.keeps.min(got.video.saturating_sub(got.shown));
         self.got = got;
+        self.packets.extend(packets);
         let (mut newest, mut bytes) = (None, 0);
         self.way.retain(|s| {
             let here = s.id <= if s.cargo == Cargo::Video { got.video } else { got.tiles };
@@ -131,19 +136,24 @@ impl Pace {
             }
             !here
         });
+        let first = newest.and_then(|(left, _)| self.packets.iter().filter(|p| p.0 >= left).min()).map(|p| p.1);
+        let oldest = self.way.front().map_or(now, |s| s.at);
+        self.packets.retain(|p| p.0 >= oldest);
         let Some((left, size)) = newest else { return };
         let trip = now.saturating_duration_since(left).as_secs_f64();
-        if !self.tried {
-            self.tried = true;
-            let took = trip - self.base();
-            if took > 0.05 {
-                self.target = self.target.min(size as f64 / took);
-            }
-        }
-        let way = way.map_or(trip, |w| trip.min(w.as_secs_f64()));
+        let way = first.map_or(trip, |w| trip.min(w.as_secs_f64()));
         self.trips.push_back((now, way));
         while self.trips.front().is_some_and(|t| now - t.0 > Duration::from_secs(10)) {
             self.trips.pop_front();
+        }
+        // A radio that slept holds up the first packet. The ones behind it show how wide the line is.
+        let took = trip - if first.is_some() { way } else { self.base() };
+        if !self.tried {
+            self.tried = true;
+            if took > 0.01 {
+                self.ceiling = size as f64 / took;
+                self.target = self.target.min(self.ceiling * 0.85);
+            }
         }
         self.landed.push_back((now, bytes));
         while self.landed.len() > 2 && now - self.landed[1].0 > Duration::from_millis(500) {
@@ -152,7 +162,7 @@ impl Pace {
         // A big picture needs its own time on the line; that is not a queue.
         let own = size as f64 / self.target;
         let late = trip - self.base() - own;
-        self.extra.push_back((now, late, own));
+        self.extra.push_back((now, late, own, took));
         if self.way.is_empty() {
             // No need to wait any longer.
             self.doubt.iter_mut().for_each(|d| d.until = d.until.min(now));
@@ -180,14 +190,33 @@ impl Pace {
         while self.extra.len() > 4 && now - self.extra[1].0 >= long {
             self.extra.pop_front();
         }
-        let late = self.extra.len() >= 4 && now - self.extra[0].0 >= long && self.extra.iter().all(|e| e.1 > 0.015);
         let landed: usize = self.landed.iter().skip(1).map(|l| l.1).sum();
         let speed = landed as f64 / (now - self.landed[0].0).as_secs_f64().max(0.1);
         // Small pictures say nothing about the line: it was not their size that made them late.
-        let (waited, needed) = self.extra.iter().fold((0.0, 0.0), |sum, e| (sum.0 + e.1, sum.1 + e.2));
-        let big = needed > self.extra.len() as f64 * 0.008;
-        // They needed far less time than they should have: the line carries much more.
-        let quick = big && self.extra.len() >= 4 && waited < needed * -0.4;
+        let pictures = self.extra.len() as f64;
+        let (waited, needed, took) = self.extra.iter().fold((0.0, 0.0, 0.0), |sum, e| (sum.0 + e.1, sum.1 + e.2, sum.2 + e.3));
+        let big = needed > pictures * 0.005;
+        // Once their first packet was there, the rest came much faster than the line should allow. So
+        // it is wide, and what makes them late is a radio that sleeps, unless they are very late.
+        // One packet less, though it is the second one that is answered first: two would be exact, but
+        // then a speed that was guessed far too low stays low for much longer.
+        let rest = needed - pictures * 1200.0 / self.target;
+        let wide = big && took < rest * 0.65;
+        let most = if wide { 0.05 } else { 0.015 };
+        let late = self.extra.len() >= 4 && now - self.extra[0].0 >= long && self.extra.iter().all(|e| e.1 > most);
+        // They needed far less time than they should have: the line carries much more. Of smaller
+        // ones, the first packet is too large a part to tell. Where the line was full, being wide is
+        // not enough: what gathers while a radio sleeps comes out at once.
+        let unknown = self.doubts.0 == 0 || self.target < self.ceiling * 0.5;
+        let quick = self.extra.len() >= 4 && (needed > pictures * 0.008 && waited < needed * -0.4 || wide && unknown);
+        let speed = if late && took > rest {
+            // They filled the line, but the half second may have begun when it was idle.
+            let since = self.extra[0].0;
+            let busy: usize = self.landed.iter().filter(|l| l.0 > since).map(|l| l.1).sum();
+            speed.max(busy as f64 / (now - since).as_secs_f64())
+        } else {
+            speed
+        };
         // A quiet screen says nothing either, unless a picture had to wait.
         let refused = self.refused.is_some_and(|r| now - r < Duration::from_millis(500));
         if !quick && !(refused && big) && speed < self.target * 0.5 {
@@ -289,11 +318,12 @@ mod tests {
         late_every: u32,
         /// How long a packet travels, each way.
         way: Duration,
-        /// Up to this much longer, now and then: Wi-Fi.
+        /// Up to this much longer, now and then: Wi-Fi. What comes behind cannot overtake.
         shaky: Duration,
+        through: Instant,
         dice: StdRng,
-        /// When it is there and the PC knows, what it is, and the round trip of its first packet.
-        on_the_way: VecDeque<(Instant, Cargo, u32, Duration)>,
+        /// When it is there and the PC knows, what it is, and its first packet.
+        on_the_way: VecDeque<(Instant, Cargo, u32, (Instant, Duration))>,
         have: (u32, u32),
         next: (u32, u32),
         delays: Vec<f64>,
@@ -308,7 +338,7 @@ mod tests {
     impl Sim {
         fn new(kbps: f64) -> Self {
             let now = Instant::now();
-            Sim { now, free_at: now, kbps, late_every: 0, way: 15 * MS, shaky: Duration::ZERO, dice: StdRng::seed_from_u64(5), on_the_way: VecDeque::new(), have: (0, 0), next: (0, 0), delays: vec![], sizes: vec![], last: now, gaps: 0, need: vec![1.0] }
+            Sim { now, free_at: now, kbps, late_every: 0, way: 15 * MS, shaky: Duration::ZERO, through: now, dice: StdRng::seed_from_u64(5), on_the_way: VecDeque::new(), have: (0, 0), next: (0, 0), delays: vec![], sizes: vec![], last: now, gaps: 0, need: vec![1.0] }
         }
 
         fn send(&mut self, pace: &mut Pace, cargo: Cargo, bytes: usize) {
@@ -320,15 +350,16 @@ mod tests {
             self.free_at = begun + needs(bytes);
             let lost = self.late_every > 0 && *id % self.late_every == 0;
             let shaky = self.shaky.mul_f64(self.dice.gen());
-            let first = begun + needs(bytes.min(1200)) + 2 * self.way + shaky - self.now;
-            let at = self.free_at + self.way + shaky + if lost { 40 * MS } else { Duration::ZERO };
+            let first = (begun + needs(bytes.min(2400)) + self.way + shaky).max(self.through) + self.way - self.now; // every second packet is answered
+            self.through = self.through.max(self.free_at + self.way + shaky);
+            let at = self.through + if lost { 40 * MS } else { Duration::ZERO };
             if cargo == Cargo::Video {
                 self.delays.push((at - self.now).as_secs_f64() * 1000.0);
                 self.sizes.push(bytes);
             }
             // One lane is in order: a late picture holds up the ones behind it.
             let at = self.on_the_way.iter().filter(|w| w.1 == cargo).map(|w| w.0).fold(at + self.way, Instant::max);
-            self.on_the_way.push_back((at, cargo, *id, first));
+            self.on_the_way.push_back((at, cargo, *id, (self.now, first)));
             if cargo == Cargo::Video {
                 self.gaps += u32::from(at - self.last > 25 * MS);
                 self.last = at;
@@ -388,10 +419,10 @@ mod tests {
         sim.way = 6 * MS;
         let mut pace = Pace::new(30_000, 12 * MS, sim.now);
         sim.run(&mut pace, 3, ALWAYS_SHARP, false);
-        for way in [16, 25, 9] {
+        for (way, least) in [(16, 290), (25, 290), (9, 290), (80, 270)] {
             sim.way = way * MS;
             sim.run(&mut pace, 5, ALWAYS_SHARP, false);
-            assert!(sim.sizes.len() >= 290, "only {} pictures in 5 seconds with {way} ms each way", sim.sizes.len());
+            assert!(sim.sizes.len() >= least, "only {} pictures in 5 seconds with {way} ms each way", sim.sizes.len());
             assert_eq!(pace.encoder_kbps(ALWAYS_SHARP), 30_000, "{way} ms each way");
         }
         assert_eq!(pace.doubts.0, 0, "the log would blame the line");
@@ -407,6 +438,156 @@ mod tests {
             sim.run(&mut pace, 20, ALWAYS_SHARP, false);
             assert!(sim.sizes.len() >= 1160, "only {} pictures in 20 seconds, up to {shaky} ms late", sim.sizes.len());
         }
+    }
+
+    #[test]
+    fn shaky_wifi_hardly_costs_quality_or_pictures() {
+        for shaky in [60, 80] {
+            let mut sim = Sim::new(25_000.0);
+            sim.way = 5 * MS;
+            sim.shaky = shaky * MS;
+            let mut pace = Pace::new(30_000, 10 * MS, sim.now);
+            sim.run(&mut pace, 20, 6_000, false);
+            assert!(sim.sizes.len() >= 1150, "only {} pictures in 20 seconds, up to {shaky} ms late", sim.sizes.len());
+            assert!(sim.kbps_used(20) > 12_000.0, "wasted the line: {}, up to {shaky} ms late", sim.kbps_used(20));
+        }
+    }
+
+    #[test]
+    fn a_speed_that_was_guessed_far_too_low_is_made_good_on_shaky_wifi() {
+        for shaky in [0, 40, 60] {
+            let mut sim = Sim::new(1_900.0);
+            sim.way = 5 * MS;
+            let mut pace = Pace::new(30_000, 10 * MS, sim.now);
+            sim.send(&mut pace, Cargo::Video, 70_000);
+            sim.need = vec![0.02];
+            sim.run(&mut pace, 1, 6_000, false);
+            assert!(pace.target_kbps() < 2_000, "{} after a slow first picture", pace.target_kbps());
+            (sim.kbps, sim.shaky) = (25_000.0, shaky * MS);
+            sim.need = [vec![0.1; 110], vec![1.5; 10]].concat(); // every two seconds a window pops up
+            sim.run(&mut pace, 10, 6_000, false);
+            assert!(pace.target_kbps() > 10_000, "still {}, up to {shaky} ms late", pace.target_kbps());
+        }
+    }
+
+    #[test]
+    fn a_speed_that_was_guessed_too_high_makes_no_lasting_queue() {
+        let mut sim = Sim::new(8_000.0);
+        sim.way = 5 * MS;
+        let mut pace = Pace::new(30_000, 10 * MS, sim.now);
+        pace.tried = true;
+        sim.need = vec![0.4];
+        sim.run(&mut pace, 5, 6_000, false);
+        sim.run(&mut pace, 10, 6_000, false);
+        assert!(sim.sizes.len() >= 570, "only {} pictures in 10 seconds", sim.sizes.len());
+        assert!(sim.p95() < 60.0, "a queue stayed: {} ms", sim.p95());
+    }
+
+    #[test]
+    fn a_first_picture_shows_the_speed_of_a_fast_line_too() {
+        for kbps in [12_000, 25_000] {
+            let mut sim = Sim::new(kbps as f64);
+            sim.way = 5 * MS;
+            let mut pace = Pace::new(30_000, 10 * MS, sim.now);
+            sim.send(&mut pace, Cargo::Video, 70_000);
+            sim.need = vec![0.02];
+            sim.run(&mut pace, 1, 6_000, false);
+            // A little less, or the first window would already have to wait.
+            assert!((kbps * 3 / 4..kbps).contains(&pace.target_kbps()), "{} on a line of {kbps}", pace.target_kbps());
+        }
+    }
+
+    #[test]
+    fn what_the_first_picture_showed_is_not_forgotten() {
+        for kbps in [8_000, 20_000] {
+            let mut sim = Sim::new(kbps as f64);
+            sim.way = 5 * MS;
+            let mut pace = Pace::new(30_000, 10 * MS, sim.now);
+            sim.send(&mut pace, Cargo::Video, 70_000);
+            sim.run(&mut pace, 5, 1_000, false);
+            assert_eq!(pace.doubts, (0, 0), "{} on a line of {kbps}", pace.target_kbps());
+        }
+    }
+
+    #[test]
+    fn a_line_that_was_idle_just_before_is_not_taken_for_a_slow_one() {
+        for kbps in [14_000.0, 20_000.0] {
+            let mut sim = Sim::new(kbps);
+            sim.way = 5 * MS;
+            let mut pace = Pace::new(30_000, 10 * MS, sim.now);
+            for _ in 0..5 {
+                sim.need = vec![0.02];
+                sim.run(&mut pace, 3, 6_000, false);
+                sim.need = vec![1.0];
+                sim.run(&mut pace, 1, 6_000, false);
+                let measured = pace.ceiling / 125.0 / kbps;
+                assert!((0.85..1.1).contains(&measured), "{measured} of {kbps} kbps");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_after_a_still_screen_shows_that_the_line_is_full() {
+        let mut sim = Sim::new(20_000.0);
+        sim.way = 5 * MS;
+        let mut pace = Pace::new(30_000, 10 * MS, sim.now);
+        pace.tried = true;
+        pace.target = 22_000.0 * 125.0; // a little more than it carries
+        sim.need = vec![0.02];
+        sim.run(&mut pace, 1, 6_000, false);
+        sim.now += Duration::from_secs(2); // a viewer with exact tiles gets nothing then
+        sim.need = [vec![1.0; 26], vec![0.02; 34]].concat();
+        sim.run(&mut pace, 1, 6_000, false);
+        assert!(pace.target_kbps() < 20_000, "{}", pace.target_kbps());
+    }
+
+    #[test]
+    fn a_window_on_shaky_wifi_does_not_cost_quality() {
+        let mut sim = Sim::new(25_000.0);
+        sim.way = 5 * MS;
+        sim.shaky = 80 * MS;
+        let mut pace = Pace::new(20_000, 10 * MS, sim.now); // never more than the line carries
+        sim.need = vec![0.02];
+        sim.run(&mut pace, 1, 6_000, false);
+        sim.need = [vec![1.0; 13], vec![0.02; 47]].concat();
+        for _ in 0..40 {
+            sim.now += Duration::from_secs(2); // a viewer with exact tiles gets nothing then
+            sim.run(&mut pace, 1, 6_000, false);
+        }
+        assert_eq!(pace.doubts.0, 0, "times full; {} kbps are left", pace.target_kbps());
+    }
+
+    #[test]
+    fn small_messages_do_not_make_a_line_look_wider_than_it_is() {
+        for need in [0.3, 0.35, 0.4, 0.5] {
+            let mut sim = Sim::new(14_000.0);
+            sim.way = 5 * MS;
+            sim.need = vec![need];
+            let mut pace = Pace::new(30_000, 12 * MS, sim.now); // with the time for two packets
+            pace.tried = true;
+            (pace.target, pace.ceiling) = (11_500.0 * 125.0, 13_500.0 * 125.0); // it was full just now
+            sim.run(&mut pace, 2, 6_000, false);
+            assert!(pace.target_kbps() < 14_000, "{} after pictures of {need}", pace.target_kbps());
+        }
+    }
+
+    #[test]
+    fn a_picture_is_timed_from_its_own_first_packet() {
+        // 50 KB that leave after 100 ms and are there `all` ms later. `packets`: when each left, and its round trip.
+        let first = |packets: &[(u32, u32)], all: u32| {
+            let begun = Instant::now();
+            let mut pace = Pace::new(30_000, 10 * MS, begun);
+            pace.sent(Cargo::Video, 1, 50_000, begun + 100 * MS);
+            for (left, trip) in packets {
+                let (left, trip) = (begun + *left * MS, *trip * MS);
+                pace.arrived(Got::default(), Some((left, trip)), left + trip); // a receipt without news
+            }
+            pace.arrived(Got { video: 1, ..Got::default() }, None, begun + (100 + all) * MS);
+            pace.target_kbps()
+        };
+        assert_eq!(first(&[(100, 10), (110, 30)], 50), 8_500);
+        assert_eq!(first(&[(100, 250)], 290), 8_500, "the radio slept before it");
+        assert_eq!(first(&[(95, 10), (100, 250)], 290), 8_500, "the last packet of something else came through in time");
     }
 
     #[test]

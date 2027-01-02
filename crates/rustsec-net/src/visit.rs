@@ -270,7 +270,7 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::line_in_a_box::{address, plug_in, Line};
+    use crate::line_in_a_box::{address, plug_in, Line, Plug};
     use crate::link::{Host, Reach, Route};
     use crate::pace::{Cargo, Pace};
     use iroh::address_lookup::memory::MemoryLookup;
@@ -318,18 +318,23 @@ mod tests {
         }
     }
 
-    /// Sends 60 pictures a second plus exact tiles over a simulated line, the way the host does.
-    /// Returns how many milliseconds late the pictures were (sorted), how many arrived, and how late
-    /// 95 % of the mouse movements were at most.
-    async fn pictures(name: &str, line: Line, max_kbps: u32, seconds: u32) -> (Vec<f64>, usize, f64) {
+    /// Both ends of a connection over a simulated line, and the plug of the PC.
+    async fn in_a_box(line: Line) -> (Host, Client, Link, Link, Plug) {
         let (pc, laptop) = plug_in(line, Line { kbps: 10_000, ..line });
         let known = MemoryLookup::new();
         let id = SecretKey::from_bytes(&Account::from_secret("mine").host_key(&PC)).public();
         known.add_endpoint_info(EndpointAddr::new(id).with_addrs([TransportAddr::Custom(address("pc"))]));
-        let mut host = Host::bind(Account::from_secret("mine"), &PC, 0, Reach::Box(pc, known.clone())).await.unwrap();
+        let mut host = Host::bind(Account::from_secret("mine"), &PC, 0, Reach::Box(pc.clone(), known.clone())).await.unwrap();
         let client = Client::new(Account::from_secret("mine"), Reach::Box(laptop, known)).await.unwrap();
         let (link, server) = tokio::join!(client.connect(&PC, &[]), host.accept());
-        let (mut link, mut server) = (link.unwrap(), server.unwrap());
+        (host, client, link.unwrap(), server.unwrap(), pc)
+    }
+
+    /// Sends 60 pictures a second plus exact tiles over a simulated line, the way the host does.
+    /// Returns how many milliseconds late the pictures were (sorted), how many arrived, and how late
+    /// 95 % of the mouse movements were at most.
+    async fn pictures(name: &str, line: Line, max_kbps: u32, seconds: u32) -> (Vec<f64>, usize, f64) {
+        let (host, _client, mut link, mut server, _) = in_a_box(line).await;
         let eyes = Eyes::new();
         let (moves, motions) = watch::channel(Motion::default());
         let (mut mouse, mut newest) = (vec![], 0);
@@ -343,7 +348,7 @@ mod tests {
                     event = server.recv() => if let Some(Event::Datagram(d)) = event {
                         match decode(&d) {
                             Some(Quick::Got(got)) => {
-                                pace.arrived(got, host.way(), Instant::now());
+                                pace.arrived(got, host.packets(), Instant::now());
                                 host.pace(&pace);
                             }
                             Some(Quick::Motion(m)) if m.seq > newest => {
@@ -412,6 +417,33 @@ mod tests {
             }
         }
         panic!("too late or too few, three times in a row");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_radio_that_sleeps_does_not_make_the_line_look_narrow() {
+        let (host, _client, mut link, mut pc, plug) = in_a_box(Line { kbps: 30_000, one_way_ms: 5, queue_ms: 400, loss: 0.0 }).await;
+        let eyes = Eyes::new();
+        let ((_acts, acts), (_motions, motions)) = (unbounded_channel(), watch::channel(Motion::default()));
+        let mut hands = Hands { acts, motions };
+        let first_picture = async {
+            let mut pace = Pace::new(30_000, pc.tx.path().unwrap().rtt, Instant::now());
+            plug.sleep(300 * MS);
+            pace.sent(Cargo::Video, 1, 70_000, Instant::now());
+            let load = Load::Video { codec: Codec::H264, key: true, width: 0, height: 0, changed: vec![] };
+            pc.tx.send(Lane::Video, &[&encode(&Head { id: 1, scene: 0, sent: 0, age: 0, load }), &vec![7; 70_000]]).await.unwrap();
+            while pace.got.video == 0 {
+                if let Some(Event::Datagram(d)) = pc.recv().await {
+                    if let Some(Quick::Got(got)) = decode(&d) {
+                        pace.arrived(got, host.packets(), Instant::now());
+                    }
+                }
+            }
+            pace.target_kbps()
+        };
+        tokio::select! {
+            kbps = first_picture => assert!(kbps > 12_000, "taken for {kbps} kbps"),
+            _ = session(&mut link, &eyes, &mut hands) => panic!("the line died"),
+        }
     }
 
     /// Both ends of a connection. It lasts as long as the first two.

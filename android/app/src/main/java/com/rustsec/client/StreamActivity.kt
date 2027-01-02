@@ -6,6 +6,7 @@ import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.text.SpannableStringBuilder
@@ -69,6 +70,15 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
     private var buttonHidden = false
     private var pinStatsBar = false
     private var quickKeysOpen = false
+
+    /** To save power the radio sleeps whenever nothing comes. The next picture then waits up to half a second. */
+    private val wakefulWifi by lazy {
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createWifiLock(mode, "rustsec")
+            .apply { setReferenceCounted(false) }
+    }
 
     /** Rust cannot see for itself that the phone went from Wi-Fi to mobile data. */
     private val networkWatcher = object : ConnectivityManager.NetworkCallback() {
@@ -413,6 +423,12 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         )
         if (sessionHandle == 0L) {
             onDisconnected("This PC is no longer on the list")
+            return
+        }
+        try {
+            wakefulWifi.acquire()
+        } catch (e: SecurityException) { // some phones refuse it although the app may
+            AppLog.warn("The Wi-Fi may sleep: $e")
         }
     }
 
@@ -493,6 +509,7 @@ class StreamActivity : AppCompatActivity(), StreamCallback, TextureView.SurfaceT
         sessionHandle = 0L
         if (h != 0L) {
             RustsecNative.nativeStopSession(h)
+            wakefulWifi.release()
         }
         gamepadHandler.triggerRumble(0, 0)
         videoDecoder?.release()

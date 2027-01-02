@@ -34,13 +34,8 @@ struct Wire {
     deliver: std::sync::mpsc::Sender<(Instant, Vec<u8>)>,
 }
 
-#[link(name = "winmm")]
-extern "system" {
-    fn timeBeginPeriod(ms: u32) -> u32;
-}
-
 pub fn plug_in(down: Line, up: Line) -> (Plug, Plug) {
-    unsafe { timeBeginPeriod(1) };
+    rustsec_capture::be_quick(); // or Windows makes some packets 15 ms late
     let wire = |line| {
         let (deliver, due) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
         let (arrive, inbox) = mpsc::unbounded_channel();
@@ -65,6 +60,14 @@ pub fn plug_in(down: Line, up: Line) -> (Plug, Plug) {
     let (up_out, up_in) = wire(up);
     let plug = |name, out, inbox| Plug { name, out, inbox, addresses: n0_watcher::Watchable::new(vec![address(name)]) };
     (plug("pc", down_out, up_in), plug("laptop", up_out, down_in))
+}
+
+impl Plug {
+    /// Nothing that leaves here gets through for so long, like to a phone whose radio sleeps.
+    pub fn sleep(&self, time: Duration) {
+        let mut wire = self.out.lock().unwrap();
+        wire.free_at = wire.free_at.max(Instant::now() + time);
+    }
 }
 
 impl Wire {

@@ -11,8 +11,8 @@ android {
         applicationId = "com.rustsec.client"
         minSdk = 28
         targetSdk = 34
-        versionCode = 17
-        versionName = "0.3.4"
+        versionCode = 18
+        versionName = "0.3.5"
 
         ndk {
             // ARM64 (Xiaomi 11T Dimensity 1200-Ultra & all modern Android devices)

@@ -80,6 +80,7 @@ def try_app(published, new):
     def said(text):
         until(text, lambda: any(text in line for line in heard) or pc.poll() and sys.exit("the PC gave up"), 90)
 
+    wifi_is_awake = lambda: b"WifiLock{rustsec " in adb("shell", "dumpsys", "wifi")
     threading.Thread(target=listen, daemon=True).start()
     started = ["adb", "shell", "getprop", "sys.boot_completed"]
     until("the phone has started", lambda: subprocess.run(started, capture_output=True).stdout.strip() == b"1", 300)
@@ -112,6 +113,7 @@ def try_app(published, new):
     said("H264 is on the screen")
     until("it looks right", lambda: shows(RED, GREEN, BLUE, WHITE), 20)
     snap("3-h264")
+    until("the Wi-Fi stays awake", wifi_is_awake, 10)
     adb("shell", "input", "tap", "1000", "500")
     said("Hevc is on the screen")
     until("it looks right", lambda: shows(GREEN, RED, BLUE, WHITE), 20)
@@ -127,6 +129,7 @@ def try_app(published, new):
     snap("5-menu")
     press("Disconnect")
     until("the list again", lambda: "Computers" in {view[0] for view in views()})
+    until("the Wi-Fi may sleep again", lambda: not wifi_is_awake(), 10)
     if pc.wait(100):
         sys.exit("the PC is not happy")
     crashes = adb("logcat", "-d", "-b", "crash").decode(errors="replace")
