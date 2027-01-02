@@ -136,6 +136,10 @@ struct On {
     /// What the viewer was told last. At first it hears everything: it may still think of the last session.
     cursor: Option<Cursor>,
     rumble: (u8, u8),
+    /// The viewer clicked or typed since the last look.
+    pressed: bool,
+    /// The viewer was told that Windows ignores that.
+    ignored: bool,
 }
 
 impl Drop for On {
@@ -172,7 +176,7 @@ impl On {
                 clip::share(board, false, arrivals, on, |copy| _ = to(Lane::Clipboard, &[copy]));
             });
         }
-        Self { control, injector, copies, heard: Instant::now(), pointer: pc.pointer, room: pc.room, tracker: MotionTracker::default(), unseen: None, pushed: false, cursor: None, rumble: (0, 0) }
+        Self { control, injector, copies, heard: Instant::now(), pointer: pc.pointer, room: pc.room, tracker: MotionTracker::default(), unseen: None, pushed: false, cursor: None, rumble: (0, 0), pressed: false, ignored: false }
     }
 
     fn take(&mut self, event: Event, host: &Host) {
@@ -192,7 +196,10 @@ impl On {
                 Some(ToHost::Settings(settings)) => self.wish(|w| w.settings = settings),
                 Some(ToHost::SwitchMonitor) => self.wish(|w| w.monitor += 1),
                 Some(ToHost::Refresh) => self.wish(|w| w.round += 1),
-                Some(ToHost::Key(key)) => self.injector.lock().unwrap().key(key),
+                Some(ToHost::Key(key)) => {
+                    self.pressed = true;
+                    self.injector.lock().unwrap().key(key);
+                }
                 Some(ToHost::Button { button, down, motion }) => self.click(motion, |pc| pc.button(button, down)),
                 Some(ToHost::Wheel { x, y, motion }) => self.click(motion, |pc| pc.wheel(x, y)),
                 Some(ToHost::Gamepad(state)) => {
@@ -236,6 +243,7 @@ impl On {
     }
 
     fn click(&mut self, motion: Motion, act: impl FnOnce(&mut Injector)) {
+        self.pressed = true;
         let (mut before, after) = self.tracker.clicked(motion);
         if !motion.grabbed && std::mem::take(&mut self.pushed) {
             before = Some(Move::To(motion.at.0, motion.at.1));
@@ -246,7 +254,7 @@ impl On {
         after.into_iter().for_each(|step| pc.mouse_move(step));
     }
 
-    /// What the viewer has to know about the pointer and the gamepad.
+    /// What the viewer has to know about the pointer, the gamepad and its clicks.
     fn look(&mut self) -> Vec<ToClient> {
         let mut news = vec![];
         let at = (self.pointer)();
@@ -268,6 +276,10 @@ impl On {
         let (large, small) = pc.rumble();
         if std::mem::replace(&mut self.rumble, (large, small)) != (large, small) {
             news.push(ToClient::Rumble { large, small });
+        }
+        let ignored = (std::mem::take(&mut self.pressed) || self.ignored) && (pc.deaf)();
+        if std::mem::replace(&mut self.ignored, ignored) != ignored {
+            news.push(ToClient::Ignored(ignored));
         }
         news
     }
@@ -343,6 +355,7 @@ pub mod tests {
         pub log: Arc<Mutex<Vec<String>>>,
         pub pointer: Arc<Mutex<Option<(i32, i32)>>>,
         pub dark: Arc<AtomicBool>,
+        pub outranked: Arc<AtomicBool>,
         pub board: Paper,
         pub status: Arc<Mutex<String>>,
         sharing: Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -386,7 +399,13 @@ pub mod tests {
         }
 
         pub fn pc(&self) -> Pc<Painted> {
-            let (played, pointer) = (self.clone(), self.pointer.clone());
+            let mut injector = Injector::new({
+                let pc = self.clone();
+                Box::new(move |input| pc.write(&describe(input)))
+            });
+            let outranked = self.outranked.clone();
+            injector.deaf = Box::new(move || outranked.load(Ordering::Relaxed));
+            let pointer = self.pointer.clone();
             let guard = Guard(self.clone());
             // Dropping the last one would switch the screen off.
             let mut _switch = None;
@@ -399,7 +418,7 @@ pub mod tests {
                     _switch = Some(show);
                     Ok((screen, RECT { left: 0, top: 0, right: 640, bottom: 360 }))
                 }),
-                injector: Injector::new(Box::new(move |input| played.write(&describe(input)))),
+                injector,
                 pointer: Box::new(move || *pointer.lock().unwrap()),
                 board: Some(Box::new(self.board.clone())),
                 sound: false,
@@ -635,5 +654,24 @@ pub mod tests {
         laptop.say(&ToHost::SwitchMonitor).await;
         laptop.picture().await;
         pc.until("monitor 1 for Some((1366, 768))").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_viewer_learns_that_windows_ignores_its_clicks() {
+        let (pc, near) = Quiet::share_at(0).await;
+        let mut laptop = Laptop::connect(near, "laptop").await;
+        laptop.picture().await;
+        let ignored = |t| if let ToClient::Ignored(on) = t { Some(on) } else { None };
+        let motion = laptop.motion(false, (0, 0), (0, 0));
+        let click = ToHost::Button { button: 0, down: true, motion };
+        for what in [click, key(30, true), ToHost::Wheel { x: 0, y: 120, motion }] {
+            pc.outranked.store(true, Ordering::Relaxed);
+            let quiet = timeout(Duration::from_millis(200), laptop.told("", ignored)).await;
+            assert!(quiet.is_err(), "it is no problem for somebody who only watches: {quiet:?}");
+            laptop.say(&what).await;
+            assert!(laptop.told("the viewer believes that everything hangs", ignored).await);
+            pc.outranked.store(false, Ordering::Relaxed);
+            assert!(!laptop.told("it stays on the screen", ignored).await);
+        }
     }
 }

@@ -425,6 +425,13 @@ mod tests {
         robot.until("rumble 9 3").await;
         pc.tx.send(Lane::Control, &[&encode(&ToClient::Trouble("locked".into()))]).await.unwrap();
         robot.until("status The PC cannot show its screen: locked").await;
+        pc.tx.send(Lane::Control, &[&encode(&ToClient::Ignored(true))]).await.unwrap();
+        robot.until("status Windows ignores").await;
+        show(&pc, 2, false).await;
+        robot.until("stats").await;
+        assert!(!robot.heard.lock().unwrap().iter().any(|h| h.starts_with("status")), "gone with the next picture");
+        pc.tx.send(Lane::Control, &[&encode(&ToClient::Ignored(false))]).await.unwrap();
+        robot.until("status ").await;
 
         drop(visit);
         let gone = async { while pc.recv().await.is_some() {} };
@@ -607,6 +614,7 @@ mod tests {
         hear_for(PATIENCE, &mut pc, "nothing typed", typed).await;
         assert_eq!(keys, [0x49, 0x54, 0xDE, 0x53], "it's");
         println!("\nthe text is here");
+        pc.tx.send(Lane::Control, &[&encode(&ToClient::Ignored(true))]).await.unwrap();
         timeout(PATIENCE, async { while pc.recv().await.is_some() {} }).await.expect("the phone never left");
     }
 

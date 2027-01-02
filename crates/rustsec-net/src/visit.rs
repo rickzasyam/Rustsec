@@ -103,6 +103,9 @@ pub async fn watch(client: &Client, pc: &Listed, mut link: Link, view: &impl Vie
     Ok(())
 }
 
+const IGNORED: &str = "Windows ignores your clicks while an administrator window is in front. \
+    To allow them: Rustsec on the PC, Settings > Host > Control administrator windows.";
+
 /// Uses one connection until it ends. False if the user left.
 async fn session(link: &mut Link, view: &impl View, hands: &mut Hands) -> bool {
     let tx = link.tx.clone();
@@ -122,6 +125,8 @@ async fn session(link: &mut Link, view: &impl View, hands: &mut Hands) -> bool {
 
     let start = Instant::now();
     let (mut got, mut clock, mut meter, mut silent) = (Got::default(), Clock::new(start), Meter::new(start), false);
+    // To be seen besides the picture.
+    let mut notice = "";
     let receipt = |got: Got| tx.send_datagram(encode(&Quick::Got(got)));
     let (mut often, mut seconds) = (interval(Duration::from_millis(50)), 0);
     // Numbers over less than a second would be nonsense.
@@ -144,7 +149,7 @@ async fn session(link: &mut Link, view: &impl View, hands: &mut Hands) -> bool {
                     let Some((head, _)) = split::<Head>(&message) else { continue };
                     if lane == Lane::Video {
                         got.video = head.id;
-                        news(News::Status(String::new()));
+                        news(News::Status(notice.into()));
                     } else {
                         got.tiles = head.id;
                     }
@@ -155,6 +160,10 @@ async fn session(link: &mut Link, view: &impl View, hands: &mut Hands) -> bool {
                 }
                 Some(Event::Message(Lane::Control, message)) => match decode(&message) {
                     Some(ToClient::Trouble(why)) => news(News::Status(format!("The PC cannot show its screen: {why}"))),
+                    Some(ToClient::Ignored(on)) => {
+                        notice = if on { IGNORED } else { "" };
+                        news(News::Status(notice.into()));
+                    }
                     Some(word) => news(News::Word(word)),
                     None => {}
                 },
@@ -179,7 +188,7 @@ async fn session(link: &mut Link, view: &impl View, hands: &mut Hands) -> bool {
                 let Some(path) = tx.path() else { continue };
                 let (line, quiet) = meter.read(&path, view.counts(), Instant::now());
                 if std::mem::replace(&mut silent, quiet) != quiet {
-                    news(News::Status(if quiet { "The connection is interrupted. Waiting...".into() } else { String::new() }));
+                    news(News::Status(if quiet { "The connection is interrupted. Waiting..." } else { notice }.into()));
                 }
                 seconds += 1;
                 if seconds % 10 == 0 {
