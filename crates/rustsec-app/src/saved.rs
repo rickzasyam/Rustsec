@@ -24,6 +24,9 @@ pub struct Saved {
     pub host_port: u16,
     #[serde(default = "yes")]
     pub auto_host_enabled: bool,
+    /// Rustsec shall run as administrator, so that Windows lets it use the windows of administrators too.
+    #[serde(default)]
+    pub as_admin: bool,
     #[serde(default)]
     pub prefs: Prefs,
     /// The user's other PCs, as they were when somebody last looked.
@@ -224,7 +227,7 @@ mod tests {
             "auto_host_enabled":false,"max_bitrate_kbps":10000,"res_preset":"UseClient","lock_bitrate":true,"constant_fps":false}"#;
         assert!(serde_json::from_str::<Saved>(old).is_err());
         let least: Saved = serde_json::from_str(r#"{"username":"ana","secret":"abc"}"#).unwrap();
-        assert!(least.auto_host_enabled && least.prefs == Prefs::default());
+        assert!(least.auto_host_enabled && !least.as_admin && least.prefs == Prefs::default());
     }
 
     #[test]

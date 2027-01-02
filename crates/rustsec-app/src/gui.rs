@@ -8,6 +8,7 @@ use crate::viewer::Order;
 use anyhow::{anyhow, Result};
 use egui::load::SizedTexture;
 use egui::{vec2, Align, Align2, Button, Color32, ComboBox, Context, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Frame, Label, Layout, Margin, Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, ViewportCommand, WidgetInfo, WidgetType};
+use rustsec_capture::rights::admin;
 use rustsec_net::link::Reach;
 use rustsec_protocol::account::DeviceId;
 use std::path::PathBuf;
@@ -503,7 +504,9 @@ impl App {
         ui.add_space(30.0);
         let me = self.me.as_mut().expect("signed in");
         match self.page {
-            Page::Host => draw_host(ui, me, ask),
+            Page::Host => if draw_host(ui, me, ask) {
+                *self.update.lock().unwrap() = Update::Installed;
+            },
             Page::Network => draw_network(ui, me, ask),
             Page::Hotkeys => draw_hotkeys(ui),
             Page::Account => *leave |= draw_account(ui, me, code, &self.folder),
@@ -543,8 +546,8 @@ fn draw_client(ui: &mut Ui, prefs: &mut Prefs) {
     switch(ui, "Stats", "Show delay, pictures per second and speed while you are connected.", &mut prefs.stats);
 }
 
-/// How others reach this PC.
-fn draw_host(ui: &mut Ui, me: &mut Me, ask: &dyn Fn(Do)) {
+/// How others reach this PC. True if Rustsec has to start again for it.
+fn draw_host(ui: &mut Ui, me: &mut Me, ask: &dyn Fn(Do)) -> bool {
     heading(ui, "HOST SETTINGS");
     let shares = me.saved.lock().unwrap().auto_host_enabled;
     let mut wanted = shares;
@@ -560,12 +563,26 @@ fn draw_host(ui: &mut Ui, me: &mut Me, ask: &dyn Fn(Do)) {
             me.front.set(|s| s.notice = format!("Windows did not accept that: {e:#}"));
         }
     }
+    let (wish, admin) = (me.saved.lock().unwrap().as_admin, admin());
+    let mut wanted = wish;
+    let now = match (wish, admin == Some(true)) {
+        (true, false) => " Right now it does not: Windows did not allow it.",
+        (false, true) => " Right now it does, until you quit it.",
+        _ => "",
+    };
+    switch(ui, "Control administrator windows", &format!("Your other devices can also click and type while the Task Manager, an installer or another window of an administrator is in front. For this Rustsec runs as administrator: whoever has your login can then change everything on this PC.{now}"), &mut wanted);
+    if wanted != wish {
+        let mut saved = me.saved.lock().unwrap();
+        saved.as_admin = wanted;
+        saved.save();
+    }
     row(ui, "Host name", "What this PC is called on your other devices.", |ui| {
         ui.horizontal(|ui| {
             ui.add(TextEdit::singleline(&mut me.name).margin(Margin::symmetric(12, 9)).desired_width(200.0).char_limit(32));
             apply(ui, me, ask);
         });
     });
+    wanted && !wish && admin == Some(false)
 }
 
 fn draw_network(ui: &mut Ui, me: &mut Me, ask: &dyn Fn(Do)) {
@@ -956,6 +973,20 @@ mod tests {
         assert!(robot.asked().is_none() && robot.saved(|s| s.host_name != "attic"));
         assert!(robot.click("Apply"));
         assert!(matches!(robot.asked(), Some(Do::Share(true))) && robot.saved(|s| s.host_name == "attic"));
+    }
+
+    #[test]
+    fn rustsec_starts_again_to_become_administrator() {
+        let mut robot = Robot::signed_in("admin");
+        let again = |robot: &Robot| matches!(*robot.app.update.lock().unwrap(), Update::Installed);
+        robot.click("Settings");
+        robot.click("Host");
+        robot.pick("Control administrator windows", "On");
+        assert!(robot.saved(|s| s.as_admin));
+        assert_eq!(again(&robot), admin() == Some(false), "only where it helps");
+        robot.app.update = Arc::default();
+        robot.pick("Control administrator windows", "Off");
+        assert!(robot.saved(|s| !s.as_admin) && !again(&robot));
     }
 
     #[test]

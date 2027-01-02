@@ -179,6 +179,7 @@ pub fn login(username: &str, password: &str) -> Result<Saved, &'static str> {
         host_name: computer_name(),
         host_port: 47960,
         auto_host_enabled: true,
+        as_admin: false,
         prefs: Prefs::default(),
         pcs: vec![],
         file: None,

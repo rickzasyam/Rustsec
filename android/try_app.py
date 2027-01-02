@@ -118,6 +118,9 @@ def try_app(published, new):
     snap("4-hevc")
     adb("shell", "input", "text", r"it\'s")
     said("the text is here")
+    # It stays as long as the window does. In the middle it would hide the picture and the menu.
+    until("why clicks do nothing", lambda: any("administrator" in view[0] and view[3] < 270 for view in views()))
+    snap("5-ignored")
     adb("shell", "input", "keyevent", "BACK")
     press("Quick keys")
     until("the quick keys", lambda: "Alt + Tab" in {view[0] for view in views()})

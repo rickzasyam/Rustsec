@@ -188,6 +188,7 @@ Ketiga tabel terakhir memakai alat ukur sementara yang tidak disimpan di kode. C
 - Laptop membuktikan bahwa ia tahu loginnya. Bukti itu hanya berlaku untuk satu sambungan, jadi tidak ada gunanya kalau disadap. Siapa pun yang tidak bisa membuktikannya diputus sebelum bisa melakukan apa pun.
 - Yang disimpan di komputer adalah hasil hitungan dari kata sandi, bukan kata sandinya, dan dikunci oleh Windows untuk pengguna itu saja.
 - Setiap kiriman punya batas ukuran, supaya tidak ada yang bisa memenuhi memori.
+- Windows tidak membiarkan program memakai jendela program lain yang haknya lebih tinggi: klik dan ketikan untuknya hilang tanpa pesan kesalahan. PC membandingkan hak program di depan dengan haknya sendiri pada setiap klik, dan memberi tahu penonton (`rights.rs`). Kalau pemiliknya mau, Rustsec memulai dirinya sekali lagi sebagai administrator.
 - Titik terlemahnya kata sandi yang mudah ditebak. Orang bisa mencoba tebakan di komputernya sendiri, sekitar 0,1 detik per tebakan. Empat kata acak membuatnya sia-sia.
 
 ## 11. Peta kode

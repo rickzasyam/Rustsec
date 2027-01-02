@@ -49,7 +49,7 @@ impl<B: Fn() -> Box<dyn Board + Send> + Sync> View for Window<'_, B> {
             News::Word(ToClient::Cursor(cursor)) => viewer.tell(Order::Cursor(cursor)),
             News::Word(ToClient::Shape(shape)) => viewer.tell(Order::Shape(shape)),
             News::Word(ToClient::Rumble { large, small }) => *shared.shake.lock().unwrap() = (large, small),
-            News::Word(ToClient::Trouble(_)) => {}
+            News::Word(ToClient::Trouble(_) | ToClient::Ignored(_)) => {}
             News::Status(text) => *shared.status.lock().unwrap() = text,
             News::Stats(line) => *shared.stats.lock().unwrap() = line,
         })

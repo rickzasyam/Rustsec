@@ -70,6 +70,7 @@ Nyalakan **Stats** di menu. Contohnya:
 | PC rumah tidak ada di daftar | Cocokkan Login code, pastikan Rustsec di sana terbuka dan **Hosting** menyala (**Settings**, **Host**), lalu klik **Reload**. |
 | "... does not answer" | PC mati atau tidur, atau Rustsec di sana tertutup. |
 | "The PC cannot show its screen ..." | Layar PC terkunci, atau Windows di sana sedang meminta izin. Harus dibuka langsung di PC. |
+| "Windows ignores your clicks ..." | Di PC sedang terbuka jendela milik administrator, misalnya Task Manager, dan Windows melindunginya dari program biasa. Nyalakan **Control administrator windows** di Rustsec pada PC (**Settings**, **Host**), atau tutup jendela itu langsung di PC. |
 | Tertulis "Over a relay" | Salah satu jaringan menolak jalur langsung. Coba hotspot HP, nyalakan UPnP di router rumah, atau teruskan port UDP 47960 ke PC. |
 | Tersendat, angka Network naik-turun | Wi-Fi atau internetnya. Dekati router, pakai Wi-Fi 5 GHz, atau pakai kabel. |
 | Tersendat, angka Network tenang | Turunkan Bandwidth limit atau resolusinya. Periksa juga apakah kartu grafis PC sedang penuh oleh pekerjaan lain, misalnya render. |
@@ -78,7 +79,8 @@ Nyalakan **Stats** di menu. Contohnya:
 
 ## Batasannya
 
-- Layar terkunci dan jendela izin Windows (UAC) tidak bisa ditampilkan. Jendela program yang berjalan sebagai administrator tampil, tetapi tidak menerima mouse dan keyboard, kecuali Rustsec di PC juga dijalankan sebagai administrator.
+- Layar terkunci dan jendela izin Windows (UAC) tidak bisa ditampilkan.
+- Selama jendela milik administrator ada di depan (Task Manager, banyak pemasang program), Windows mengabaikan semua klik dan ketikan dari program biasa. **Control administrator windows** menjalankan Rustsec sebagai administrator supaya itu tidak terjadi. Di PC yang Windows-nya selalu meminta izin, seseorang harus menjawabnya setiap kali Rustsec dibuka.
 - Setelah PC dinyalakan ulang, seseorang harus masuk ke Windows dulu sebelum Rustsec berjalan.
 - Monitor PC yang dimatikan lewat tombolnya bisa hilang dari Windows, dan tanpa monitor tidak ada gambar. Biarkan menyala, atau atur Windows supaya mematikannya sendiri: yang itu bisa dibangunkan lagi oleh Rustsec.
 - Selama ada yang tersambung, program yang memenuhi prosesor PC mengalah satu tingkat (di Task Manager: Below normal), supaya gambarnya tidak terlambat. Setelah itu prioritasnya dikembalikan.
@@ -90,6 +92,7 @@ Nyalakan **Stats** di menu. Contohnya:
 - Semua data terenkripsi dari satu komputer Anda ke komputer Anda yang lain. Perantara di tengah tidak bisa membacanya.
 - Tidak ada server akun. Nama dan kata sandi diubah menjadi kunci di komputer Anda sendiri, dan yang disimpan hanya hasilnya, terkunci oleh Windows.
 - Karena itu kata sandi adalah satu-satunya kunci. Jangan pakai kata sandi yang sudah dipakai di tempat lain.
+- **Control administrator windows** mati dari awal. Kalau dinyalakan, siapa pun yang tahu login Anda bisa mengubah apa saja di PC itu, juga Windows-nya.
 - Laptop hilang? Di PC rumah klik **Sign out**, lalu masuk lagi dengan kata sandi baru. Laptop yang hilang tidak bisa masuk lagi.
 - Server umum milik [n0](https://www.iroh.computer) memperkenalkan kedua komputer, dan meneruskan data yang tetap terenkripsi kalau jalur langsung tidak ada. n0 bisa melihat alamat internet Anda, tetapi tidak isinya. Layanannya gratis dan tanpa jaminan.
 - Pembaruan diambil dari halaman GitHub ini. Siapa pun yang menguasai akun GitHub-nya menguasai pembaruannya, jadi lindungi akun itu dengan verifikasi dua langkah.

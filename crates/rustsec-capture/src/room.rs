@@ -1,6 +1,7 @@
 //! Room for the network. Windows and Tailscale pass every packet on in threads of normal priority: behind
 //! a render that fills the processor they come 5 to 100 ms late, however quick Rustsec itself is.
 
+use crate::rights::mine;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -62,10 +63,14 @@ fn time(t: FILETIME) -> u64 {
 }
 
 impl Program {
-    /// Windows says no to the ones that belong to somebody else.
+    /// Not the ones that belong to somebody else. Windows says no to most of them by itself, but not to
+    /// an administrator.
     fn open(id: u32) -> Option<Self> {
         let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
         let handle = unsafe { Owned::new(OpenProcess(rights, false, id).ok()?) };
+        if !mine(id) {
+            return None;
+        }
         let mut new = Self { handle, used: 0, waits: false };
         new.used();
         Some(new)
@@ -187,6 +192,16 @@ mod tests {
         assert_eq!(choose(&[(900, still), (0, waits)], 0, 1000), [waits, waits], "it gets nothing, that is not calm");
         assert_eq!(choose(&[(600, waits)], 300, 1000), [waits], "without it the processor would be full again");
         assert_eq!(choose(&[(5, waits)], 900, 1000), [still], "it has calmed down");
+    }
+
+    /// As administrator Rustsec could make Windows itself wait.
+    #[test]
+    fn what_belongs_to_somebody_else_never_waits() {
+        let list = Command::new("tasklist").args(["/fi", "imagename eq winlogon.exe", "/fo", "csv", "/nh"]).output().unwrap();
+        let list = String::from_utf8_lossy(&list.stdout);
+        let windows = list.split('"').nth(3).unwrap().parse().unwrap();
+        assert!(Program::open(windows).is_none());
+        assert!(Program::open(std::process::id()).is_some());
     }
 
     #[test]

@@ -69,6 +69,8 @@ pub enum ToClient {
     Rumble { large: u8, small: u8 },
     /// Why there is no picture. The next picture settles it.
     Trouble(String),
+    /// Whether Windows ignores what the viewer clicks and types.
+    Ignored(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

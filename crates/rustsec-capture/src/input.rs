@@ -1,5 +1,6 @@
 //! Plays the viewer's mouse, keys and gamepad on this PC.
 
+use crate::rights::outranked;
 use crate::vigem::VirtualPad;
 use anyhow::Result;
 use rustsec_protocol::wire::{InputGamepadEvent, InputKeyEvent, Move};
@@ -16,6 +17,8 @@ pub type Play = Box<dyn FnMut(INPUT) + Send>;
 /// stuck key behind.
 pub struct Injector {
     play: Play,
+    /// Whether Windows ignores what is played now.
+    pub deaf: Box<dyn Fn() -> bool + Send>,
     screen: RECT,
     /// The last place the viewer pointed at.
     at: Option<(i32, i32)>,
@@ -27,15 +30,17 @@ pub struct Injector {
 
 impl Default for Injector {
     fn default() -> Self {
-        Self::new(Box::new(|input| unsafe {
+        let mut real = Self::new(Box::new(|input| unsafe {
             SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-        }))
+        }));
+        real.deaf = Box::new(outranked);
+        real
     }
 }
 
 impl Injector {
     pub fn new(play: Play) -> Self {
-        Self { play, screen: RECT::default(), at: None, keys: vec![], buttons: vec![], gamepad: None }
+        Self { play, deaf: Box::new(|| false), screen: RECT::default(), at: None, keys: vec![], buttons: vec![], gamepad: None }
     }
 
     /// The shared screen's place on the desktop.
