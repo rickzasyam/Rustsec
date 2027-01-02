@@ -22,7 +22,7 @@ mod updater;
 mod viewer;
 
 use anyhow::{bail, Result};
-use rustsec_capture::rights::{admin, start_as_admin};
+use rustsec_capture::rights::{admin, only_raises, start_as_admin};
 use std::time::Duration;
 use windows::core::{w, Owned, HSTRING};
 use windows::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
@@ -38,7 +38,11 @@ fn main() {
 }
 
 fn start() -> Result<()> {
-    let (folder, args) = (saved::folder()?, std::env::args().skip(1).collect::<Vec<_>>());
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if only_raises(&args) {
+        return Ok(());
+    }
+    let folder = saved::folder()?;
     let wanted = saved::Saved::load(folder.join("account.json")).is_some_and(|s| s.as_admin);
     let tried = hand_over(&args, wanted, admin()).map(|args| start_as_admin(&args));
     if let Some(Ok(())) = tried {

@@ -277,8 +277,9 @@ impl On {
         if std::mem::replace(&mut self.rumble, (large, small)) != (large, small) {
             news.push(ToClient::Rumble { large, small });
         }
-        let ignored = (std::mem::take(&mut self.pressed) || self.ignored) && (pc.deaf)();
+        let ignored = (std::mem::take(&mut self.pressed) || self.ignored) && pc.ignored();
         if std::mem::replace(&mut self.ignored, ignored) != ignored {
+            tracing::info!("Windows ignores what the viewer does: {ignored}");
             news.push(ToClient::Ignored(ignored));
         }
         news
@@ -355,7 +356,8 @@ pub mod tests {
         pub log: Arc<Mutex<Vec<String>>>,
         pub pointer: Arc<Mutex<Option<(i32, i32)>>>,
         pub dark: Arc<AtomicBool>,
-        pub outranked: Arc<AtomicBool>,
+        /// Whether the Task Manager is in front, if it is open. It leaves the right edge free.
+        pub manager: Arc<Mutex<Option<bool>>>,
         pub board: Paper,
         pub status: Arc<Mutex<String>>,
         sharing: Arc<Mutex<Option<oneshot::Sender<()>>>>,
@@ -403,8 +405,9 @@ pub mod tests {
                 let pc = self.clone();
                 Box::new(move |input| pc.write(&describe(input)))
             });
-            let outranked = self.outranked.clone();
-            injector.deaf = Box::new(move || outranked.load(Ordering::Relaxed));
+            let (manager, other) = (self.manager.clone(), self.manager.clone());
+            injector.deaf = Box::new(move |place| manager.lock().unwrap().is_some_and(|front| place.map_or(front, |at| at.0 < 600)));
+            injector.raise = Box::new(move |_| *other.lock().unwrap() = Some(false));
             let pointer = self.pointer.clone();
             let guard = Guard(self.clone());
             // Dropping the last one would switch the screen off.
@@ -665,13 +668,22 @@ pub mod tests {
         let motion = laptop.motion(false, (0, 0), (0, 0));
         let click = ToHost::Button { button: 0, down: true, motion };
         for what in [click, key(30, true), ToHost::Wheel { x: 0, y: 120, motion }] {
-            pc.outranked.store(true, Ordering::Relaxed);
+            *pc.manager.lock().unwrap() = Some(true);
             let quiet = timeout(Duration::from_millis(200), laptop.told("", ignored)).await;
             assert!(quiet.is_err(), "it is no problem for somebody who only watches: {quiet:?}");
             laptop.say(&what).await;
             assert!(laptop.told("the viewer believes that everything hangs", ignored).await);
-            pc.outranked.store(false, Ordering::Relaxed);
+            *pc.manager.lock().unwrap() = None;
             assert!(!laptop.told("it stays on the screen", ignored).await);
+        }
+        // There is a way out, without anybody at the PC.
+        *pc.manager.lock().unwrap() = Some(true);
+        laptop.say(&key(30, true)).await;
+        assert!(laptop.told("nothing was said", ignored).await);
+        for (x, on_it) in [(65535, false), (0, true), (65535, false)] {
+            let motion = laptop.motion(false, (x, 0), (0, 0));
+            laptop.say(&ToHost::Button { button: 0, down: true, motion }).await;
+            assert_eq!(laptop.told("nothing changed after this click", ignored).await, on_it);
         }
     }
 }

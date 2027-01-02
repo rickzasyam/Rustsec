@@ -2,20 +2,58 @@
 //! without an error. The Task Manager and many installers run as administrator, Rustsec usually does not.
 
 use anyhow::Result;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 use windows::core::{w, Owned, HSTRING, PCWSTR};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, HWND, POINT};
 use windows::Win32::Security::*;
 use windows::Win32::System::SystemServices::SECURITY_MANDATORY_HIGH_RID;
 use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NO_CONSOLE, SHELLEXECUTEINFOW};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetForegroundWindow, GetShellWindow, GetWindowThreadProcessId, SetForegroundWindow, WindowFromPoint, GA_ROOT, SW_SHOWNORMAL,
+};
 
-/// Whether a program with more rights than this one is in front. Until it is gone, Windows ignores
-/// every click and every key that this one plays, wherever it is meant to go.
-pub fn outranked() -> bool {
-    let mut front = 0;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut front)) };
-    outranks(front)
+/// Whether the window at this pixel belongs to a program with more rights than this one. Windows
+/// ignores clicks on it. While such a window is in front (no pixel), it ignores every click and
+/// every key that this program plays, wherever it is meant to go.
+pub fn outranked(place: Option<(i32, i32)>) -> bool {
+    let mut process = 0;
+    unsafe { GetWindowThreadProcessId(place.map_or_else(|| GetForegroundWindow(), window), Some(&mut process)) };
+    outranks(process)
+}
+
+/// Puts the window at this pixel in front, or the desktop.
+pub fn raise(place: Option<(i32, i32)>) {
+    let window = place.map_or_else(|| unsafe { GetShellWindow() }, window);
+    let _ = unsafe { SetForegroundWindow(window) };
+    // Windows refuses if somebody in front of this PC used the mouse last. A program that has just
+    // been started may still do it.
+    if outranked(None) && raise_anew(window).is_ok() {
+        let begun = Instant::now();
+        while outranked(None) && begun.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+fn raise_anew(window: HWND) -> Result<Child> {
+    Ok(Command::new(std::env::current_exe()?).args([RAISE, &(window.0 as isize).to_string()]).spawn()?)
+}
+
+const RAISE: &str = "raise";
+
+/// Whether this program was only started to put a window in front. Then it has done so.
+pub fn only_raises(args: &[String]) -> bool {
+    let yes = args.len() == 2 && args[0] == RAISE;
+    if yes {
+        let _ = unsafe { SetForegroundWindow(HWND(args[1].parse::<isize>().unwrap_or(0) as _)) };
+    }
+    yes
+}
+
+fn window((x, y): (i32, i32)) -> HWND {
+    unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }
 }
 
 /// Not if Windows does not tell: a wrong alarm would be worse.
@@ -82,8 +120,6 @@ fn start(verb: PCWSTR, args: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-    use std::time::{Duration, Instant};
 
     /// Without more rights: nobody is here to allow them.
     #[test]
@@ -101,6 +137,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         std::fs::remove_file(file).unwrap();
+    }
+
+    /// Runs twice: the second time it is started for a window, here for one that does not exist.
+    #[test]
+    fn a_program_started_to_raise_a_window_does_nothing_else() {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        if args.len() == 2 && args[0] == RAISE {
+            return assert!(only_raises(&args), "a second Rustsec would start");
+        }
+        assert!(raise_anew(HWND(1 as _)).unwrap().wait().unwrap().success());
+        assert!(!only_raises(&[]) && !only_raises(&["--minimized".into()]), "Rustsec would never start");
     }
 
     /// Runs twice: the second time as a program with fewer rights, which the first one starts.

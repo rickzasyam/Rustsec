@@ -103,7 +103,7 @@ pub async fn watch(client: &Client, pc: &Listed, mut link: Link, view: &impl Vie
     Ok(())
 }
 
-const IGNORED: &str = "Windows ignores your clicks while an administrator window is in front. \
+const IGNORED: &str = "Windows ignores your clicks on this administrator window. Click anywhere else to go on. \
     To allow them: Rustsec on the PC, Settings > Host > Control administrator windows.";
 
 /// Uses one connection until it ends. False if the user left.

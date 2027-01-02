@@ -7,8 +7,8 @@ use std::process::Command;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_FLUSH};
 
-pub const CURRENT_VERSION_CODE: u32 = 23;
-pub const CURRENT_VERSION_NAME: &str = "0.3.3";
+pub const CURRENT_VERSION_CODE: u32 = 24;
+pub const CURRENT_VERSION_NAME: &str = "0.3.4";
 
 const NEWS: &str = "https://github.com/rickzasyam/Rustsec/releases/download/windows-latest/version-win.json";
 

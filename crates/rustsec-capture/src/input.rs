@@ -1,6 +1,6 @@
 //! Plays the viewer's mouse, keys and gamepad on this PC.
 
-use crate::rights::outranked;
+use crate::rights::{outranked, raise};
 use crate::vigem::VirtualPad;
 use anyhow::Result;
 use rustsec_protocol::wire::{InputGamepadEvent, InputKeyEvent, Move};
@@ -17,13 +17,19 @@ pub type Play = Box<dyn FnMut(INPUT) + Send>;
 /// stuck key behind.
 pub struct Injector {
     play: Play,
-    /// Whether Windows ignores what is played now.
-    pub deaf: Box<dyn Fn() -> bool + Send>,
+    /// Whether the window at a pixel belongs to an administrator, so that Windows ignores clicks on it.
+    /// Without a pixel: the window in front. Then Windows ignores everything.
+    pub deaf: Box<dyn Fn(Option<(i32, i32)>) -> bool + Send>,
+    /// Puts the window at a pixel in front, or the desktop.
+    pub raise: Box<dyn Fn(Option<(i32, i32)>) + Send>,
     screen: RECT,
     /// The last place the viewer pointed at.
     at: Option<(i32, i32)>,
+    /// What Windows believes to be held down.
     keys: Vec<InputKeyEvent>,
     buttons: Vec<u8>,
+    /// Some of it was let go of while Windows did not listen.
+    stuck: bool,
     /// The outer one is empty until the viewer uses a gamepad, the inner one if this PC cannot have any.
     gamepad: Option<Option<VirtualPad>>,
 }
@@ -34,13 +40,14 @@ impl Default for Injector {
             SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
         }));
         real.deaf = Box::new(outranked);
+        real.raise = Box::new(raise);
         real
     }
 }
 
 impl Injector {
     pub fn new(play: Play) -> Self {
-        Self { play, deaf: Box::new(|| false), screen: RECT::default(), at: None, keys: vec![], buttons: vec![], gamepad: None }
+        Self { play, deaf: Box::new(|_| false), raise: Box::new(|_| {}), screen: RECT::default(), at: None, keys: vec![], buttons: vec![], stuck: false, gamepad: None }
     }
 
     /// The shared screen's place on the desktop.
@@ -57,18 +64,40 @@ impl Injector {
         match to {
             Move::By(x, y) => self.mouse(MOUSEEVENTF_MOVE, x, y, 0),
             Move::To(x, y) => {
-                let (x, y) = self.pixel(x, y);
-                self.at = Some((x, y));
-                let [left, top, width, height] =
-                    [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| unsafe { GetSystemMetrics(m) });
-                self.mouse(
-                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                    to_desktop_units(x - left, width),
-                    to_desktop_units(y - top, height),
-                    0,
-                );
+                let to = self.pixel(x, y);
+                self.at = Some(to);
+                self.jump(to);
             }
         }
+    }
+
+    fn jump(&mut self, (x, y): (i32, i32)) {
+        let [left, top, width, height] =
+            [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| unsafe { GetSystemMetrics(m) });
+        self.mouse(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            to_desktop_units(x - left, width),
+            to_desktop_units(y - top, height),
+            0,
+        );
+    }
+
+    /// Whether Windows ignores what the viewer does now.
+    pub fn ignored(&self) -> bool {
+        (self.deaf)(None) || self.at.is_some_and(|at| (self.deaf)(Some(at)))
+    }
+
+    /// Whether Windows will hear of this press or release.
+    fn heard(&mut self, down: bool) -> bool {
+        if (self.deaf)(None) {
+            self.stuck |= !down;
+            return false;
+        }
+        if std::mem::take(&mut self.stuck) {
+            // shortcut: lets go of a key that is still held as well, remember the lost ones if that disturbs.
+            self.release();
+        }
+        true
     }
 
     /// Moves by the way from the last position to this one. A game that has hidden the pointer
@@ -104,6 +133,14 @@ impl Injector {
             4 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2),
             _ => return,
         };
+        if let Some(at) = self.at.filter(|at| down && (self.deaf)(None) && !(self.deaf)(Some(*at))) {
+            // Windows has ignored the way to this place too.
+            (self.raise)(Some(at));
+            self.jump(at);
+        }
+        if !self.heard(down) {
+            return;
+        }
         self.buttons.retain(|b| *b != button);
         if down {
             self.buttons.push(button);
@@ -122,6 +159,13 @@ impl Injector {
     }
 
     pub fn key(&mut self, key: InputKeyEvent) {
+        if key.pressed && [VK_LWIN, VK_RWIN].contains(&VIRTUAL_KEY(key.vk_code)) && (self.deaf)(None) {
+            // The way out if that window fills the screen.
+            (self.raise)(None);
+        }
+        if !self.heard(key.pressed) {
+            return;
+        }
         self.keys.retain(|k| (k.scan_code, k.vk_code, k.extended) != (key.scan_code, key.vk_code, key.extended));
         if key.pressed {
             self.keys.push(key);
@@ -144,11 +188,17 @@ impl Injector {
 
     /// Lets go of everything that is held down.
     pub fn release(&mut self) {
-        for key in std::mem::take(&mut self.keys) {
-            self.key(InputKeyEvent { pressed: false, ..key });
+        if !(self.keys.is_empty() && self.buttons.is_empty()) && (self.deaf)(None) {
+            // Later nobody may be here to let go of them.
+            (self.raise)(None);
         }
-        for button in std::mem::take(&mut self.buttons) {
-            self.button(button, false);
+        if self.heard(false) {
+            for key in std::mem::take(&mut self.keys) {
+                self.key(InputKeyEvent { pressed: false, ..key });
+            }
+            for button in std::mem::take(&mut self.buttons) {
+                self.button(button, false);
+            }
         }
         self.gamepad.iter().flatten().for_each(|pad| pad.update(&InputGamepadEvent::default()));
     }
@@ -182,6 +232,7 @@ fn to_desktop_units(pixel: i32, size: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
 
     fn recorder() -> (Injector, Arc<Mutex<Vec<INPUT>>>) {
@@ -228,6 +279,52 @@ mod tests {
             })
             .collect();
         assert_eq!(ups, vec![(30, (KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP).0), (0, MOUSEEVENTF_LEFTUP.0)]);
+    }
+
+    /// While the window of an administrator is in front, Windows hears nothing. Here it covers the left half.
+    #[test]
+    fn there_is_a_way_past_the_window_of_an_administrator() {
+        let (heard, deaf) = (Arc::new(Mutex::new(vec![])), Arc::new(AtomicBool::new(false)));
+        let (to, front) = (heard.clone(), deaf.clone());
+        let mut pc = Injector::new(Box::new(move |i| if !front.load(Relaxed) { to.lock().unwrap().push(i) }));
+        let (front, other) = (deaf.clone(), deaf.clone());
+        pc.deaf = Box::new(move |place| place.map_or_else(|| front.load(Relaxed), |at| at.0 < 500));
+        pc.raise = Box::new(move |_| other.store(false, Relaxed));
+        pc.set_screen(RECT { left: 0, top: 0, right: 1000, bottom: 500 });
+
+        // The press brings that window to the front, so Windows never hears that it is over.
+        pc.mouse_move(Move::To(0, 0));
+        pc.key(key(29, true));
+        pc.button(0, true);
+        deaf.store(true, Relaxed);
+        pc.key(key(29, true)); // held down, repeating
+        pc.key(key(29, false));
+        pc.button(0, false);
+        pc.button(1, true);
+        pc.button(1, false);
+        assert!(deaf.load(Relaxed), "it covers this place");
+        heard.lock().unwrap().clear();
+
+        pc.mouse_move(Move::To(32768, 0));
+        pc.button(0, true);
+        pc.button(0, false);
+        let heard = || -> Vec<_> {
+            std::mem::take(&mut *heard.lock().unwrap()).iter().map(|i| unsafe {
+                if i.r#type == INPUT_KEYBOARD { (i.Anonymous.ki.wScan.into(), i.Anonymous.ki.dwFlags.0) } else { (0, i.Anonymous.mi.dwFlags.0) }
+            }).collect()
+        };
+        let (way, up) = ((MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK).0, (KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP).0);
+        // First away from that window: let go of there, the old press would still count.
+        assert_eq!(heard(), [(0, way), (29, up), (0, MOUSEEVENTF_LEFTUP.0), (0, MOUSEEVENTF_LEFTDOWN.0), (0, MOUSEEVENTF_LEFTUP.0)]);
+
+        // It may fill the whole screen.
+        deaf.store(true, Relaxed);
+        pc.key(InputKeyEvent { vk_code: VK_LWIN.0, ..key(91, true) });
+        assert_eq!(heard(), [(91, KEYEVENTF_SCANCODE.0)]);
+        // Nobody is left to let go of it later.
+        deaf.store(true, Relaxed);
+        drop(pc);
+        assert_eq!(heard(), [(91, up)]);
     }
 
     #[test]

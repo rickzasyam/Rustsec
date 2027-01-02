@@ -4307,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "rustsec-android-ffi"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
@@ -4322,7 +4322,7 @@ dependencies = [
 
 [[package]]
 name = "rustsec-app"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -4344,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "rustsec-capture"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -4356,7 +4356,7 @@ dependencies = [
 
 [[package]]
 name = "rustsec-net"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -4377,7 +4377,7 @@ dependencies = [
 
 [[package]]
 name = "rustsec-protocol"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "argon2",
  "blake3",

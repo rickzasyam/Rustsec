@@ -570,7 +570,7 @@ fn draw_host(ui: &mut Ui, me: &mut Me, ask: &dyn Fn(Do)) -> bool {
         (false, true) => " Right now it does, until you quit it.",
         _ => "",
     };
-    switch(ui, "Control administrator windows", &format!("Your other devices can also click and type while the Task Manager, an installer or another window of an administrator is in front. For this Rustsec runs as administrator: whoever has your login can then change everything on this PC.{now}"), &mut wanted);
+    switch(ui, "Control administrator windows", &format!("Your other devices can also use the Task Manager, installers and other windows of administrators. For this Rustsec runs as administrator: whoever has your login can then change everything on this PC.{now}"), &mut wanted);
     if wanted != wish {
         let mut saved = me.saved.lock().unwrap();
         saved.as_admin = wanted;

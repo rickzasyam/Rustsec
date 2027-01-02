@@ -151,6 +151,8 @@ impl Feed {
             let due = turn.is_zero();
             let fresh = if wish.tiles && first.is_some() { book.fresh() } else { vec![] };
             let more = book.needs_video() || (polish > 0 && !wish.tiles && news.picture.is_none());
+            // Nothing new to show: what is sent again is the screen of this moment, and not late.
+            let since = if book.needs_video() { since } else { now };
             wait = if due { beat.length } else { turn };
             if more && (due || !fresh.is_empty()) {
                 let (fits, kbps, room) = {
@@ -478,6 +480,9 @@ mod tests {
         let first = pair.seen().error(&screen);
         let rest = pair.settle();
         assert!(rest.len() == videos(&rest) && rest.len() <= 60, "{} more messages", rest.len());
+        // Each one shows the screen as it was a moment ago, however long that has not changed.
+        let oldest = rest.iter().map(|(_, head)| head.age).max().unwrap() / 10;
+        assert!(oldest < 100, "the viewer would call it {oldest} ms late");
         let last = pair.seen().error(&screen);
         assert!(last < first * 0.9, "it did not get sharper: {first} then {last}");
     }

@@ -70,7 +70,7 @@ Nyalakan **Stats** di menu. Contohnya:
 | PC rumah tidak ada di daftar | Cocokkan Login code, pastikan Rustsec di sana terbuka dan **Hosting** menyala (**Settings**, **Host**), lalu klik **Reload**. |
 | "... does not answer" | PC mati atau tidur, atau Rustsec di sana tertutup. |
 | "The PC cannot show its screen ..." | Layar PC terkunci, atau Windows di sana sedang meminta izin. Harus dibuka langsung di PC. |
-| "Windows ignores your clicks ..." | Di PC sedang terbuka jendela milik administrator, misalnya Task Manager, dan Windows melindunginya dari program biasa. Nyalakan **Control administrator windows** di Rustsec pada PC (**Settings**, **Host**), atau tutup jendela itu langsung di PC. |
+| "Windows ignores your clicks ..." | Yang Anda klik jendela milik administrator, misalnya Task Manager, dan Windows melindunginya dari program biasa. Klik di tempat lain (jendela lain, taskbar, atau desktop) untuk melanjutkan, atau tekan tombol Windows kalau jendela itu memenuhi layar. Supaya jendela itu sendiri bisa dipakai, nyalakan **Control administrator windows** di Rustsec pada PC (**Settings**, **Host**). |
 | Tertulis "Over a relay" | Salah satu jaringan menolak jalur langsung. Coba hotspot HP, nyalakan UPnP di router rumah, atau teruskan port UDP 47960 ke PC. |
 | Tersendat, angka Network naik-turun | Wi-Fi atau internetnya. Dekati router, pakai Wi-Fi 5 GHz, atau pakai kabel. |
 | Tersendat, angka Network tenang | Turunkan Bandwidth limit atau resolusinya. Periksa juga apakah kartu grafis PC sedang penuh oleh pekerjaan lain, misalnya render. |
@@ -80,7 +80,7 @@ Nyalakan **Stats** di menu. Contohnya:
 ## Batasannya
 
 - Layar terkunci dan jendela izin Windows (UAC) tidak bisa ditampilkan.
-- Selama jendela milik administrator ada di depan (Task Manager, banyak pemasang program), Windows mengabaikan semua klik dan ketikan dari program biasa. **Control administrator windows** menjalankan Rustsec sebagai administrator supaya itu tidak terjadi. Di PC yang Windows-nya selalu meminta izin, seseorang harus menjawabnya setiap kali Rustsec dibuka.
+- Jendela milik administrator (Task Manager, banyak pemasang program) tidak bisa dipakai dari jauh: Windows mengabaikan klik dan ketikan untuknya dari program biasa. **Control administrator windows** menjalankan Rustsec sebagai administrator supaya itu tidak terjadi. Di PC yang Windows-nya selalu meminta izin, seseorang harus menjawabnya setiap kali Rustsec dibuka.
 - Setelah PC dinyalakan ulang, seseorang harus masuk ke Windows dulu sebelum Rustsec berjalan.
 - Monitor PC yang dimatikan lewat tombolnya bisa hilang dari Windows, dan tanpa monitor tidak ada gambar. Biarkan menyala, atau atur Windows supaya mematikannya sendiri: yang itu bisa dibangunkan lagi oleh Rustsec.
 - Selama ada yang tersambung, program yang memenuhi prosesor PC mengalah satu tingkat (di Task Manager: Below normal), supaya gambarnya tidak terlambat. Setelah itu prioritasnya dikembalikan.
